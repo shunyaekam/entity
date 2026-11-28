@@ -2,12 +2,15 @@
 // Replays the Ravi / Zoom-server demo from the mockup as Scene messages, so the shell
 // can be shown without the backend. Speaks the same protocol as the core (see ../README.md).
 //
-//   node dev/replay.mjs [--port 7878] [--auto] [--loop]
+//   node dev/replay.mjs [--port 7878] [--auto] [--loop] [--depth file.json]
 //
-//   --auto  picks the choices by itself (accept, backdesk, tap zoom, approve)
-//   --loop  starts again a few seconds after the demo ends
+//   --auto   picks the choices by itself (accept, backdesk, tap zoom, approve)
+//   --loop   starts again a few seconds after the demo ends
+//   --depth  sends this {"depth":…} message instead of the sample, e.g. the output of
+//            `entity-store depth` (crates/store)
 // Without --auto the demo waits for you at every choice. Tap the breathing point
 // (or press space on the blank screen) to play it again.
+import { readFileSync } from 'node:fs';
 import { WebSocketServer } from 'ws';
 
 const arg = n => process.argv.includes(n);
@@ -172,7 +175,7 @@ async function demo() {
 }
 
 /* ---------- sample depth: what a core would send for the depth view */
-const DEPTH = { depth: {
+const SAMPLE_DEPTH = { depth: {
   today: [
     { id: 'photo-morning', kind: 'photo', label: 'Photo · this morning' },
     { id: 'note-entropy', kind: 'note', label: 'Note · entropy ideas' },
@@ -191,6 +194,8 @@ const DEPTH = { depth: {
   ],
   span: [2007, 2026],
 } };
+const depthAt = process.argv.indexOf('--depth');
+const DEPTH = depthAt > 0 ? JSON.parse(readFileSync(process.argv[depthAt + 1], 'utf8')) : SAMPLE_DEPTH;
 
 wss.on('connection', ws => {
   clients.add(ws);

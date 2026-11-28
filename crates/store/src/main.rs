@@ -1,22 +1,28 @@
 use anyhow::{bail, Context, Result};
-use entity_store::{query::Filter, scan, watch, Index};
+use entity_store::{depth, query::Filter, scan, watch, Index};
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
 
 const USAGE: &str = "usage:
-  entity-store scan  <dir>        [--node N] [--db PATH] [--threads N]
+  entity-store scan  <dir>...     [--quick] [--throttle MS] [--skip NAME]... [--node N] [--db PATH] [--threads N]
   entity-store watch <dir>        [--node N] [--db PATH] [--threads N]   (events as JSONL on stdout)
   entity-store query \"<filter>\"   [--db PATH] [--limit N]   e.g. kind:photo year:2019 source:takeout text:\"tokyo\"
+  entity-store depth              [--db PATH] [--today N]   the shell's {\"depth\":…} message
+  entity-store hash  <file>       [--node N] [--db PATH]    the real BLAKE3 hash, replacing a quick placeholder
   entity-store dups               [--db PATH]
   entity-store mount <mountpoint> [--node N] [--db PATH]   (needs the `fuse` feature, Linux)
-defaults: --db $ENTITY_DB or ~/.entity/index.sqlite, --node $ENTITY_NODE or the hostname, --threads 2";
+scan --quick reads only headers (EXIF, video moov) and stores q:… placeholder hashes; a later
+plain scan, or `hash`, fills in the real ones. Scans lower their own CPU and I/O priority.
+defaults: --db $ENTITY_DB or ~/.entity/index.sqlite, --node $ENTITY_NODE or the hostname, --threads 2, --today 12";
 
 struct Args {
     pos: Vec<String>,
     node: String,
     db: PathBuf,
-    threads: usize,
     limit: usize,
+    today: usize,
+    scan: scan::Opts,
 }
 
 fn hostname() -> String {
@@ -35,8 +41,9 @@ fn args() -> Result<Args> {
         pos: vec![],
         node: std::env::var("ENTITY_NODE").unwrap_or_else(|_| hostname()),
         db: std::env::var("ENTITY_DB").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home).join(".entity/index.sqlite")),
-        threads: 2,
         limit: 1000,
+        today: 12,
+        scan: scan::Opts { progress: true, ..scan::Opts::default() },
     };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
@@ -44,8 +51,12 @@ fn args() -> Result<Args> {
         match s.as_str() {
             "--node" => a.node = val()?,
             "--db" => a.db = val()?.into(),
-            "--threads" => a.threads = val()?.parse()?,
+            "--threads" => a.scan.threads = val()?.parse()?,
             "--limit" => a.limit = val()?.parse()?,
+            "--today" => a.today = val()?.parse()?,
+            "--quick" => a.scan.quick = true,
+            "--throttle" => a.scan.throttle = Duration::from_millis(val()?.parse()?),
+            "--skip" => a.scan.skip.push(val()?),
             "-h" | "--help" => bail!("{USAGE}"),
             _ => a.pos.push(s),
         }
@@ -53,22 +64,47 @@ fn args() -> Result<Args> {
     Ok(a)
 }
 
+/// Lowest CPU and idle I/O priority for this process, before any worker thread starts
+/// (threads inherit both). Best effort: the tools may be missing.
+fn be_gentle() {
+    #[cfg(target_os = "linux")]
+    {
+        let pid = std::process::id().to_string();
+        let quiet = |cmd: &str, args: &[&str]| {
+            std::process::Command::new(cmd).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().ok()
+        };
+        quiet("ionice", &["-c3", "-p", &pid]);
+        quiet("renice", &["-n", "19", "-p", &pid]);
+    }
+}
+
 fn main() -> Result<()> {
     let a = args()?;
     let pos: Vec<&str> = a.pos.iter().map(|s| s.as_str()).collect();
     let mut out = std::io::stdout().lock();
     match pos.as_slice() {
-        ["scan", dir] => {
+        ["scan", dirs @ ..] if !dirs.is_empty() => {
+            be_gentle();
             let idx = Index::open(&a.db)?;
-            let st = scan::scan(&idx, dir.as_ref(), &a.node, a.threads, true)?;
-            eprintln!("{st}");
+            for dir in dirs {
+                let st = scan::scan_with(&idx, dir.as_ref(), &a.node, &a.scan)?;
+                eprintln!("{dir}: {st}");
+            }
         }
-        ["watch", dir] => watch::watch(&Index::open(&a.db)?, dir.as_ref(), &a.node, a.threads)?,
+        ["watch", dir] => watch::watch(&Index::open(&a.db)?, dir.as_ref(), &a.node, a.scan.threads)?,
         ["query", rest @ ..] => {
             let idx = Index::open(&a.db)?;
             for t in idx.query(&Filter::parse(&rest.join(" ")), a.limit)? {
                 writeln!(out, "{}", serde_json::to_string(&t)?)?;
             }
+        }
+        ["depth"] => {
+            let idx = Index::open(&a.db)?;
+            writeln!(out, "{}", depth::depth(&idx, a.today, chrono::Utc::now().timestamp())?)?;
+        }
+        ["hash", file] => {
+            let idx = Index::open(&a.db)?;
+            writeln!(out, "{}", scan::full_hash(&idx, &a.node, file.as_ref())?)?;
         }
         ["dups"] => {
             let idx = Index::open(&a.db)?;

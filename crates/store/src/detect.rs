@@ -1,13 +1,21 @@
 //! Cheap guesses about a file: kind, source, made, its own time, its text.
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Kind from the extension, else from the first bytes.
 pub fn kind(path: &Path, head: &[u8]) -> &'static str {
+    match kind_by_ext(path) {
+        "" => magic(head),
+        k => k,
+    }
+}
+
+/// Kind from the extension alone ("" when the extension says nothing).
+pub fn kind_by_ext(path: &Path) -> &'static str {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let by_ext = match ext.as_str() {
+    match ext.as_str() {
         "jpg" | "jpeg" | "png" | "heic" | "heif" | "gif" | "webp" | "tif" | "tiff" | "bmp" | "dng" | "cr2"
         | "cr3" | "nef" | "arw" | "orf" | "rw2" | "raf" | "avif" => "photo",
         "mp4" | "mov" | "m4v" | "avi" | "mkv" | "webm" | "3gp" | "mts" | "m2ts" | "wmv" | "mpg" | "mpeg" => "video",
@@ -21,12 +29,9 @@ pub fn kind(path: &Path, head: &[u8]) -> &'static str {
         "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "kt"
         | "swift" | "rb" | "sh" | "zsh" | "lua" | "zig" | "hs" | "ml" | "ex" | "exs" | "cs" | "php" | "sql"
         | "toml" | "yaml" | "yml" | "css" | "scss" | "vue" | "svelte" | "nix" | "el" | "vim" => "code",
+        "vcf" | "vcard" => "contact",
         _ => "",
-    };
-    if !by_ext.is_empty() {
-        return by_ext;
     }
-    magic(head)
 }
 
 fn magic(h: &[u8]) -> &'static str {
@@ -50,6 +55,8 @@ fn magic(h: &[u8]) -> &'static str {
         "archive"
     } else if at(0, b"<!DOCTYPE html") || at(0, b"<html") {
         "web"
+    } else if at(0, b"BEGIN:VCARD") {
+        "contact"
     } else {
         "other"
     }
@@ -110,7 +117,18 @@ fn parse_exif_time(s: &str) -> Option<DateTime<Utc>> {
 /// EXIF capture time and whether a camera wrote the file (Make/Model present).
 pub fn exif(path: &Path) -> (Option<DateTime<Utc>>, bool) {
     let Ok(f) = File::open(path) else { return (None, false) };
-    let Ok(ex) = exif::Reader::new().read_from_container(&mut BufReader::new(f)) else { return (None, false) };
+    exif_from(&mut BufReader::new(f))
+}
+
+/// Is this the start of an ISO media file (HEIF/AVIF/MP4)? Its EXIF can sit anywhere,
+/// so it is read by seeking in the file rather than from a fixed-size head.
+pub fn is_isobmff(head: &[u8]) -> bool {
+    head.get(4..8) == Some(b"ftyp")
+}
+
+/// EXIF from any reader; quick mode passes the first 64 KB of the file.
+pub fn exif_from<R: BufRead + Seek>(r: &mut R) -> (Option<DateTime<Utc>>, bool) {
+    let Ok(ex) = exif::Reader::new().read_from_container(r) else { return (None, false) };
     let camera = ex.get_field(exif::Tag::Make, exif::In::PRIMARY).is_some()
         || ex.get_field(exif::Tag::Model, exif::In::PRIMARY).is_some();
     let time = [exif::Tag::DateTimeOriginal, exif::Tag::DateTimeDigitized, exif::Tag::DateTime]
@@ -166,13 +184,58 @@ fn find_box(f: &mut File, mut pos: u64, to: u64, want: &[u8; 4]) -> Option<(u64,
     None
 }
 
-/// Text worth searching, for notes only (for now). Capped so huge logs stay cheap.
-pub fn text(path: &Path, kind: &str) -> Option<String> {
-    if kind != "note" {
-        return None;
+/// A date in the file name (IMG_20190704_..., 2019-07-04 ...) or a `/YYYY/MM/` folder.
+/// The fallback for photos and videos without a capture time: file times are often
+/// just the day the file was copied.
+pub fn path_time(path: &Path) -> Option<DateTime<Utc>> {
+    let date = |y: &str, m: &str, d: &str| {
+        let (y, m, d) = (y.parse::<i32>().ok()?, m.parse::<u32>().ok()?, d.parse::<u32>().ok()?);
+        if !(1990..=2100).contains(&y) {
+            return None;
+        }
+        Utc.with_ymd_and_hms(y, m, d, 12, 0, 0).single()
+    };
+    let name: Vec<char> = path.file_name()?.to_str()?.chars().collect();
+    for i in 0..name.len() {
+        // start only at the beginning of a number
+        if !name[i].is_ascii_digit() || (i > 0 && name[i - 1].is_ascii_digit()) {
+            continue;
+        }
+        // YYYYMMDD, or with one of - _ . between the parts
+        let mut num = String::new();
+        let mut j = i;
+        while j < name.len() && num.len() < 8 {
+            let c = name[j];
+            if c.is_ascii_digit() {
+                num.push(c);
+            } else if !(matches!(c, '-' | '_' | '.') && matches!(num.len(), 4 | 6)) {
+                break;
+            }
+            j += 1;
+        }
+        let ends = j >= name.len() || !name[j].is_ascii_digit();
+        if num.len() == 8 && ends {
+            if let Some(t) = date(&num[..4], &num[4..6], &num[6..]) {
+                return Some(t);
+            }
+        }
     }
+    let parts: Vec<&str> = path.parent()?.iter().filter_map(|c| c.to_str()).collect();
+    parts.windows(2).rev().find_map(|w| {
+        let digits = |s: &str, n| s.len() == n && s.chars().all(|c| c.is_ascii_digit());
+        (digits(w[0], 4) && digits(w[1], 2)).then(|| date(w[0], w[1], "01")).flatten()
+    })
+}
+
+/// Text worth searching: notes (capped at `note_cap`, so huge logs stay cheap) and contact cards.
+pub fn text(path: &Path, kind: &str, note_cap: u64) -> Option<String> {
+    let cap = match kind {
+        "note" => note_cap,
+        "contact" => 4 << 20,
+        _ => return None,
+    };
     let mut buf = Vec::new();
-    File::open(path).ok()?.take(256 * 1024).read_to_end(&mut buf).ok()?;
+    File::open(path).ok()?.take(cap).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -187,6 +250,17 @@ mod tests {
         assert_eq!(kind(Path::new("a/x"), b"\0\0\0\x18ftypheic"), "photo");
         assert_eq!(kind(Path::new("notes/a.md"), b""), "note");
         assert_eq!(kind(Path::new("x"), b"hello"), "other");
+        assert_eq!(kind(Path::new("c/all.vcf"), b""), "contact");
+    }
+    #[test]
+    fn dates_in_paths() {
+        let y = |p: &str| path_time(Path::new(p)).map(|t| t.format("%Y-%m-%d").to_string());
+        assert_eq!(y("/m/x/IMG_20190704_123456.jpg").as_deref(), Some("2019-07-04"));
+        assert_eq!(y("/m/x/Screenshot 2021-03-09 at 10.00.jpg").as_deref(), Some("2021-03-09"));
+        assert_eq!(y("/m/Media/2017/05/IMG_1234.JPG").as_deref(), Some("2017-05-01"));
+        assert_eq!(y("/m/x/IMG_23731.MOV"), None);
+        assert_eq!(y("/m/x/123201907041.jpg"), None, "a date inside a longer number is not a date");
+        assert_eq!(y("/m/x/a.jpg"), None);
     }
     #[test]
     fn sources_and_made() {

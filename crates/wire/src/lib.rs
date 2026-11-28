@@ -261,9 +261,14 @@ impl Node {
             .or_else(|| who.parse().ok()).ok_or_else(|| anyhow!("unknown peer {who}"))
     }
 
+    /// Add or replace a peer (same id or same name: a reinstalled node replaces its old entry).
     fn add_peer(&self, peer: Peer) -> Result<()> {
-        let mut peers: Vec<Peer> = self.peers().into_iter().filter(|p| p.id != peer.id).collect();
-        self.allow.0.write().unwrap().insert(peer.id);
+        let (mut peers, old): (Vec<Peer>, Vec<Peer>) =
+            self.peers().into_iter().partition(|p| p.id != peer.id && p.name != peer.name);
+        let mut allow = self.allow.0.write().unwrap();
+        old.iter().for_each(|p| { allow.remove(&p.id); });
+        allow.insert(peer.id);
+        drop(allow);
         peers.push(peer);
         std::fs::write(self.paths.peers(), serde_json::to_vec_pretty(&peers)?)?;
         Ok(())

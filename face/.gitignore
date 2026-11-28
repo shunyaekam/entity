@@ -1,0 +1,9 @@
+# models live in ~/.cache/entity-face and ~/.cache/huggingface, never here
+models/
+*.onnx
+*.safetensors
+*.bin
+testdata/
+*.wav
+.venv/
+__pycache__/

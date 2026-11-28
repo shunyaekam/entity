@@ -391,7 +391,7 @@ impl Node {
                 match item {
                     iroh_blobs::api::remote::GetProgressItem::Progress(n) => {
                         got = n;
-                        if last.elapsed() > Duration::from_secs(2) {
+                        if last.elapsed() > Duration::from_secs(10) {
                             last = Instant::now();
                             let mbps = n as f64 / t0.elapsed().as_secs_f64() / 1e6;
                             log(format!("  {} MB  {:.1} MB/s  path={}", (have + n) / 1_000_000, mbps, path_kind(&conn)));

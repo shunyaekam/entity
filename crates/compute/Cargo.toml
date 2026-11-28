@@ -1,0 +1,19 @@
+[package]
+name = "entity-compute"
+description = "Runs jobs on the best machine in the fleet."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "entity-compute"
+path = "src/main.rs"
+
+[dependencies]
+entity-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+ulid.workspace = true
+chrono.workspace = true

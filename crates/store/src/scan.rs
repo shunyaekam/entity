@@ -1,10 +1,21 @@
 //! Walk a folder, hash what changed, write the map. Gentle: a small, fixed thread pool.
-use crate::db::{Change, Index, Record};
+//!
+//! Quick mode (`scan --quick`) never reads a whole file. It records path, size, mtime,
+//! kind, source and made, and reads only headers: the first 64 KB of a photo (EXIF),
+//! the moov/mvhd box of a video (by seeking), 16 bytes of anything else, and at most
+//! 16 KB of a note. Instead of the BLAKE3 content hash it stores a placeholder
+//!
+//!   q:<blake3(node \0 path \0 size \0 mtime_ns)>
+//!
+//! which marks the row as unhashed. It is unique per location, so quick rows never
+//! count as duplicates. A later full scan, or `full_hash` on fetch or dedupe, replaces
+//! it with the real `b3:` hash. Quick scans keep real hashes they already have.
+use crate::db::{is_quick, Change, Index, Record};
 use crate::detect;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::fs::{File, Metadata};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,6 +23,46 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Files above this are memory-mapped for hashing; below, read in a stream.
 const MMAP_AT: u64 = 16 << 20;
 const BATCH: usize = 500;
+/// How much of a photo quick mode reads to find its EXIF.
+const HEAD: u64 = 64 << 10;
+/// How much of a note quick mode keeps for search.
+const QUICK_NOTE: u64 = 16 << 10;
+const FULL_NOTE: u64 = 256 << 10;
+
+/// Folders never walked: version control, dependency trees, caches, OS litter.
+pub const SKIP_DIRS: &[&str] = &[
+    ".git", ".hg", ".svn", "node_modules", ".cache", "__pycache__", ".venv", "venv", ".tox", ".docker",
+    ".Trash", ".Trashes", ".Spotlight-V100", ".TemporaryItems", ".fseventsd", ".DocumentRevisions-V100",
+];
+
+#[derive(Debug, Clone)]
+pub struct Opts {
+    pub threads: usize,
+    /// Read headers only and store placeholder hashes (see the module docs).
+    pub quick: bool,
+    /// Pause after each file, to leave the disk to others.
+    pub throttle: Duration,
+    /// Folder names to skip, on top of SKIP_DIRS.
+    pub skip: Vec<String>,
+    pub progress: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self { threads: 2, quick: false, throttle: Duration::ZERO, skip: vec![], progress: false }
+    }
+}
+
+impl Opts {
+    fn skip_dir(&self, path: &Path) -> bool {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let parent = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+        SKIP_DIRS.contains(&name)
+            || self.skip.iter().any(|s| s == name)
+            // Immich's generated thumbnails and transcodes
+            || (parent == "Immich_Internal" && matches!(name, "thumbs" | "encoded-video"))
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct Stats {
@@ -23,20 +74,21 @@ pub struct Stats {
     pub gone: u64,
     pub errors: u64,
     pub secs: f64,
+    pub quick: bool,
 }
 
 impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let s = self.secs.max(1e-9);
+        let verb = if self.quick { "read headers of" } else { "hashed" };
         write!(
             f,
-            "seen {} files, hashed {} ({:.1} MB) in {:.2}s: {:.0} files/s, {:.1} MB/s; new {}, changed {}, gone {}, errors {}",
+            "seen {} files, {verb} {} ({:.1} MB of files) in {:.2}s: {:.0} files/s; new {}, changed {}, gone {}, errors {}",
             self.seen,
             self.hashed,
             self.bytes as f64 / 1e6,
             self.secs,
             self.hashed as f64 / s,
-            self.bytes as f64 / 1e6 / s,
             self.new,
             self.changed,
             self.gone,
@@ -74,33 +126,56 @@ pub fn hash_file(path: &Path, size: u64) -> Result<String> {
     Ok(format!("b3:{}", h.finalize().to_hex()))
 }
 
+/// The placeholder identity of a file that has not been read: see the module docs.
+pub fn quick_hash(node: &str, path: &str, size: u64, mtime: i64) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(node.as_bytes());
+    h.update(&[0]);
+    h.update(path.as_bytes());
+    h.update(&[0]);
+    h.update(&size.to_le_bytes());
+    h.update(&mtime.to_le_bytes());
+    format!("q:{}", h.finalize().to_hex())
+}
+
 /// Everything we know about one file, without touching the index.
-pub fn analyze(node: &str, path: &Path, meta: &Metadata) -> Result<Record> {
+/// `quick` reads only headers and stores a placeholder hash.
+pub fn analyze(node: &str, path: &Path, meta: &Metadata, quick: bool) -> Result<Record> {
     let p = path.to_str().context("path is not UTF-8")?;
     let size = meta.len();
-    let hash = hash_file(path, size)?;
-    let mut head = [0u8; 16];
-    let n = File::open(path)?.read(&mut head)?;
-    let kind = detect::kind(path, &head[..n]);
+    let mtime = mtime_ns(meta);
+    let hash = if quick { quick_hash(node, p, size, mtime) } else { hash_file(path, size)? };
+    let by_ext = detect::kind_by_ext(path);
+    // photos (and files the extension says nothing about) get a 64 KB head for EXIF
+    let want = if quick && matches!(by_ext, "photo" | "") { HEAD } else { 16 };
+    let mut head = Vec::new();
+    File::open(path)?.take(want).read_to_end(&mut head)?;
+    let kind = detect::kind(path, &head);
     let source = detect::source(p);
     let (time, camera) = match kind {
+        // HEIF keeps EXIF wherever it likes, so it is found by seeking, not from the head
+        "photo" if quick && !detect::is_isobmff(&head) => detect::exif_from(&mut Cursor::new(&head)),
         "photo" => detect::exif(path),
         // a container creation date is usually written by the recording device
         "video" => detect::video_time(path).map_or((None, false), |t| (Some(t), true)),
         _ => (None, false),
     };
+    let time = match kind {
+        "photo" | "video" => time.or_else(|| detect::path_time(path)),
+        _ => time,
+    };
     Ok(Record {
         node: node.into(),
         path: p.into(),
         size,
-        mtime: mtime_ns(meta),
+        mtime,
         hash,
         kind: kind.into(),
         arrived: secs(meta.created().or_else(|_| meta.modified()).unwrap_or(UNIX_EPOCH)),
         time: time.map(|t| t.timestamp()),
         source: source.into(),
         made: detect::made(kind, source, camera),
-        text: detect::text(path, kind),
+        text: detect::text(path, kind, if quick { QUICK_NOTE } else { FULL_NOTE }),
     })
 }
 
@@ -109,16 +184,23 @@ pub fn root_str(root: &Path) -> Result<String> {
     Ok(r.to_str().context("root is not UTF-8")?.trim_end_matches('/').to_string())
 }
 
-/// Incremental scan: only files whose (path, size, mtime) changed are hashed.
+/// Full scan with default options (see `scan_with`).
 pub fn scan(idx: &Index, root: &Path, node: &str, threads: usize, progress: bool) -> Result<Stats> {
+    scan_with(idx, root, node, &Opts { threads, progress, ..Opts::default() })
+}
+
+/// Incremental scan: only files whose (path, size, mtime) changed are read. A full scan
+/// also reads files that so far only have a quick placeholder hash.
+pub fn scan_with(idx: &Index, root: &Path, node: &str, o: &Opts) -> Result<Stats> {
     let start = Instant::now();
     let root_s = root_str(root)?;
     let mut known = idx.known(node, &format!("{root_s}/"))?;
-    let mut st = Stats::default();
+    let mut st = Stats { quick: o.quick, ..Stats::default() };
 
     // 1. walk (one thread: on spinning disks more readers only add seeks)
     let mut todo: Vec<(PathBuf, Metadata)> = Vec::new();
-    for e in walkdir::WalkDir::new(&root_s).follow_links(false) {
+    let walk = walkdir::WalkDir::new(&root_s).follow_links(false).into_iter();
+    for e in walk.filter_entry(|e| e.depth() == 0 || !e.file_type().is_dir() || !o.skip_dir(e.path())) {
         let Ok(e) = e else {
             st.errors += 1;
             continue;
@@ -139,17 +221,28 @@ pub fn scan(idx: &Index, root: &Path, node: &str, threads: usize, progress: bool
         };
         st.seen += 1;
         match known.remove(p) {
-            Some((size, mtime)) if size == meta.len() && mtime == mtime_ns(&meta) => {}
+            Some((size, mtime, q)) if size == meta.len() && mtime == mtime_ns(&meta) && (o.quick || !q) => {}
             _ => todo.push((e.into_path(), meta)),
         }
     }
+    // read in inode order: on ext4 that is close to on-disk order, so the head moves less
+    #[cfg(unix)]
+    todo.sort_by_key(|(_, m)| std::os::unix::fs::MetadataExt::ino(m));
 
-    // 2. hash in a small pool, write from this thread in batches
+    // 2. read in a small pool, write from this thread in batches
     let (tx, rx) = mpsc::sync_channel::<Result<Record>>(256);
     let node_s = node.to_string();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build()?;
+    let (quick, throttle) = (o.quick, o.throttle);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads.max(1)).build()?;
     let worker = std::thread::spawn(move || {
-        pool.install(|| todo.par_iter().for_each_with(tx, |tx, (p, m)| drop(tx.send(analyze(&node_s, p, m)))));
+        pool.install(|| {
+            todo.par_iter().for_each_with(tx, |tx, (p, m)| {
+                drop(tx.send(analyze(&node_s, p, m, quick)));
+                if !throttle.is_zero() {
+                    std::thread::sleep(throttle);
+                }
+            })
+        });
     });
     let mut in_batch = 0;
     let mut last = Instant::now();
@@ -171,7 +264,7 @@ pub fn scan(idx: &Index, root: &Path, node: &str, threads: usize, progress: bool
             idx.conn.execute_batch("COMMIT; BEGIN")?;
             in_batch = 0;
         }
-        if progress && last.elapsed() > Duration::from_secs(5) {
+        if o.progress && last.elapsed() > Duration::from_secs(5) {
             last = Instant::now();
             st.secs = start.elapsed().as_secs_f64();
             eprintln!("… {st}");
@@ -188,6 +281,22 @@ pub fn scan(idx: &Index, root: &Path, node: &str, threads: usize, progress: bool
     Ok(st)
 }
 
+/// The real content hash of one file, hashing it now if the index only has a quick
+/// placeholder (or the file changed). Use on fetch or dedupe.
+pub fn full_hash(idx: &Index, node: &str, path: &Path) -> Result<String> {
+    let path = &path.canonicalize().with_context(|| format!("cannot open {}", path.display()))?;
+    let p = path.to_str().context("path is not UTF-8")?;
+    let meta = std::fs::metadata(path)?;
+    if let Some((size, mtime, hash)) = idx.stamp(node, p)? {
+        if !is_quick(&hash) && size == meta.len() && mtime == mtime_ns(&meta) {
+            return Ok(hash);
+        }
+    }
+    let r = analyze(node, path, &meta, false)?;
+    idx.put(&r)?;
+    Ok(r.hash)
+}
+
 /// Index one path now (used by the watcher). None if it is not an indexable file.
 pub fn index_one(idx: &Index, node: &str, path: &Path) -> Result<Option<(Change, Record)>> {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return Ok(None) };
@@ -195,22 +304,16 @@ pub fn index_one(idx: &Index, node: &str, path: &Path) -> Result<Option<(Change,
         return Ok(None);
     }
     let p = path.to_str().context("path is not UTF-8")?;
-    let unchanged = idx
-        .conn
-        .query_row("SELECT size, mtime FROM locations WHERE node = ?1 AND path = ?2", rusqlite::params![node, p], |r| {
-            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)?))
-        })
-        .ok()
-        == Some((meta.len(), mtime_ns(&meta)));
+    let unchanged = idx.stamp(node, p)?.map(|(s, m, _)| (s, m)) == Some((meta.len(), mtime_ns(&meta)));
     if unchanged {
         return Ok(None);
     }
-    let r = analyze(node, path, &meta)?;
+    let r = analyze(node, path, &meta, false)?;
     Ok(Some((idx.put(&r)?, r)))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::query::Filter;
 
@@ -252,5 +355,61 @@ mod tests {
         assert_eq!(idx.query(&Filter::parse("osaka"), 10).unwrap().len(), 1);
         let n: i64 = idx.conn.query_row("SELECT count(*) FROM things", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2, "old note hash must be dropped");
+    }
+
+    /// A JPEG holding only an EXIF DateTimeOriginal.
+    pub fn jpeg_taken(when: &str) -> Vec<u8> {
+        let mut tiff = b"MM\0\x2A\0\0\0\x08".to_vec();
+        tiff.extend([0, 1, 0x87, 0x69, 0, 4, 0, 0, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0]);
+        tiff.extend([0, 1, 0x90, 0x03, 0, 2, 0, 0, 0, 20, 0, 0, 0, 44, 0, 0, 0, 0]);
+        tiff.extend(when.as_bytes());
+        tiff.push(0);
+        let mut f = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        f.extend(((tiff.len() + 8) as u16).to_be_bytes());
+        f.extend(b"Exif\0\0");
+        f.extend(tiff);
+        f.extend([0xFF, 0xD9]);
+        f
+    }
+
+    #[test]
+    fn quick_scan_reads_headers_and_upgrades_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        std::fs::create_dir_all(root.join("Media/2021/03")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::create_dir_all(root.join("proj/node_modules/x")).unwrap();
+        std::fs::create_dir_all(root.join("proj/.git")).unwrap();
+        std::fs::write(root.join("Media/2021/03/IMG_1.jpg"), jpeg_taken("2019:07:04 10:00:00")).unwrap();
+        std::fs::write(root.join("Media/2021/03/IMG_2.jpg"), vec![0xFFu8, 0xD8, 0xFF, 0xD9]).unwrap();
+        std::fs::write(root.join("notes/a.md"), "hello tokyo").unwrap();
+        std::fs::write(root.join("proj/node_modules/x/i.js"), "x").unwrap();
+        std::fs::write(root.join("proj/.git/HEAD"), "ref").unwrap();
+        let idx = Index::open(&dir.path().join("i.sqlite")).unwrap();
+        let quick = Opts { threads: 1, quick: true, ..Opts::default() };
+
+        let s = scan_with(&idx, &root, "test", &quick).unwrap();
+        assert_eq!((s.seen, s.hashed), (3, 3), "node_modules and .git are skipped");
+        let hits = idx.query(&Filter::parse("year:2019 kind:photo"), 10).unwrap();
+        assert_eq!(hits.len(), 1, "EXIF time from the header");
+        assert!(is_quick(&hits[0].hash));
+        assert_eq!(idx.query(&Filter::parse("year:2021 kind:photo"), 10).unwrap().len(), 1, "no EXIF: the folder date");
+        assert_eq!(idx.query(&Filter::parse("tokyo"), 10).unwrap().len(), 1);
+        assert_eq!(scan_with(&idx, &root, "test", &quick).unwrap().hashed, 0, "quick scans are incremental");
+
+        // fetch: one file gets its real hash on demand
+        let one = root.join("notes/a.md");
+        let h = full_hash(&idx, "test", &one).unwrap();
+        assert_eq!(h, hash_file(&one, 11).unwrap());
+        assert_eq!(full_hash(&idx, "test", &one).unwrap(), h);
+
+        // a full scan hashes what is still quick, then nothing
+        let s = scan(&idx, &root, "test", 1, false).unwrap();
+        assert_eq!((s.hashed, s.changed), (2, 2));
+        assert_eq!(scan(&idx, &root, "test", 1, false).unwrap().hashed, 0);
+        // and quick scans keep the real hashes
+        assert_eq!(scan_with(&idx, &root, "test", &quick).unwrap().hashed, 0);
+        let q: i64 = idx.conn.query_row("SELECT count(*) FROM things WHERE hash LIKE 'q:%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(q, 0, "placeholder rows are dropped once hashed");
     }
 }

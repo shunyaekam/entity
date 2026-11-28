@@ -35,6 +35,7 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 ```
 
 - `hash` is the BLAKE3 hash of the file's content, so the same file always gets the same identity on every device.
+- A quick scan (`entity-store scan --quick`) reads only headers and writes a placeholder `q:<blake3(node, path, size, mtime)>` instead. It marks the row as not yet hashed; the real `b3:` hash replaces it on a full scan or when the file is fetched or deduplicated.
 - `arrived` is when the thing entered the user's life. Every thing has it.
 - `time` is the thing's own time (EXIF, publish date) and is optional.
 - `made` is true for things the user created and false for things they received.

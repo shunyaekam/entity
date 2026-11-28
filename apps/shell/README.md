@@ -24,6 +24,7 @@ npm run tauri dev            # terminal 2: the window
 ```
 
 - `node dev/replay.mjs --auto --loop` plays the demo hands-free, again and again.
+- `node dev/replay.mjs --depth depth.json` sends a real depth view instead of the sample, e.g. from `entity-store depth > depth.json` (crates/store).
 - Without `--auto`, the demo waits for you at every choice. Tap the breathing point (or press space on the blank screen) to play it again.
 - The socket defaults to `ws://127.0.0.1:7878`. Change it with `ENTITY_WS=ws://host:port npm run tauri dev`, or `?ws=` in the URL when `src/index.html` is opened in a browser.
 - `src-tauri` is kept out of the root Cargo workspace (it has its own `[workspace]`), so `cargo test` at the repo root does not build Tauri.

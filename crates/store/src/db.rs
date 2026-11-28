@@ -22,6 +22,11 @@ CREATE INDEX IF NOT EXISTS locations_hash ON locations(hash);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(name, path, text, tokenize='unicode61 remove_diacritics 2');
 ";
 
+/// Placeholder hashes written by `scan --quick` start with "q:" (see scan::quick_hash).
+pub fn is_quick(hash: &str) -> bool {
+    hash.starts_with("q:")
+}
+
 /// One indexed file at one location.
 #[derive(Debug, Clone, Default)]
 pub struct Record {
@@ -65,11 +70,24 @@ impl Index {
         Ok(Self { conn })
     }
 
-    /// path -> (size, mtime) for every known location of `node` under `prefix`.
-    pub fn known(&self, node: &str, prefix: &str) -> Result<HashMap<String, (u64, i64)>> {
-        let mut st = self.conn.prepare("SELECT path, size, mtime FROM locations WHERE node = ?1 AND substr(path, 1, length(?2)) = ?2")?;
-        let rows = st.query_map(params![node, prefix], |r| Ok((r.get(0)?, (r.get::<_, i64>(1)? as u64, r.get(2)?))))?;
+    /// path -> (size, mtime, quick) for every known location of `node` under `prefix`.
+    /// `quick` is true while the row still carries a placeholder hash (see `is_quick`).
+    pub fn known(&self, node: &str, prefix: &str) -> Result<HashMap<String, (u64, i64, bool)>> {
+        let mut st = self.conn.prepare(
+            "SELECT path, size, mtime, substr(hash, 1, 2) = 'q:' FROM locations WHERE node = ?1 AND substr(path, 1, length(?2)) = ?2",
+        )?;
+        let rows = st.query_map(params![node, prefix], |r| Ok((r.get(0)?, (r.get::<_, i64>(1)? as u64, r.get(2)?, r.get(3)?))))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The (size, mtime, hash) recorded for one location.
+    pub fn stamp(&self, node: &str, path: &str) -> Result<Option<(u64, i64, String)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT size, mtime, hash FROM locations WHERE node = ?1 AND path = ?2", params![node, path], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?))
+            })
+            .optional()?)
     }
 
     pub fn location(&self, node: &str, path: &str) -> Result<Option<(i64, String)>> {

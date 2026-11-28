@@ -1,0 +1,14 @@
+[package]
+name = "entity-kernel"
+description = "Event log, bus, timers and agent tree"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+entity-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+ulid.workspace = true

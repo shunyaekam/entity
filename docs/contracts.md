@@ -12,7 +12,16 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 
 - `id`: a ULID, so ids sort by time.
 - `node`: the device where it happened.
-- `kind`: written `noun.verb`, e.g. `message.in`, `file.new`, `agent.spawned`, `agent.output`, `job.done`, `you.said`, `you.chose`.
+- `kind`: written `noun.verb`. Kinds in use:
+
+| Kind | From |
+|---|---|
+| `you.said`, `you.chose`, `you.touched` | the user (shell, CLI, voice) |
+| `mind.said`, `scene.set`, `mind.failed` | mind |
+| `agent.spawned`, `agent.done` | kernel (`agent.done` carries `ok` and `limited`) |
+| `file.new`, `file.changed`, `file.gone`, `file.written` | store, mind |
+| `message.in`, `message.out` | senses, hands |
+| `job.queued`, `job.done` | compute |
 - The event log is append-only. Each node writes only its own log file, and the wire merges the logs.
 
 ## 2. Thing: one row of the index (the map of all files)
@@ -61,4 +70,4 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 ## Rules
 
 - Data never goes in git. Commit only code, docs and test fixtures with fake data.
-- Parts depend only on `proto`, never on each other's internals.
+- Parts depend only on `proto`, never on each other's internals. The one exception is the core (kernel + mind + engines), which is a single unit, so mind uses kernel and engines directly.

@@ -2,7 +2,7 @@
 //! `Rules` is v1 (a few readable rules). `Scorer` is v2 (one cost in seconds).
 //! Both sit behind `Placer`, so either can be swapped without touching the rest.
 use crate::node::Node;
-use entity_proto::{Hash, Job, NodeId};
+use entity_proto::{Hash, Job, NodeId, WorkKind};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Placement {
@@ -29,6 +29,20 @@ pub fn eligible(job: &Job, n: &Node) -> bool {
         return false;
     }
     true
+}
+
+/// `needs.kind` pins work before any placer runs: real-time work runs only at the node
+/// holding the sensor (`near`, required); interactive work only on `near`, else on the
+/// device asking (`local`). Sessions and batch jobs stay free to move.
+pub fn pin(job: &Job, local: &str, nodes: &mut Vec<Node>) -> anyhow::Result<()> {
+    let only = match (job.needs.kind, &job.needs.near) {
+        (Some(WorkKind::Realtime), Some(near)) => near.as_str(),
+        (Some(WorkKind::Realtime), None) => anyhow::bail!("realtime work needs `near` (the node with the sensor)"),
+        (Some(WorkKind::Interactive), near) => near.as_deref().unwrap_or(local),
+        _ => return Ok(()),
+    };
+    nodes.retain(|n| n.id == only);
+    Ok(())
 }
 
 fn free_power(n: &Node) -> f32 {
@@ -131,6 +145,7 @@ mod tests {
             caps: Caps { cores, ram_gb: 16.0, speed: 1.0, ..Default::default() },
             state: State { idle_pct: idle, ram_free_gb: 8.0, on_ac: ac, battery_pct: batt, user_active: active, heat: 0.0 },
             holds: vec![],
+            env: None,
             time: None,
         }
     }
@@ -175,5 +190,21 @@ mod tests {
         // 1 KB input and heavy work: the 12-core mac wins.
         let heavy = Scorer { work_s: 600.0, ..Default::default() };
         assert_eq!(heavy.place(&job(Needs::default()), &[("b3:big".into(), 1000)], &f).unwrap().node, "mac");
+    }
+    #[test]
+    fn kind_pins_realtime_to_the_sensor_and_interactive_to_you() {
+        let rt = |near: Option<&str>| job(Needs { kind: Some(WorkKind::Realtime), near: near.map(String::from), ..Default::default() });
+        let mut f = fleet();
+        pin(&rt(Some("mini1")), "mac", &mut f).unwrap();
+        assert_eq!(f.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["mini1"]);
+        assert!(pin(&rt(None), "mac", &mut fleet()).is_err());
+        // Interactive stays on the device asking even though it is in use.
+        let mut f = fleet();
+        pin(&job(Needs { kind: Some(WorkKind::Interactive), ..Default::default() }), "mac", &mut f).unwrap();
+        assert_eq!(Rules.place(&job(Needs::default()), &[], &f).unwrap().node, "mac");
+        // Batch is free to move.
+        let mut f = fleet();
+        pin(&job(Needs { kind: Some(WorkKind::Batch), ..Default::default() }), "mac", &mut f).unwrap();
+        assert_eq!(f.len(), 3);
     }
 }

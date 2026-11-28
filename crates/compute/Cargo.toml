@@ -17,3 +17,6 @@ anyhow.workspace = true
 blake3.workspace = true
 ulid.workspace = true
 chrono.workspace = true
+tokio.workspace = true
+entity-wire = { path = "../wire" }
+iroh = "=1.5.0"

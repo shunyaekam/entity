@@ -718,8 +718,11 @@ dependencies = [
  "blake3",
  "chrono",
  "entity-proto",
+ "entity-wire",
+ "iroh",
  "serde",
  "serde_json",
+ "tokio",
  "ulid",
 ]
 

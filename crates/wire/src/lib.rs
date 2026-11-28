@@ -417,6 +417,21 @@ impl Node {
         bail!("no peer had {hash}")
     }
 
+    /// Pull a blob from one named peer into the store (BLAKE3-verified while streaming,
+    /// resuming from what is already local), then copy it to `out`. Returns bytes moved.
+    pub async fn fetch_from(&self, peer: EndpointId, hash: &str, out: &Path) -> Result<u64> {
+        let h = to_blob_hash(hash)?;
+        let mut got = 0;
+        if !self.store.blobs().has(h).await? {
+            let conn = self.endpoint.connect(peer, iroh_blobs::ALPN).await?;
+            let r = self.store.remote().fetch(conn.clone(), h).await;
+            conn.close(0u32.into(), b"done");
+            got = r?.total_bytes_read();
+        }
+        self.store.blobs().export(h, std::path::absolute(out)?).await?;
+        Ok(got)
+    }
+
     /// Ping a peer: its caps, plus round trip and whether the path is direct or relayed.
     pub async fn ping(&self, who: &str) -> Result<Value> {
         let id = self.find_peer(who)?;
@@ -518,6 +533,11 @@ impl Node {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
+}
+
+/// One JSON request on an open RPC connection (to reuse a connection across calls).
+pub async fn request(conn: &Connection, req: &Value) -> Result<Value> {
+    rpc_on(conn, req).await
 }
 
 async fn rpc_on(conn: &Connection, req: &Value) -> Result<Value> {

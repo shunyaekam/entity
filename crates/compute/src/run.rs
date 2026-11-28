@@ -6,6 +6,7 @@
 //! stdout and stderr are outputs too. The environment is pinned (LC_ALL, TZ,
 //! SOURCE_DATE_EPOCH) for reproducibility; there is no security sandbox on purpose.
 use crate::blob::{hex, Blobs};
+use crate::env::Envs;
 use anyhow::{bail, Context, Result};
 use entity_proto::{Hash, Job, NodeId};
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,7 @@ pub struct Runner {
     pub node: NodeId,
     pub blobs: Blobs,
     pub cache: Cache,
+    pub envs: Envs,
     pub work: PathBuf,
 }
 
@@ -79,19 +81,37 @@ impl Runner {
     pub fn open(node: &str, home: &Path) -> Result<Self> {
         let work = home.join("work");
         fs::create_dir_all(&work)?;
-        Ok(Self { node: node.into(), blobs: Blobs::open(home.join("blobs"))?, cache: Cache::open(home.join("cache"))?, work })
+        Ok(Self { node: node.into(), blobs: Blobs::open(home.join("blobs"))?, cache: Cache::open(home.join("cache"))?, envs: Envs::open(home), work })
     }
 
-    /// Answer from cache if possible (and the outputs are still held), else run.
+    /// The job as it runs here: `env` filled with this node's env. A job pinned to
+    /// another env is refused, so a result is never filed under an env it did not run in.
+    pub fn here(&self, job: &Job) -> Result<Job> {
+        let env = self.envs.env(&job.run)?;
+        match &job.env {
+            Some(e) if *e != env => bail!("env mismatch: job wants {e:.14}…, {} has {env:.14}…", self.node),
+            _ => Ok(Job { env: Some(env), ..job.clone() }),
+        }
+    }
+
+    /// A cached result for this exact job (env included), if its outputs are still held.
+    pub fn cached(&self, job: &Job) -> Option<Outcome> {
+        let o = self.cache.get(&job.key())?;
+        o.outputs.iter().all(|(_, h)| self.blobs.has(h)).then_some(o)
+    }
+
+    /// Answer from cache if allowed and possible, else run (and cache, if allowed).
     pub fn run(&self, job: &Job) -> Result<Outcome> {
-        let key = job.key();
-        if let Some(o) = self.cache.get(&key) {
-            if o.outputs.iter().all(|(_, h)| self.blobs.has(h)) {
+        let job = self.here(job)?;
+        if job.cache {
+            if let Some(o) = self.cached(&job) {
                 return Ok(o);
             }
         }
-        let o = self.execute(job)?;
-        self.cache.put(&o)?;
+        let o = self.execute(&job)?;
+        if job.cache {
+            self.cache.put(&o)?;
+        }
         Ok(o)
     }
 
@@ -179,10 +199,19 @@ mod tests {
         let b = r.run(&job).unwrap();
         assert!(b.cached);
         assert_eq!(a.outputs, b.outputs);
+        assert_eq!(a.key, r.here(&job).unwrap().key(), "the key carries this node's env");
+        assert_ne!(a.key, job.key());
+        // A job pinned to another env is refused; cache=false always runs and never writes.
+        assert!(r.run(&Job { env: Some(entity_proto::hash_bytes(b"other os")), ..job.clone() }).is_err());
+        let fresh = Job { cache: false, ..job.clone() };
+        assert!(!r.run(&fresh).unwrap().cached);
+        let nc = Job { cache: false, run: vec!["echo".into(), "x".into()], ..job.clone() };
+        assert!(!r.run(&nc).unwrap().cached && !r.run(&nc).unwrap().cached);
+        assert!(r.cache.get(&r.here(&nc).unwrap().key()).is_none());
         // Failures are not cached.
         let bad = Job { run: vec!["false".into()], ..job };
         assert!(!r.run(&bad).unwrap().ok());
-        assert!(r.cache.get(&bad.key()).is_none());
+        assert!(r.cache.get(&r.here(&bad).unwrap().key()).is_none());
         fs::remove_dir_all(home).unwrap();
     }
 }

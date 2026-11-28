@@ -56,7 +56,26 @@ pub struct Node {
     /// Of the hashes asked about, the ones this node holds (a full list would not scale).
     #[serde(default)]
     pub holds: Vec<Hash>,
+    /// The env hash the asked-about command would run in here (see `env`).
+    #[serde(default)]
+    pub env: Option<Hash>,
     pub time: Option<Time>,
+}
+
+/// What an advert request asks about one job: which of these hashes are held,
+/// and what env this command would run in.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Ask {
+    #[serde(default)]
+    pub holds: Vec<Hash>,
+    #[serde(default)]
+    pub run: Vec<String>,
+}
+
+impl Ask {
+    pub fn job(job: &entity_proto::Job) -> Self {
+        Self { holds: job.inputs.clone(), run: job.run.clone() }
+    }
 }
 
 impl Node {
@@ -122,6 +141,7 @@ pub fn probe(id: &str) -> Node {
         caps: Caps { arch, cores, ram_gb: ram_gb as f32, gpu, npu, speed: 1.0, avail: avail.into(), usd_per_hr: 0.0 },
         state: State { idle_pct, ram_free_gb: ram_free_gb as f32, on_ac, battery_pct, user_active, heat: 0.0 },
         holds: vec![],
+        env: None,
         time: Some(entity_proto::now()),
     }
 }

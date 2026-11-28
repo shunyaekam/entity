@@ -212,8 +212,21 @@ fn topic() -> TopicId {
     TopicId::from_bytes(*blake3::hash(b"entity/events/0").as_bytes())
 }
 
+/// Options for `Node::start_with`. The default is what `Node::start` does.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Let paired peers push blobs into our store (iroh-blobs push; every byte is
+    /// BLAKE3-verified). Compute nodes use this so a caller can send a job's inputs
+    /// without the runner having to dial back.
+    pub accept_push: bool,
+}
+
 impl Node {
     pub async fn start(data: &Path) -> Result<Arc<Node>> {
+        Self::start_with(data, Options::default()).await
+    }
+
+    pub async fn start_with(data: &Path, opts: Options) -> Result<Arc<Node>> {
         let paths = Paths(data.to_path_buf());
         let key = load_key(&paths)?;
         let cfg = load_config(&paths);
@@ -232,8 +245,15 @@ impl Node {
             gossip: gossip.clone(), sender: Default::default(), allow, pending: Default::default(),
             handlers: Default::default(), sync_lock: Default::default(), paired: Default::default(),
         });
+        // Only paired peers reach the blobs ALPN at all (see `Allow`).
+        let events = opts.accept_push.then(|| {
+            let mask = iroh_blobs::provider::events::EventMask { push: iroh_blobs::provider::events::RequestMode::None, ..Default::default() };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            iroh_blobs::provider::events::EventSender::new(tx, mask)
+        });
         let router = Router::builder(endpoint)
-            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&node.store, None))
+            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&node.store, events))
             .accept(iroh_gossip::ALPN, gossip)
             .accept(RPC_ALPN, Rpc(node.clone()))
             .spawn();
@@ -417,6 +437,44 @@ impl Node {
         bail!("no peer had {hash}")
     }
 
+    /// Pull a blob from one named peer into the store (BLAKE3-verified while streaming,
+    /// resuming from what is already local), then copy it to `out`. Returns bytes moved.
+    /// `peer` may be a full address, for a peer that is not discoverable by id alone.
+    pub async fn fetch_from(&self, peer: impl Into<iroh::EndpointAddr>, hash: &str, out: &Path) -> Result<u64> {
+        let h = to_blob_hash(hash)?;
+        let mut got = 0;
+        if !self.store.blobs().has(h).await? {
+            let conn = self.endpoint.connect(peer, iroh_blobs::ALPN).await?;
+            let r = self.store.remote().fetch(conn.clone(), h).await;
+            conn.close(0u32.into(), b"done");
+            got = r?.total_bytes_read();
+        }
+        self.store.blobs().export(h, std::path::absolute(out)?).await?;
+        Ok(got)
+    }
+
+    /// Push a blob we hold to a peer that accepts pushes (`Options::accept_push`).
+    /// The peer verifies every chunk against the hash. Returns bytes sent.
+    pub async fn push_to(&self, peer: EndpointId, hash: &str) -> Result<u64> {
+        let h = to_blob_hash(hash)?;
+        let conn = self.endpoint.connect(peer, iroh_blobs::ALPN).await?;
+        let req = iroh_blobs::protocol::PushRequest::new(h, iroh_blobs::protocol::ChunkRangesSeq::root());
+        let r = self.store.remote().execute_push(conn.clone(), req).await;
+        conn.close(0u32.into(), b"done");
+        Ok(r?.payload_bytes_written)
+    }
+
+    /// Whether the store holds the whole blob.
+    pub async fn has(&self, hash: &str) -> Result<bool> {
+        Ok(self.store.blobs().has(to_blob_hash(hash)?).await?)
+    }
+
+    /// Copy a held blob out of the store to `out`.
+    pub async fn export(&self, hash: &str, out: &Path) -> Result<()> {
+        self.store.blobs().export(to_blob_hash(hash)?, std::path::absolute(out)?).await?;
+        Ok(())
+    }
+
     /// Ping a peer: its caps, plus round trip and whether the path is direct or relayed.
     pub async fn ping(&self, who: &str) -> Result<Value> {
         let id = self.find_peer(who)?;
@@ -518,6 +576,11 @@ impl Node {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
+}
+
+/// One JSON request on an open RPC connection (to reuse a connection across calls).
+pub async fn request(conn: &Connection, req: &Value) -> Result<Value> {
+    rpc_on(conn, req).await
 }
 
 async fn rpc_on(conn: &Connection, req: &Value) -> Result<Value> {

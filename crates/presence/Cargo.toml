@@ -1,0 +1,20 @@
+[package]
+name = "entity-presence"
+description = "Reaches you: push notifications via ntfy"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "entity-notify"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"

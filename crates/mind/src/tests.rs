@@ -19,6 +19,8 @@ fn parses_actions() {
     assert!(matches!(&a[1], Action::Scene(s) if s.things[0].id == "s"));
     assert_eq!(a[2], Action::Spawn { brief: "b".into(), model: None, node: None });
     assert_eq!(a[4], Action::Now("n".into()));
+    assert_eq!(parse_actions("<invoke name=\"spawn\">{\"brief\":\"b\",\"node\":\"n\"}</invoke>"),
+               vec![Action::Spawn { brief: "b".into(), model: None, node: Some("n".into()) }]);
     assert_eq!(parse_actions("just words"), vec![Action::Say("just words".into())]);
     assert!(parse_actions("  ").is_empty());
 }
@@ -167,6 +169,10 @@ async fn bridge_maps_shell_messages() {
     assert_eq!(bridge::inbound(&mind, &json!({"touch":{"thing":"point"}})).unwrap().kind, "you.touched");
     assert!(bridge::inbound(&mind, &json!({"said":"  "})).is_none());
     assert!(bridge::inbound(&mind, &json!({"other":1})).is_none());
+    // `working` without an agent behind it is not shown
+    mind.act(Action::Scene(serde_json::from_value(json!({"things":[{"id":"x","label":"X","state":"working","kind":"node"}]})).unwrap()), "mind");
+    assert_eq!((mind.scene().things[0].state, mind.scene().status), (ThingState::Idle, None));
+    mind.act(Action::Scene(serde_json::from_value(json!({"choices":[{"id":"ok","label":"Build it"}]})).unwrap()), "mind");
     // a restarted mind picks up the last scene
     assert_eq!(idle_mind(&k).scene().choices[0].label, "Build it");
 }

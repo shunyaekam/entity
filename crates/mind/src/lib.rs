@@ -30,8 +30,14 @@ pub enum Action {
 
 /// Pull actions out of a reply. Non-JSON lines are ignored; a reply with no actions at all is said as-is.
 pub fn parse_actions(text: &str) -> Vec<Action> {
-    let acts: Vec<Action> = text.lines().map(str::trim).filter(|l| l.starts_with('{'))
-        .filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let acts: Vec<Action> = text.lines().map(str::trim).filter_map(|l| {
+        if l.starts_with('{') { return serde_json::from_str(l).ok(); }
+        // Models sometimes write an action as a tool call: <invoke name="spawn">{…}</invoke>
+        let rest = l.strip_prefix("<invoke name=\"")?;
+        let (name, json) = rest.split_once("\">")?;
+        let v: Value = serde_json::from_str(json.trim().trim_end_matches("</invoke>").trim()).ok()?;
+        serde_json::from_value(json!({ name: v })).ok()
+    }).collect();
     if acts.is_empty() && !text.trim().is_empty() { vec![Action::Say(text.trim().into())] } else { acts }
 }
 
@@ -99,12 +105,15 @@ impl Mind {
 
     pub fn scene(&self) -> Scene { self.scene.lock().unwrap().clone() }
 
-    /// Show a scene. Nodes with running agents stay `working`; with no status given, one is
-    /// derived from the states, so it appears only while something is active.
+    /// Show a scene. `working` is the truth: a thing is working exactly while an agent runs for it.
+    /// With no status given, one is derived from the states, so it appears only while something is active.
     pub fn set_scene(&self, mut s: Scene) -> anyhow::Result<()> {
         {
             let busy = self.busy.lock().unwrap();
-            for t in &mut s.things { if busy.get(&t.id).is_some_and(|n| *n > 0) { t.state = ThingState::Working; } }
+            for t in &mut s.things {
+                let runs = busy.get(&t.id).is_some_and(|n| *n > 0);
+                if runs { t.state = ThingState::Working; } else if t.state == ThingState::Working { t.state = ThingState::Idle; }
+            }
         }
         if s.status.as_deref().is_none_or(|x| x.trim().is_empty()) { s.status = auto_status(&s); }
         let body = serde_json::to_value(&s)?;

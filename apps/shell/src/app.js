@@ -130,10 +130,12 @@ const STATES=['idle','working','needs','done'];
 const roleOf=k=>k==='person'||k==='face'?'person':k==='node'?'node':k==='variant'?'variant':k==='plan'?'plan':'thing';
 function list(role,withGone){const a=[];for(const it of items.values())if(it.role===role&&(withGone||!it.gone))a.push(it);return a}
 const mainP=()=>{for(const it of items.values())if(it.role==='person'&&(!it.gone||it.al>.003))return it;return null};
-// pictogram for a flow node, from its words (the Scene has no icon field yet)
-function iconOf(t){const s=(t.id+' '+t.label).toLowerCase();
+// pictogram for a flow node: the Scene's `icon` if we know it, else guessed from its words
+const ICONS={calendar:0,clock:0,schedule:0,trigger:0,server:1,cloud:1,code:1,machine:1,video:2,zoom:2,camera:2,link:3,web:3,url:3,send:3,ring:4,file:4,dot:4,message:5,mail:5,chat:5};
+const CICONS={yes:'yes',ok:'yes',accept:'yes',no:'no',decline:'no',talk:'talk',voice:'talk',next:'dot',go:'dot',more:'dot'};
+function iconOf(t){const k=String(t.icon||'').toLowerCase();if(k in ICONS)return ICONS[k];const s=(t.id+' '+t.label).toLowerCase();
  return /trigger|calendar|schedule|cron|when|time/.test(s)?0:/server|host|service|machine|db|backend|daemon/.test(s)?1:/zoom|video|meet|call|camera/.test(s)?2:/link|url|send|reply|share|deliver/.test(s)?3:/message|chat|mail|whatsapp|telegram|sms/.test(s)?5:4}
-function choiceIcon(c){const s=(c.id+' '+c.label).toLowerCase();
+function choiceIcon(c){const k=String(c.icon||'').toLowerCase();if(k in CICONS)return CICONS[k];const s=(c.id+' '+c.label).toLowerCase();
  return /decline|^no\b|cancel|reject|skip|not now|dismiss/.test(s)?'no':/talk|voice|discuss|speak|say/.test(s)?'talk':/accept|yes|ok|approve|confirm|allow|do it|go/.test(s)?'yes':'dot'}
 
 function applyScene(s0){
@@ -150,8 +152,8 @@ function applyScene(s0){
    if(it.state!==st){logS(`[scene] ${id}  ${it.state} → ${st}`);if(st==='done')it.flash=1;
     if(role==='person'){if(st==='done'){if(hadNodes)packet={t0:now,P:it};else it.replied=true}else it.replied=false}}}
   if(it.gone){it.fresh=true}
-  Object.assign(it,{gone:false,alt:1,hold:0,role,state:st,kind:String(t.kind||'thing'),label:String(t.label??''),sub:t.sub==null?'':String(t.sub)});
-  it.icon=iconOf(it);if(role==='variant'){it.vk=vk++;it.vn=nv}}
+  Object.assign(it,{gone:false,alt:1,hold:0,role,state:st,kind:String(t.kind||'thing'),label:String(t.label??''),sub:t.sub==null?'':String(t.sub),body:t.body==null?'':String(t.body)});
+  it.icon=iconOf(t);if(role==='variant'){it.vk=vk++;it.vn=nv}}
  const removed=[];
  for(const it of items.values())if(!ids.has(it.id)&&!it.gone){it.gone=true;it.alt=0;removed.push(it);logS(`[scene] − ${it.id}`)}
  cur=s;
@@ -237,7 +239,7 @@ function renderStatus(s){document.body.classList.toggle('busy',!!s);if(!s){stat.
 
 /* ---------------- quote bubble: a person's words, on touch */
 const quote=$('quote');let quoteOn=false,quoteTm=0;
-function showQuote(P){if(!P||!P.sub)return;quote.textContent=P.sub;quoteOn=true;quote.classList.add('on');clearTimeout(quoteTm);quoteTm=setTimeout(hideQuote,4800)}
+function showQuote(P){const q=P&&(P.body||P.sub);if(!q)return;quote.textContent=q;quoteOn=true;quote.classList.add('on');clearTimeout(quoteTm);quoteTm=setTimeout(hideQuote,4800)}
 function hideQuote(){quoteOn=false;quote.classList.remove('on')}
 function updateQuote(){if(!quoteOn&&!quote.classList.contains('on'))return;const x=v('rx'),y=v('ry'),r=v('rr');
  const qw=quote.offsetWidth,qh=quote.offsetHeight;const L=clamp(x+r*.4,8,W-qw-8),Tp=clamp(y-r*1.05-qh,8,H-qh-8);quote.style.transform=`translate(${L.toFixed(1)}px,${Tp.toFixed(1)}px)`}
@@ -528,7 +530,7 @@ function updateItems(dt,now){const k=1-Math.exp(-4*dt),ka=1-Math.exp(-2*dt),kh=1
   if(it.role==='node'){it.lx+=((it.tx??it.lx)-it.lx)*k*.8;it.ky+=((it.ty??it.ky)-it.ky)*k*.8}
   let tgt=it.alt;if(it.gone&&it.hold&&now<it.hold)tgt=1;if(it.role==='person'&&!it.gone&&knock)tgt=0;
   it.al+=(tgt-it.al)*(it.gone&&it.hold?kh:ka);if(Math.abs(tgt-it.al)<1e-3)it.al=tgt;
-  it.bd+=((it.role==='person'&&!it.gone&&!!it.sub)-it.bd)*(1-Math.exp(-1.8*dt));it.rp+=((it.replied?1:0)-it.rp)*(1-Math.exp(-4*dt));
+  it.bd+=((it.role==='person'&&!it.gone&&!!(it.body||it.sub))-it.bd)*(1-Math.exp(-1.8*dt));it.rp+=((it.replied?1:0)-it.rp)*(1-Math.exp(-4*dt));
   if(it.gone&&it.al<.003&&(!it.hold||now>it.hold)&&!(it.role==='node'&&v('dA')>.003))items.delete(it.id)}
  if(settleT&&now-settleT>6&&!list('node').length){settleT=0;S('settle',0)}}
 

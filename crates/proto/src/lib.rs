@@ -146,10 +146,59 @@ pub struct SceneThing {
     pub state: ThingState,
     /// node, photo, note, person, web, doc ... the true form the canvas should draw
     pub kind: String,
+    /// A pictogram name (see docs/contracts.md). Without it the canvas guesses from the words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// The thing's own content, e.g. a message's text. Shown on touch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+impl SceneThing {
+    pub fn new(id: &str, label: &str, kind: &str, state: ThingState) -> Self {
+        Self { id: id.into(), label: label.into(), sub: None, state, kind: kind.into(), icon: None, body: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Choice { pub id: String, pub label: String }
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    /// yes, no, talk, next. Without it the canvas guesses from the words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+/// A group of things in the depth view, drawn as a field of dots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Cluster {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub count: u64,
+    /// The kind of thing in the group (photo, person, code ...).
+    #[serde(default)]
+    pub kind: String,
+    /// How many dots to draw. Default: about 1.6 * sqrt(count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u32>,
+}
+
+/// What lies behind the blank screen: today, then everything, then the whole life.
+/// Sent on its own (`depth.set` event / `{"depth":…}` message), not inside a Scene,
+/// because it changes slowly and is not part of what the mind is saying now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Depth {
+    /// Up to 12 things touched today. `state: working` draws an agent's light on one.
+    #[serde(default)]
+    pub today: Vec<SceneThing>,
+    /// Up to 10 groups. The first photo group becomes the timeline strip.
+    #[serde(default)]
+    pub clusters: Vec<Cluster>,
+    /// First and last year of the user's life in the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<(i32, i32)>,
+}
 
 /// What the canvas shows. The mind sends meaning; the canvas draws.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -180,5 +229,17 @@ mod tests {
         let j = Job { id: "a".into(), run: vec!["echo".into()], inputs: vec![], needs: Needs::default(), env: None, cache: true, state: JobState::Queued, node: None, output: vec![] };
         let mut k = j.clone(); k.id = "b".into();
         assert_eq!(j.key(), k.key());
+    }
+    #[test]
+    fn scene_new_fields_are_optional() {
+        let s: Scene = serde_json::from_str(r#"{"things":[{"id":"a","label":"A","state":"idle","kind":"node"}],"choices":[{"id":"ok","label":"OK"}]}"#).unwrap();
+        assert_eq!(s.things[0].icon, None);
+        assert_eq!(s.choices[0].icon, None);
+        let t = SceneThing { icon: Some("server".into()), body: Some("hi".into()), ..SceneThing::new("a", "A", "node", ThingState::Idle) };
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(j.contains("\"icon\":\"server\""));
+        assert!(!serde_json::to_string(&SceneThing::new("a", "A", "node", ThingState::Idle)).unwrap().contains("icon"));
+        let d: Depth = serde_json::from_str(r#"{"today":[{"id":"p","label":"P","state":"working","kind":"photo"}],"clusters":[{"id":"c","name":"C","count":3,"kind":"photo"}],"span":[2007,2026]}"#).unwrap();
+        assert_eq!(d.span, Some((2007, 2026)));
     }
 }

@@ -1,0 +1,18 @@
+{
+  "name": "entity-shell",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "replay": "node dev/replay.mjs",
+    "replay:auto": "node dev/replay.mjs --auto --loop"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "ws": "^8"
+  }
+}

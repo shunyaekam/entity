@@ -1,0 +1,27 @@
+[package]
+name = "entity-shell"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "entity shell: the one app on every device"
+
+# Kept out of the root workspace on purpose: Tauri pulls in a large tree that
+# `cargo test` at the repo root should not have to build.
+[workspace]
+
+[lib]
+name = "entity_shell_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

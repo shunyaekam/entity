@@ -106,7 +106,7 @@ fn real_main() -> Result<()> {
                 bail!("no command after --");
             }
             let placer: Box<dyn Placer> = if scorer { Box::new(Scorer::default()) } else { Box::new(Rules) };
-            let job = Job { id: ulid::Ulid::new().to_string(), run: cmd, inputs, needs, state: JobState::Queued, node: None, output: vec![] };
+            let job = Job { id: ulid::Ulid::new().to_string(), run: cmd, inputs, needs, env: None, cache: true, state: JobState::Queued, node: None, output: vec![] };
             let fleet = fleet(&home, &me, &local, placer)?;
             let t = std::time::Instant::now();
             let (o, p) = fleet.submit(&job)?;

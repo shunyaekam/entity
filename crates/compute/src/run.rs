@@ -166,6 +166,8 @@ mod tests {
             run: vec!["sh".into(), "-c".into(), "wc -c < in/0 | tr -d ' '; cp $IN0 out/copy".into()],
             inputs: vec![input.clone()],
             needs: Needs::default(),
+            env: None,
+            cache: true,
             state: JobState::Queued,
             node: None,
             output: vec![],

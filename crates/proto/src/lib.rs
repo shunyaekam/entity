@@ -86,11 +86,23 @@ pub struct Needs {
     /// Prefer the node holding this data / sensor.
     #[serde(default)]
     pub near: Option<NodeId>,
+    #[serde(default)]
+    pub kind: Option<WorkKind>,
+    /// Spending cap for cloud nodes.
+    #[serde(default)]
+    pub max_usd: Option<f32>,
 }
+
+/// The four kinds of work, each placed differently (see docs/compute.md).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind { Realtime, Interactive, Session, Batch }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState { Queued, Running, Done, Failed }
+
+fn yes() -> bool { true }
 
 /// Work to run on the best machine. Identified by its command and input hashes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -101,6 +113,13 @@ pub struct Job {
     pub inputs: Vec<Hash>,
     #[serde(default)]
     pub needs: Needs,
+    /// Hash of the toolchain/platform the job runs in. Part of the cache key,
+    /// because the same command can give different bytes on different machines.
+    #[serde(default)]
+    pub env: Option<Hash>,
+    /// false for impure jobs that must never be served from cache.
+    #[serde(default = "yes")]
+    pub cache: bool,
     pub state: JobState,
     pub node: Option<NodeId>,
     #[serde(default)]
@@ -108,9 +127,9 @@ pub struct Job {
 }
 
 impl Job {
-    /// The cache key: the same command on the same inputs gives the same result.
+    /// The cache key: the same command on the same inputs in the same env gives the same result.
     pub fn key(&self) -> Hash {
-        hash_bytes(serde_json::to_string(&(&self.run, &self.inputs)).unwrap().as_bytes())
+        hash_bytes(serde_json::to_string(&(&self.run, &self.inputs, &self.env)).unwrap().as_bytes())
     }
 }
 
@@ -158,7 +177,7 @@ mod tests {
     }
     #[test]
     fn job_key_stable() {
-        let j = Job { id: "a".into(), run: vec!["echo".into()], inputs: vec![], needs: Needs::default(), state: JobState::Queued, node: None, output: vec![] };
+        let j = Job { id: "a".into(), run: vec!["echo".into()], inputs: vec![], needs: Needs::default(), env: None, cache: true, state: JobState::Queued, node: None, output: vec![] };
         let mut k = j.clone(); k.id = "b".into();
         assert_eq!(j.key(), k.key());
     }

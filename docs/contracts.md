@@ -50,11 +50,11 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 ## 4. Job: work to run on the best machine
 
 ```json
-{"id":"j1","run":["cmd","args…"],"inputs":["b3:…"],"needs":{"gpu":false,"ram_gb":2,"near":"backdesk"},
+{"id":"j1","run":["cmd","args…"],"inputs":["b3:…"],"needs":{"gpu":false,"ram_gb":2,"near":"backdesk","kind":"batch","max_usd":null},"env":"b3:…","cache":true,
  "state":"queued|running|done|failed","node":null,"output":["b3:…"]}
 ```
 
-- A job is fully described by its command and its input hashes. If the same command has already run on the same inputs, its cached output is reused.
+- A job is fully described by its command, its input hashes and its `env` (a hash of the platform and toolchain). If the same command has already run on the same inputs in the same env, its cached output is reused. Set `cache: false` for jobs whose result depends on the outside world.
 
 ## 5. Scene: what the canvas shows
 

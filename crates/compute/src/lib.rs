@@ -64,7 +64,7 @@ mod tests {
             placer: Box::new(Rules),
             log: Box::new(|_| {}),
         };
-        let job = Job { id: "j".into(), run: vec!["cat".into(), "in/0".into()], inputs: vec![input], needs: Needs { near: Some("flaky".into()), ..Default::default() }, state: JobState::Queued, node: None, output: vec![] };
+        let job = Job { id: "j".into(), run: vec!["cat".into(), "in/0".into()], inputs: vec![input], needs: Needs { near: Some("flaky".into()), ..Default::default() }, env: None, cache: true, state: JobState::Queued, node: None, output: vec![] };
         let (o, p) = fleet.submit(&job).unwrap();
         assert_eq!(p.unwrap().node, "me");
         assert_eq!(local.blobs.get(o.output("stdout").unwrap()).unwrap(), b"data");

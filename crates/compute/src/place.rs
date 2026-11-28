@@ -135,7 +135,7 @@ mod tests {
         }
     }
     fn job(needs: Needs) -> Job {
-        Job { id: "j".into(), run: vec!["true".into()], inputs: vec![], needs, state: JobState::Queued, node: None, output: vec![] }
+        Job { id: "j".into(), run: vec!["true".into()], inputs: vec![], needs, env: None, cache: true, state: JobState::Queued, node: None, output: vec![] }
     }
     fn fleet() -> Vec<Node> {
         vec![node("backdesk", 4, 90.0, true, None, false), node("mac", 12, 80.0, true, Some(90.0), true), node("mini1", 8, 100.0, true, Some(100.0), false)]

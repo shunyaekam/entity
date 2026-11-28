@@ -20,7 +20,8 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 | `mind.said`, `scene.set`, `mind.failed` | mind |
 | `agent.spawned`, `agent.done` | kernel (`agent.done` carries `ok` and `limited`) |
 | `file.new`, `file.changed`, `file.gone`, `file.written` | store, mind |
-| `message.in`, `message.out` | senses, hands |
+| `message.in`, `message.out` | senses, hands (body: `kind` telegram/imessage/mail, `from`, `chat`, `text`, `media` hashes) |
+| `hand.done` | hands (`hand`, `action`, `ok`, `result` or `error`) |
 | `job.queued`, `job.done` | compute |
 - The event log is append-only. Each node writes only its own log file, and the wire merges the logs.
 

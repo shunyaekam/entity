@@ -1,0 +1,12 @@
+[package]
+name = "entity-engines"
+description = "Drivers for model CLIs: claude -p, codex exec, gemini -p"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+entity-proto.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+chrono.workspace = true

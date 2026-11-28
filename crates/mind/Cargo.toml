@@ -1,0 +1,21 @@
+[package]
+name = "entity-mind"
+description = "The neuron loop: wake on an event, one model call, act, sleep"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "entity"
+path = "src/main.rs"
+
+[dependencies]
+entity-proto.workspace = true
+entity-kernel = { path = "../kernel" }
+entity-engines = { path = "../engines" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+ulid.workspace = true
+chrono.workspace = true

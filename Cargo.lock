@@ -115,6 +115,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "entity-compute"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "entity-proto",
+ "serde",
+ "serde_json",
+ "ulid",
+]
+
+[[package]]
 name = "entity-engines"
 version = "0.1.0"
 dependencies = [

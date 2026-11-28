@@ -1,5 +1,6 @@
 use super::*;
 use entity_engines::Fake;
+use entity_proto::ThingState;
 use std::time::Duration;
 
 fn tmp(name: &str) -> PathBuf {
@@ -16,7 +17,7 @@ fn parses_actions() {
     assert_eq!(a.len(), 5);
     assert_eq!(a[0], Action::Say("hi".into()));
     assert!(matches!(&a[1], Action::Scene(s) if s.things[0].id == "s"));
-    assert_eq!(a[2], Action::Spawn { brief: "b".into(), model: None });
+    assert_eq!(a[2], Action::Spawn { brief: "b".into(), model: None, node: None });
     assert_eq!(a[4], Action::Now("n".into()));
     assert_eq!(parse_actions("just words"), vec![Action::Say("just words".into())]);
     assert!(parse_actions("  ").is_empty());
@@ -114,4 +115,58 @@ async fn write_action_stays_in_data() {
     assert_eq!(std::fs::read_to_string(d.join("notes/a.md")).unwrap(), "x");
     assert!(!d.parent().unwrap().join("escape.md").exists());
     assert!(k.events().iter().any(|e| e.kind == "mind.failed"));
+}
+
+fn scenes(evs: &[Event]) -> Vec<Scene> {
+    evs.iter().filter(|e| e.kind == "scene.set").filter_map(|e| serde_json::from_value(e.body.clone()).ok()).collect()
+}
+
+fn idle_mind(k: &Arc<Kernel>) -> Arc<Mind> {
+    let f = Fake::new(|_: &Task| Ok(String::new()));
+    Mind::new(k.clone(), f.clone(), Arc::new(move |_: &str| f.clone() as Arc<dyn Engine>), "fake").unwrap()
+}
+
+#[tokio::test]
+async fn spawn_on_node_marks_working_then_done() {
+    let d = tmp("node");
+    let k = Kernel::open(&d, "n1").unwrap();
+    let think = Fake::new(|_: &Task| Ok(String::new()));
+    let worker = Fake::new(|t: &Task| if t.brief == "fail" { Err(EngineError::Failed { engine: "f".into(), message: "x".into() }) } else { Ok("ok".into()) });
+    let pick: Picker = Arc::new(move |_m: &str| worker.clone() as Arc<dyn Engine>);
+    let mind = Mind::new(k.clone(), think, pick, "fake").unwrap();
+    let scene: Scene = serde_json::from_value(json!({"caption":"I'll build it.","things":[
+        {"id":"server","label":"Server","state":"idle","kind":"node","icon":"server"},
+        {"id":"mail","label":"Mail","state":"idle","kind":"node"}],"edges":[["server","mail"]]})).unwrap();
+    mind.act(Action::Scene(scene), "mind");
+    assert_eq!(mind.scene().status, None); // nothing active, no status
+    mind.act(Action::Spawn { brief: "build".into(), model: None, node: Some("server".into()) }, "mind");
+    mind.act(Action::Spawn { brief: "fail".into(), model: None, node: Some("mail".into()) }, "mind");
+    let evs = wait_for(&k, |e| e.iter().filter(|e| e.kind == "agent.done").count() == 2).await;
+    let ss = scenes(&evs);
+    assert!(ss.iter().any(|s| s.things[0].state == ThingState::Working && s.status.as_deref().is_some_and(|x| x.contains("working"))));
+    let last = mind.scene();
+    assert_eq!(last.things[0].state, ThingState::Done);
+    assert_eq!(last.things[1].state, ThingState::Needs);
+    assert_eq!(last.things[0].icon.as_deref(), Some("server"));
+    assert_eq!(last.status.as_deref(), Some("1 thing needs you"));
+    assert_eq!(scenes(&k.events()).last(), Some(&last));
+}
+
+#[tokio::test]
+async fn bridge_maps_shell_messages() {
+    let d = tmp("bridge");
+    let k = Kernel::open(&d, "n1").unwrap();
+    let mind = idle_mind(&k);
+    mind.act(Action::Scene(serde_json::from_value(json!({"choices":[{"id":"ok","label":"Build it"}]})).unwrap()), "mind");
+    let ev = bridge::inbound(&mind, &json!({"said":"hi"})).unwrap();
+    assert_eq!((ev.kind.as_str(), &ev.body["text"]), ("you.said", &json!("hi")));
+    assert!(wakes(&ev));
+    let ev = bridge::inbound(&mind, &json!({"choice":{"id":"ok"}})).unwrap();
+    assert_eq!((ev.kind.as_str(), &ev.body["label"]), ("you.chose", &json!("Build it")));
+    assert!(wakes(&ev));
+    assert_eq!(bridge::inbound(&mind, &json!({"touch":{"thing":"point"}})).unwrap().kind, "you.touched");
+    assert!(bridge::inbound(&mind, &json!({"said":"  "})).is_none());
+    assert!(bridge::inbound(&mind, &json!({"other":1})).is_none());
+    // a restarted mind picks up the last scene
+    assert_eq!(idle_mind(&k).scene().choices[0].label, "Build it");
 }

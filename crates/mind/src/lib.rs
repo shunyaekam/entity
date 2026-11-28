@@ -2,11 +2,14 @@
 //! make ONE engine call, run the actions it returns, sleep.
 use entity_engines::{finish, Engine, EngineError, Part, Task};
 use entity_kernel::{Agent, AgentState, Kernel, Transcript};
-use entity_proto::{Event, LineType, Scene, TranscriptLine};
+use entity_proto::{Event, LineType, Scene, ThingState, TranscriptLine};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+pub mod bridge;
 
 pub const RULES: &str = include_str!("rules.md");
 pub const WORKER_RULES: &str = include_str!("worker.md");
@@ -18,7 +21,9 @@ pub const WORKER_TOOLS: &[&str] = &["Read", "Write", "Edit", "Bash", "Glob", "Gr
 pub enum Action {
     Say(String),
     Scene(Scene),
-    Spawn { brief: String, #[serde(default)] model: Option<String> },
+    /// `node`: the id of the scene thing this work belongs to. It goes `working` while the agent
+    /// (and the agents it spawns) run, then `done` (or `needs` if it failed), with no model call.
+    Spawn { brief: String, #[serde(default)] model: Option<String>, #[serde(default)] node: Option<String> },
     Write { path: String, content: String },
     Now(String),
 }
@@ -32,7 +37,7 @@ pub fn parse_actions(text: &str) -> Vec<Action> {
 
 /// Cheap rules: which events are worth a model call.
 pub fn wakes(ev: &Event) -> bool {
-    if ev.source == "mind" || ev.kind == "agent.spawned" || ev.kind.ends_with(".tick") { return false; }
+    if ev.source == "mind" || ev.kind == "agent.spawned" || ev.kind.ends_with(".tick") || ev.kind.ends_with(".set") { return false; }
     !(ev.kind == "you.said" && ev.body["text"].as_str().is_none_or(|t| t.trim().is_empty()))
 }
 
@@ -59,6 +64,20 @@ pub struct Mind {
     pub pick: Picker,
     pub worker_model: String,
     transcript: Mutex<Transcript>,
+    /// What the canvas shows now.
+    scene: Mutex<Scene>,
+    /// Scene node id -> number of agents running for it.
+    busy: Mutex<HashMap<String, usize>>,
+}
+
+/// "2 agents working · 1 thing needs you", or None when nothing is active.
+pub fn auto_status(s: &Scene) -> Option<String> {
+    let n = |st| s.things.iter().filter(|t| t.state == st).count();
+    let (w, needs) = (n(ThingState::Working), n(ThingState::Needs));
+    let mut parts = vec![];
+    if w > 0 { parts.push(format!("{w} agent{} working", if w == 1 { "" } else { "s" })); }
+    if needs > 0 { parts.push(format!("{needs} thing{} need{} you", if needs == 1 { "" } else { "s" }, if needs == 1 { "s" } else { "" })); }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 impl Mind {
@@ -70,7 +89,45 @@ impl Mind {
         std::fs::create_dir_all(k.data.join("work"))?;
         k.register(Agent { id: "mind".into(), parent: None, model: think.name(), state: AgentState::Running });
         let transcript = Mutex::new(Transcript::open(&k.data, "mind")?);
-        Ok(Arc::new(Self { k, think, pick, worker_model: worker_model.into(), transcript }))
+        // Start from the last scene in the log; nodes left `working` by a dead process are idle again.
+        let mut scene: Scene = k.events().iter().rev().find(|e| e.kind == "scene.set")
+            .and_then(|e| serde_json::from_value(e.body.clone()).ok()).unwrap_or_default();
+        for t in &mut scene.things { if t.state == ThingState::Working { t.state = ThingState::Idle; } }
+        if scene.status.is_some() { scene.status = auto_status(&scene); }
+        Ok(Arc::new(Self { k, think, pick, worker_model: worker_model.into(), transcript, scene: Mutex::new(scene), busy: Mutex::default() }))
+    }
+
+    pub fn scene(&self) -> Scene { self.scene.lock().unwrap().clone() }
+
+    /// Show a scene. Nodes with running agents stay `working`; with no status given, one is
+    /// derived from the states, so it appears only while something is active.
+    pub fn set_scene(&self, mut s: Scene) -> anyhow::Result<()> {
+        {
+            let busy = self.busy.lock().unwrap();
+            for t in &mut s.things { if busy.get(&t.id).is_some_and(|n| *n > 0) { t.state = ThingState::Working; } }
+        }
+        if s.status.as_deref().is_none_or(|x| x.trim().is_empty()) { s.status = auto_status(&s); }
+        let body = serde_json::to_value(&s)?;
+        *self.scene.lock().unwrap() = s;
+        self.k.emit(self.k.event("mind", "scene.set", body))
+    }
+
+    /// One more (+1) or one fewer (-1) agent on a scene node; redraws the scene when the node's state changes.
+    fn mark(&self, node: &str, delta: i32, ok: bool) {
+        let n = {
+            let mut busy = self.busy.lock().unwrap();
+            let n = busy.entry(node.into()).or_default();
+            *n = if delta > 0 { *n + 1 } else { n.saturating_sub(1) };
+            *n
+        };
+        // Read, change and emit under one lock, so two agents finishing at once both land.
+        let mut s = self.scene.lock().unwrap();
+        let Some(t) = s.things.iter_mut().find(|t| t.id == node) else { return };
+        let st = if n > 0 { ThingState::Working } else if ok { ThingState::Done } else { ThingState::Needs };
+        if t.state == st { return; }
+        t.state = st;
+        s.status = auto_status(&s);
+        let _ = self.k.emit(self.k.event("mind", "scene.set", serde_json::to_value(&*s).unwrap_or_default()));
     }
 
     /// The loop. Events are handled one at a time; the bus buffers what arrives meanwhile.
@@ -90,7 +147,7 @@ impl Mind {
     /// [rules, you.md] are stable (cacheable prefix); [now.md, recent, event, related files] change.
     pub fn context(&self, ev: &Event) -> Vec<Part> {
         let recent: Vec<String> = self.k.events().iter().rev()
-            .filter(|e| e.id != ev.id && matches!(e.kind.as_str(), "you.said" | "mind.said" | "agent.done"))
+            .filter(|e| e.id != ev.id && matches!(e.kind.as_str(), "you.said" | "you.chose" | "you.touched" | "mind.said" | "agent.done"))
             .take(10).collect::<Vec<_>>().into_iter().rev()
             .map(|e| format!("{} {}: {}", e.time.format("%H:%M"), e.kind, clip(&e.body.get("text").or(e.body.get("result")).unwrap_or(&e.body).to_string(), 300)))
             .collect();
@@ -100,6 +157,8 @@ impl Mind {
             Part::live("now", self.read("now.md")),
         ];
         if !recent.is_empty() { parts.push(Part::live("recent", recent.join("\n"))); }
+        let scene = self.scene();
+        if scene != Scene::default() { parts.push(Part::live("scene", serde_json::to_string(&scene).unwrap_or_default())); }
         parts.push(Part::live("event", serde_json::to_string(ev).unwrap_or_default()));
         for path in self.related(&ev.body) {
             if let Ok(text) = std::fs::read_to_string(self.k.data.join(&path)) {
@@ -151,8 +210,8 @@ impl Mind {
         let k = &self.k;
         let r = match a {
             Action::Say(text) => k.emit(k.event("mind", "mind.said", json!({"text": text}))),
-            Action::Scene(s) => k.emit(k.event("mind", "scene.set", serde_json::to_value(s).unwrap_or_default())),
-            Action::Spawn { brief, model } => { self.spawn(&brief, model.as_deref(), from); Ok(()) }
+            Action::Scene(s) => self.set_scene(s),
+            Action::Spawn { brief, model, node } => { self.spawn_on(&brief, model.as_deref(), from, node.as_deref()); Ok(()) }
             Action::Now(text) => {
                 let tmp = k.data.join("now.md.tmp");
                 std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, k.data.join("now.md"))).map_err(Into::into)
@@ -169,14 +228,20 @@ impl Mind {
 
     /// Start a child agent. Its transcript is its own file; its end becomes an `agent.done` event.
     pub fn spawn(self: &Arc<Self>, brief: &str, model: Option<&str>, parent: &str) -> String {
+        self.spawn_on(brief, model, parent, None)
+    }
+
+    /// Spawn for a scene node: the node shows `working` until this agent and its children finish.
+    pub fn spawn_on(self: &Arc<Self>, brief: &str, model: Option<&str>, parent: &str, node: Option<&str>) -> String {
         let id = format!("a{}", ulid::Ulid::new().to_string()[18..].to_lowercase());
         let model = model.unwrap_or(&self.worker_model).to_string();
         let engine = (self.pick)(&model);
         let k = self.k.clone();
         k.register(Agent { id: id.clone(), parent: Some(parent.into()), model: engine.name(), state: AgentState::Running });
-        let _ = k.emit(k.event("mind", "agent.spawned", json!({"id": id, "parent": parent, "model": engine.name(), "brief": brief})));
+        let _ = k.emit(k.event("mind", "agent.spawned", json!({"id": id, "parent": parent, "model": engine.name(), "brief": brief, "node": node})));
+        if let Some(n) = node { self.mark(n, 1, true); }
         let me = self.clone();
-        let (id2, brief, parent) = (id.clone(), brief.to_string(), parent.to_string());
+        let (id2, brief, parent, node) = (id.clone(), brief.to_string(), parent.to_string(), node.map(String::from));
         tokio::spawn(async move {
             let id = id2;
             let cwd = k.data.join("work");
@@ -192,7 +257,9 @@ impl Mind {
             let result = finish(engine.run(task), |l| { let _ = tr.write(l); }).await;
             let body = match &result {
                 Ok((text, session)) => {
-                    for a in parse_actions(text) { if let Action::Spawn { brief, model } = a { me.spawn(&brief, model.as_deref(), &id); } }
+                    for a in parse_actions(text) {
+                        if let Action::Spawn { brief, model, node: n } = a { me.spawn_on(&brief, model.as_deref(), &id, n.as_deref().or(node.as_deref())); }
+                    }
                     json!({"id": id, "parent": parent, "ok": true, "result": clip(text, 4000), "session": session})
                 }
                 Err(e) => {
@@ -201,6 +268,7 @@ impl Mind {
                 }
             };
             k.set_state(&id, if result.is_ok() { AgentState::Done } else { AgentState::Failed });
+            if let Some(n) = &node { me.mark(n, -1, result.is_ok()); }
             let _ = k.emit(k.event(&format!("agent.{id}"), "agent.done", body));
         });
         id

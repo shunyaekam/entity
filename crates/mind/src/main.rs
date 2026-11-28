@@ -1,17 +1,19 @@
-//! entity run | say "<text>" | tail      [--data <dir>]
+//! entity run [--ws[=addr] | --no-ws] | say "<text>" | tail      [--data <dir>]
+//!
+//! `run` also serves the shell on a websocket (default 127.0.0.1:7878, see apps/shell/README.md).
 //!
 //! Env: ENTITY_DATA (default ~/.entity), ENTITY_NODE (default hostname),
-//!      ENTITY_MIND_MODEL (default sonnet), ENTITY_WORKER_MODEL (default sonnet).
+//!      ENTITY_MIND_MODEL (default sonnet), ENTITY_WORKER_MODEL (default sonnet),
+//!      ENTITY_WS (websocket address, default 127.0.0.1:7878).
 use entity_kernel::{inbox_push, Kernel};
+use entity_mind::bridge::{self, jsonl_files, Follow};
 use entity_mind::Mind;
 use entity_proto::{Event, TranscriptLine};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const USAGE: &str = "usage: entity run | say \"<text>\" | tail   [--data <dir>]";
+const USAGE: &str = "usage: entity run [--ws[=addr] | --no-ws] | say \"<text>\" | tail   [--data <dir>]";
 
 fn env_or(key: &str, default: &str) -> String { std::env::var(key).unwrap_or_else(|_| default.into()) }
 
@@ -33,8 +35,15 @@ async fn main() -> anyhow::Result<()> {
         data = PathBuf::from(args.remove(i + 1));
         args.remove(i);
     }
+    let mut ws = Some(env_or("ENTITY_WS", bridge::DEFAULT_ADDR));
+    args.retain(|a| match a.as_str() {
+        "--no-ws" => { ws = None; false }
+        "--ws" => false,
+        a if a.starts_with("--ws=") => { ws = Some(a[5..].into()); false }
+        _ => true,
+    });
     match args.first().map(String::as_str) {
-        Some("run") => run(data).await,
+        Some("run") => run(data, ws).await,
         Some("say") if args.len() > 1 => {
             let text = args[1..].join(" ");
             inbox_push(&data, &Event::new(&node(), "you", "you.said", serde_json::json!({"text": text})))
@@ -44,39 +53,20 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn run(data: PathBuf) -> anyhow::Result<()> {
+async fn run(data: PathBuf, ws: Option<String>) -> anyhow::Result<()> {
     let node = node();
     let k = Kernel::open(&data, &node)?;
     let think = entity_engines::by_name(&env_or("ENTITY_MIND_MODEL", "sonnet"));
     let mind = Mind::new(k.clone(), think, std::sync::Arc::new(entity_engines::by_name), &env_or("ENTITY_WORKER_MODEL", "sonnet"))?;
     k.watch_inbox(Duration::from_millis(250));
     eprintln!("entity: node {node}, data {}, mind {}", data.display(), mind.think.name());
+    if let Some(addr) = ws {
+        eprintln!("entity: shell bridge on ws://{addr}");
+        let m = mind.clone();
+        tokio::spawn(async move { if let Err(e) = bridge::serve(m, &addr).await { eprintln!("entity: shell bridge on {addr} stopped: {e}"); } });
+    }
     mind.run().await;
     Ok(())
-}
-
-/// Reads new complete lines from files as they grow.
-#[derive(Default)]
-struct Follow { at: HashMap<PathBuf, u64> }
-
-impl Follow {
-    fn new_lines(&mut self, path: &Path) -> Vec<String> {
-        let Ok(mut f) = std::fs::File::open(path) else { return vec![] };
-        let at = self.at.entry(path.into()).or_insert(0);
-        let mut buf = String::new();
-        if f.seek(SeekFrom::Start(*at)).is_err() || f.read_to_string(&mut buf).is_err() { return vec![]; }
-        let Some(end) = buf.rfind('\n') else { return vec![] };
-        *at += end as u64 + 1;
-        buf[..end].lines().map(String::from).collect()
-    }
-    fn skip_to_end(&mut self, path: &Path) { self.at.insert(path.into(), std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)); }
-}
-
-fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
-    v.sort();
-    v
 }
 
 fn short(v: &Value, n: usize) -> String {

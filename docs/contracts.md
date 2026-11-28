@@ -11,13 +11,14 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 ```
 
 - `id`: a ULID, so ids sort by time.
-- `node`: the device where it happened.
+- `node`: the device where it happened. Node names use only `[A-Za-z0-9_-]`, because they double as log file names (`events/<node>.jsonl`).
 - `kind`: written `noun.verb`. Kinds in use:
 
 | Kind | From |
 |---|---|
 | `you.said`, `you.chose`, `you.touched` | the user (shell, CLI, voice) |
-| `mind.said`, `scene.set`, `mind.failed` | mind |
+| `mind.said`, `scene.set`, `mind.failed` | mind (`scene.set` carries a whole Scene) |
+| `depth.set` | whoever knows the depth view (carries a Depth) |
 | `agent.spawned`, `agent.done` | kernel (`agent.done` carries `ok` and `limited`) |
 | `file.new`, `file.changed`, `file.gone`, `file.written` | store, mind |
 | `message.in`, `message.out` | senses, hands |
@@ -60,12 +61,31 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 
 ```json
 {"caption":"Building the server now.","status":"1 agent working · 1 thing needs you",
- "things":[{"id":"server","label":"Server","sub":"runs 24/7 on backdesk","state":"idle|working|needs|done","kind":"node"}],
- "edges":[["trigger","server"]],"choices":[{"id":"accept","label":"Accept"}]}
+ "things":[{"id":"server","label":"Server","sub":"runs 24/7 on backdesk","state":"idle|working|needs|done","kind":"node","icon":"server"},
+           {"id":"ravi","label":"Ravi","state":"needs","kind":"person","body":"could you build me a server?"}],
+ "edges":[["trigger","server"]],"choices":[{"id":"accept","label":"Accept","icon":"yes"}]}
 ```
 
 - The mind sends meaning, and the canvas draws it. A whole update should be about 50 tokens.
 - Things in a scene must be shown in their true form. A scene never contains a chat.
+- An empty scene (`{}`) means a blank screen. `status` is present only while something is active.
+- Optional fields: `sub`, `icon` and `body` on a thing, `icon` on a choice. Without an icon the canvas guesses from the words.
+- `body` is the thing's own content (a message's text, a note's excerpt), shown on touch.
+- Thing icons: `calendar`, `server`, `video`, `link`, `message`, `ring` (the canvas also takes `clock`, `cloud`, `code`, `web`, `mail`, `file`). Choice icons: `yes`, `no`, `talk`, `next`.
+
+### Depth: what lies behind the blank screen
+
+Sent on its own, as a `depth.set` event (and `{"depth":…}` to the shell), not inside a Scene: it changes slowly and is not part of what the mind is saying now.
+
+```json
+{"today":[{"id":"p1","label":"Photo · this morning","state":"working","kind":"photo"}],
+ "clusters":[{"id":"people","name":"People","count":1284,"kind":"person","size":100}],
+ "span":[2007,2026]}
+```
+
+- `today`: up to 12 Scene things touched today (`working` = an agent is on it).
+- `clusters`: up to 10 groups drawn as dot fields; `size` (optional) is the number of dots. The first `photo` cluster becomes the timeline strip.
+- `span`: the first and last year of the user's life in the index (optional).
 
 ## Rules
 

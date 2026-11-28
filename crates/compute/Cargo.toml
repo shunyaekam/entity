@@ -20,3 +20,4 @@ chrono.workspace = true
 tokio.workspace = true
 entity-wire = { path = "../wire" }
 iroh = "=1.5.0"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

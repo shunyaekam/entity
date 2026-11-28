@@ -109,7 +109,8 @@ out/…        ──► every file becomes a blob;  stdout, stderr too
 cache/<key>.json = {key, node, exit, ms, outputs:[["stdout","b3:…"],["out/x.gz","b3:…"]]}
 ```
 
-- **Key** = `Job::key()` = BLAKE3(run, inputs). The same command on the same bytes is the same job everywhere.
+- **Key** = `Job::key()` = BLAKE3(run, inputs, env). `env` is the env of the node that runs the job: BLAKE3(os, arch, and for every tool the command calls, its resolved path + first line of `--version`, or the binary's hash). Tools inside `sh -c '…'` count too. Each node caches tool versions in `<home>/env.json` by path, size and mtime. So a Mac result is reused only for a job placed in the same env, never for a Linux one.
+- `cache: false` jobs never read or write any cache, local or remote.
 - **Cache records are tiny**, so they are gossiped as `job.done` events. Every node learns every result, and the output blobs stay where they are until someone asks for them.
 - Only successful runs (exit 0) are cached. A miss checks the local cache, then the chosen node's cache (shown in test step 5), then runs.
 - Outputs are fetched **lazily**. The prototype fetches eagerly because outputs are small. A result is also copied to backdesk, so a phone is never its only holder.
@@ -123,7 +124,7 @@ Jobs get full access to the machine, as the user wants. Only the things that sil
 |---|---|
 | working dir | fresh temp dir; inputs at `in/N`, `$IN0…`; outputs at `out/` |
 | env | cleared, except `PATH HOME USER`; `LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=0` |
-| tools | **gap**: `gzip` on macOS and `gzip` on Linux gave different bytes for the same job (see the test). Fix in §9. |
+| tools | in the key through `env` (§6): `gzip` on macOS and on Linux give different bytes, so they are different jobs |
 | impure jobs | mark `do_not_cache` (REAPI has the same flag), e.g. anything reading the network or the clock |
 
 ## 8. Moving things when the world changes
@@ -163,6 +164,13 @@ A rented node joins with an advert whose `avail` is `rented` and whose `usd_per_
 
 ## 9. Proto changes wanted
 
+Items 1–3 are now in proto and used. Still wanted:
+
+- `Job.output` should carry names (item 4).
+- The advert (`node::Node`: id, caps, state, holds, env) and `run::Outcome` (the cache record) as proto shapes, so other parts can read `job.done` events and adverts without depending on compute. The wire's own `caps` reply ({node, os, cpus, ram, gpu}) should become the same `caps` shape.
+
+Done:
+
 1. **The key needs the platform.** In the test, `gzip -6 -n` made 3 189 904 bytes on the Mac and 3 203 402 on backdesk, under the same `Job::key()`. Add an optional `Job.env: Option<Hash>` (a hash of the toolchain, or of the arch plus tool versions) to the key, as REAPI does with `platform`. The alternative is to reference tools by hash (`run[0] = "b3:…"`, the Unison/Nix style).
 2. `Job.cache: bool` (default true) for impure jobs.
 3. `Needs.kind: realtime|interactive|session|batch` and `Needs.max_usd`.
@@ -172,27 +180,46 @@ A rented node joins with an advert whose `avail` is `rented` and whose `usd_per_
 
 | Module | What |
 |---|---|
-| `node` | `Node {caps, state, holds}` + `probe()` (macOS and Linux: load, RAM, battery, HID idle) |
-| `place` | `Placer` trait; `Rules` (v1), `Scorer` (v2) |
+| `node` | `Node {caps, state, holds, env}` + `probe()` (macOS and Linux: load, RAM, battery, HID idle) |
+| `env` | the env hash: os, arch, tool paths + versions, cached per node |
+| `place` | `pin` (realtime → the `near` node with the sensor, interactive → `near` or the asking device); `Placer` trait; `Rules` (v1), `Scorer` (v2) |
 | `blob` | local CAS dir; streaming BLAKE3; verified `put` |
 | `run` | `Runner` (temp dir, pinned env, outputs → blobs) + `Cache` keyed by `Job::key()` |
-| `transport` | `Transport` trait; `Local`; `Ssh` (drives the same binary remotely: `advert/missing/put/cat/exec`); `Fleet::submit` = cache → place → push → run → fetch → retry |
+| `transport` | `Transport` trait; `Local`; `Ssh` (fallback: drives the same binary remotely: `advert/missing/put/cat/exec`); `Fleet::submit` = local cache → live adverts → pin → place → env → caches → push → run → fetch → retry |
+| `wire` | `Wire` transport over crates/wire (iroh) + the RPC methods `compute.caps`, `compute.missing`, `compute.cache_get`, `compute.run` |
+
+Over the wire the caller always dials: it pushes missing inputs into the runner's blob store (iroh-blobs push, accepted from paired peers only) and fetches outputs from it. The runner never dials back, so a short-lived CLI behind the macOS firewall works. Every byte is BLAKE3-verified in flight and again on entering the compute blob dir. The wire identity lives in `<home>/wire`, so one process per home: `serve` on the runner, and the CLI on the caller.
 
 ```sh
-# ~/.entity/compute/nodes.json
-[{"id":"mac"},{"id":"backdesk","ssh":"user01@backdesk"}]
-entity-compute --node mac run --needs gpu=false,near=backdesk --in big.txt -- sh -c 'gzip -9 -n -c in/0 > out/x.gz'
+# on each node: pair once, then serve
+entity-compute --home H pair          # prints a ticket;  other node: entity-compute --home H accept <ticket>
+entity-compute --home H serve
+# <home>/nodes.json: wire by default when the peer is paired; "via":"ssh" forces the fallback
+[{"id":"backdesk"}]
+[{"id":"backdesk","via":"ssh","ssh":"user01@backdesk"}]
+entity-compute run --needs near=backdesk,kind=batch [--no-cache] --in big.txt -- sh -c 'gzip -9 -n -c in/0 > out/x.gz'
 ```
 
-**Real test** (63 MB generated number list, Mac ↔ backdesk over SSH):
+**Wire test** (16 MB generated number list, `sort | gzip -6`, Mac ↔ backdesk over slow Wi-Fi, debug builds):
+
+| Step | Placed | What happened | Time |
+|---|---|---|---|
+| 1. near=backdesk | backdesk | 15.6 MB pushed (3.3 s), run 1.1 s, 4.6 MB fetched (13.4 s) | 18.5 s |
+| 2. same again | backdesk | **cache hit** in backdesk's env, after live adverts | 0.47 s |
+| 3. near=mac | mac | **ran**: Mac env differs, Linux result not reused (gzip bytes differ too) | 1.5 s |
+| 4. same again | — | local cache hit, no wire started | 0 ms |
+| 5–6. near=backdesk, cache=false, twice | backdesk | ran both times, nothing cached | 1.5 s each |
+
+A CLI call also spends ~1–2 s starting and closing its iroh endpoint.
+
+**Earlier SSH test** (63 MB generated number list, Mac ↔ backdesk; before `env` was in the key):
 
 | Step | Placed | Why | Time |
 |---|---|---|---|
 | 1. gzip -9, near=mac | mac | asked near mac | 3.9 s run |
-| 2. same job, near=backdesk | — | **cache hit**, the key ignores where | 0 ms |
+| 2. same job, near=backdesk | — | cache hit, because the key ignored the env (fixed since) | 0 ms |
 | 3. gzip -6, near=backdesk | backdesk | asked near backdesk; 63 MB pushed | 1.4 s run, 35 s total (SSH push) |
 | 4. same again | — | **cache hit** (computed on backdesk) | 0 ms |
 | 5. Mac cache deleted | backdesk | backdesk's own cache answered | 178 ms |
 | 6. sha256, no `near` | backdesk | holds the 63 MB input | 0.7 s |
 
-The swap to the wire: implement `Transport` over iroh (`missing` → `has?`, `push`/`fetch` → iroh-blobs, `run` → one RPC). Nothing else changes.

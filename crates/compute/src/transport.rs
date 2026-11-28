@@ -165,6 +165,15 @@ fn default_home() -> String {
     "~/entity-dev/compute".into()
 }
 
+/// The fast path, before asking anyone: the job may run here, and here already did it.
+pub fn cached_here(local: &Runner, job: &Job) -> Option<Outcome> {
+    let may_run_here = job.needs.near.as_deref().is_none_or(|n| n == local.node);
+    if !job.cache || !may_run_here {
+        return None;
+    }
+    local.here(job).ok().and_then(|j| local.cached(&j))
+}
+
 /// The whole fleet as one computer: cache, then place, then move bytes, then run.
 pub struct Fleet<'a> {
     pub local: &'a Runner,
@@ -178,11 +187,8 @@ impl Fleet<'_> {
     /// so a result made on one platform is only reused for a job placed on the same env.
     pub fn submit(&self, job: &Job) -> Result<(Outcome, Option<Placement>)> {
         let me = self.local.node.as_str();
-        // Fast path, before asking anyone: the job may run here, and here already did it.
-        if job.cache && job.needs.near.as_deref().is_none_or(|n| n == me) {
-            if let Some(o) = self.local.here(job).ok().and_then(|j| self.local.cached(&j)) {
-                return Ok((o, None));
-            }
+        if let Some(o) = cached_here(self.local, job) {
+            return Ok((o, None));
         }
         let sized: Vec<(Hash, u64)> = job.inputs.iter().map(|h| (h.clone(), self.local.blobs.size(h))).collect();
         let ask = Ask::job(job);
@@ -235,8 +241,10 @@ impl Fleet<'_> {
             Some(o) => o,
             None => {
                 for h in t.missing(&job.inputs)? {
-                    (self.log)(&format!("offering {h:.14}… to {}", t.id()));
+                    let t0 = Instant::now();
                     t.push(&h, &self.local.blobs)?;
+                    let size = crate::place::human(self.local.blobs.size(&h));
+                    (self.log)(&format!("pushed {h:.14}… ({size}) to {} in {} ms", t.id(), t0.elapsed().as_millis()));
                 }
                 t.run(job)?
             }

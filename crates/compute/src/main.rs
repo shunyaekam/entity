@@ -12,7 +12,7 @@
 use anyhow::{bail, Context, Result};
 use entity_compute::place::{human, Placer, Rules, Scorer};
 use entity_compute::run::Runner;
-use entity_compute::transport::{Fleet, Local, NodeConf, Ssh, Transport};
+use entity_compute::transport::{cached_here, Fleet, Local, NodeConf, Ssh, Transport};
 use entity_compute::wire::{find_peer, Wire};
 use entity_proto::{Job, JobState, Needs, WorkKind};
 use std::sync::Arc;
@@ -20,6 +20,10 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 fn main() {
+    // RUST_LOG=iroh=debug shows what the wire is doing.
+    if std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
+    }
     if let Err(e) = real_main() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -74,7 +78,7 @@ fn real_main() -> Result<()> {
         "serve" => {
             let rt = runtime()?;
             rt.block_on(async {
-                let node = entity_wire::Node::start(&home).await?;
+                let node = entity_wire::Node::start_with(&home, entity_wire::Options { accept_push: true }).await?;
                 entity_compute::wire::serve(&node, &me, home.clone())?;
                 tokio::time::timeout(std::time::Duration::from_secs(10), node.endpoint.online()).await.ok();
                 eprintln!("compute node {me} serving over the wire as {} ({} peers)", node.id(), node.peers().len());
@@ -153,11 +157,16 @@ fn real_main() -> Result<()> {
             }
             let placer: Box<dyn Placer> = if scorer { Box::new(Scorer::default()) } else { Box::new(Rules) };
             let job = Job { id: ulid::Ulid::new().to_string(), run: cmd, inputs, needs, env: None, cache, state: JobState::Queued, node: None, output: vec![] };
-            let w = WireCtx::start(&home)?;
-            let fleet = fleet(&home, &me, &local, placer, &w)?;
             let t = std::time::Instant::now();
-            let (o, p) = fleet.submit(&job)?;
-            let wall = t.elapsed().as_millis();
+            // A local hit needs no wire node at all.
+            let (o, p, wall) = match cached_here(&local, &job) {
+                Some(o) => (o, None, t.elapsed().as_millis()),
+                None => {
+                    let w = WireCtx::start(&home)?;
+                    let (o, p) = fleet(&home, &me, &local, placer, &w)?.submit(&job)?;
+                    (o, p, t.elapsed().as_millis())
+                }
+            };
             std::io::copy(&mut std::fs::File::open(local.blobs.path(o.output("stdout").unwrap())?)?, out)?;
             out.flush()?;
             std::io::copy(&mut std::fs::File::open(local.blobs.path(o.output("stderr").unwrap())?)?, &mut std::io::stderr())?;
@@ -198,7 +207,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 /// The wire node a client uses for one command (started only if nodes.json names a wire peer).
 struct WireCtx {
-    rt: tokio::runtime::Runtime,
+    rt: Option<tokio::runtime::Runtime>,
     node: Option<Arc<entity_wire::Node>>,
 }
 
@@ -208,15 +217,21 @@ impl WireCtx {
         let wants = confs(home)?.iter().any(|c| c.via.as_deref() != Some("ssh"));
         let paired = home.join("wire/peers.json").exists();
         let node = if wants && paired { Some(rt.block_on(entity_wire::Node::start(home)).context("start wire node (is `entity-compute serve` running on this home?)")?) } else { None };
-        Ok(Self { rt, node })
+        Ok(Self { rt: Some(rt), node })
+    }
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.rt.as_ref().unwrap().handle().clone()
     }
 }
 
 impl Drop for WireCtx {
     fn drop(&mut self) {
+        let rt = self.rt.take().unwrap();
+        // The store closes first and fast; don't wait out QUIC draining or idle threads.
         if let Some(n) = self.node.take() {
-            self.rt.block_on(n.shutdown());
+            rt.block_on(async { tokio::time::timeout(std::time::Duration::from_millis(300), n.shutdown()).await.ok() });
         }
+        rt.shutdown_timeout(std::time::Duration::from_millis(100));
     }
 }
 
@@ -234,7 +249,7 @@ fn fleet<'a>(home: &std::path::Path, me: &str, local: &'a Runner, placer: Box<dy
         let peer = w.node.as_ref().and_then(|n| find_peer(n, c.wire.as_deref().unwrap_or(&c.id)).map(|p| (n, p)));
         match (c.via.as_deref(), peer, c.ssh) {
             (Some("ssh"), _, Some(target)) | (None, None, Some(target)) => nodes.push(Box::new(Ssh { id: c.id, target, bin: c.bin, home: c.home })),
-            (Some("wire") | None, Some((n, p)), _) => nodes.push(Box::new(Wire::new(&c.id, p, n.clone(), w.rt.handle().clone()))),
+            (Some("wire") | None, Some((n, p)), _) => nodes.push(Box::new(Wire::new(&c.id, p, n.clone(), w.handle()))),
             (via, _, _) => eprintln!("note: node {} unreachable (via {}: not a paired wire peer, no ssh target); skipped", c.id, via.unwrap_or("auto")),
         }
     }

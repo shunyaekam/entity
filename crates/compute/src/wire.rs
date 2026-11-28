@@ -2,18 +2,20 @@
 //! a node serves to paired peers:
 //!
 //!   compute.caps       {holds, run}  -> live advert (caps, state, holds, env)
-//!   compute.missing    {hashes}      -> the hashes not held
+//!   compute.missing    {hashes}      -> the hashes held neither as compute blobs nor wire blobs
 //!   compute.cache_get  {key}         -> Outcome | null (outputs made fetchable)
-//!   compute.run        {job}         -> {outcome, pulled, pull_ms}
+//!   compute.run        {job}         -> Outcome (outputs made fetchable)
 //!
-//! Bytes never ride the RPC: inputs are pulled by the runner from the caller, and outputs
-//! by the caller from the runner, as iroh blobs (BLAKE3-verified while streaming, and
-//! re-verified when they enter the compute blob dir).
+//! Bytes never ride the RPC. The caller always dials: it pushes missing inputs into the
+//! runner's wire store (iroh-blobs push, which the runner accepts from paired peers) and
+//! fetches outputs from it. Every byte is BLAKE3-verified while streaming, and again when
+//! it enters a compute blob dir. The runner never dials back, so a caller behind a
+//! firewall or without a published address still works.
 use crate::blob::Blobs;
 use crate::node::{Ask, Node};
 use crate::run::{Outcome, Runner};
 use crate::transport::{advert, Transport};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use entity_proto::{Hash, Job};
 use entity_wire::{Handler, Node as WireNode, RPC_ALPN};
 use iroh::endpoint::Connection;
@@ -21,7 +23,7 @@ use iroh::EndpointId;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A peer reached over the wire. The calls are sync (the `Transport` trait is), so each one
 /// blocks on the runtime that owns the wire node. Never call it from inside that runtime.
@@ -87,12 +89,12 @@ impl Transport for Wire {
     fn missing(&self, hashes: &[Hash]) -> Result<Vec<Hash>> {
         Ok(serde_json::from_value(self.call("compute.missing", json!({ "hashes": hashes }))?)?)
     }
-    /// Serve the blob from our wire store; the runner pulls it in `compute.run`.
     fn push(&self, hash: &Hash, from: &Blobs) -> Result<()> {
-        let got = self.rt.block_on(self.node.add(&from.path(hash)?))?;
-        if &got != hash {
-            bail!("blob store mismatch: {hash} hashed as {got}");
-        }
+        self.rt.block_on(async {
+            let got = self.node.add(&from.path(hash)?).await?;
+            anyhow::ensure!(&got == hash, "blob store mismatch: {hash} hashed as {got}");
+            self.node.push_to(self.peer, hash).await
+        })?;
         Ok(())
     }
     fn fetch(&self, hash: &Hash, into: &Blobs) -> Result<()> {
@@ -106,24 +108,24 @@ impl Transport for Wire {
         Ok(())
     }
     fn run(&self, job: &Job) -> Result<Outcome> {
-        let mut v = self.call("compute.run", json!({ "job": job }))?;
-        let pulled = v["pulled"].as_u64().unwrap_or(0);
-        if pulled > 0 {
-            eprintln!("  · {} pulled {} of input over the wire in {} ms", self.id, crate::place::human(pulled), v["pull_ms"]);
-        }
-        Ok(serde_json::from_value(v["outcome"].take())?)
+        Ok(serde_json::from_value(self.call("compute.run", json!({ "job": job }))?)?)
     }
     fn cache_get(&self, key: &Hash) -> Result<Option<Outcome>> {
         Ok(serde_json::from_value(self.call("compute.cache_get", json!({ "key": key }))?)?)
     }
 }
 
-fn handler<F, Fut>(f: F) -> Handler
+/// A method handler: runs `f` with the live wire node and the runner.
+fn method<F, Fut>(node: &Arc<WireNode>, r: &Arc<Runner>, f: F) -> Handler
 where
-    F: Fn(EndpointId, Value) -> Fut + Send + Sync + 'static,
+    F: Fn(Arc<WireNode>, Arc<Runner>, Value) -> Fut + Send + Sync + Copy + 'static,
     Fut: std::future::Future<Output = Result<Value>> + Send + 'static,
 {
-    Arc::new(move |peer, req| Box::pin(f(peer, req)))
+    let (w, r) = (Arc::downgrade(node), r.clone());
+    Arc::new(move |_peer, req| {
+        let (w, r) = (w.clone(), r.clone());
+        Box::pin(async move { f(w.upgrade().context("wire node shut down")?, r, req).await })
+    })
 }
 
 /// Make `hashes` fetchable from our wire store (referenced in place, not copied).
@@ -134,59 +136,61 @@ async fn offer(node: &WireNode, blobs: &Blobs, hashes: &[Hash]) -> Result<()> {
     Ok(())
 }
 
-/// Register the compute methods on a wire node, running jobs with the runner at `home`.
-pub fn serve(node: &Arc<WireNode>, me: &str, home: PathBuf) -> Result<()> {
-    let runner = Arc::new(Runner::open(me, &home)?);
-    let weak = Arc::downgrade(node);
-    let blocking = |r: Arc<Runner>, f: fn(&Runner, Value) -> Result<Value>| {
-        handler(move |_, req| {
-            let r = r.clone();
-            async move { tokio::task::spawn_blocking(move || f(&r, req)).await? }
-        })
-    };
-    node.on("compute.caps", blocking(runner.clone(), |r, req| {
-        let ask: Ask = serde_json::from_value(req)?;
-        Ok(json!(advert(r, &ask)?))
-    }));
-    node.on("compute.missing", blocking(runner.clone(), |r, req| {
-        let hs: Vec<Hash> = serde_json::from_value(req["hashes"].clone())?;
-        Ok(json!(hs.into_iter().filter(|h| !r.blobs.has(h)).collect::<Vec<_>>()))
-    }));
-    let (r, w) = (runner.clone(), weak.clone());
-    node.on("compute.cache_get", handler(move |_, req| {
-        let (r, w) = (r.clone(), w.clone());
-        async move {
-            let key = req["key"].as_str().unwrap_or_default();
-            let hit = r.cache.get(key).filter(|o| o.outputs.iter().all(|(_, h)| r.blobs.has(h)));
-            if let (Some(o), Some(node)) = (&hit, w.upgrade()) {
-                offer(&node, &r.blobs, &o.hashes()).await?;
-            }
-            Ok(json!(hit))
+/// Move pushed inputs from the wire store into the compute blob dir, re-verifying them.
+async fn take(node: &WireNode, blobs: &Blobs, hashes: &[Hash]) -> Result<()> {
+    for h in hashes.iter().filter(|h| !blobs.has(h)) {
+        if node.has(h).await? {
+            let tmp = blobs.path(h)?.with_extension("wire");
+            node.export(h, &tmp).await?;
+            let r = blobs.put_verified(h, std::fs::File::open(&tmp)?);
+            let _ = std::fs::remove_file(&tmp);
+            r?;
         }
-    }));
-    let (r, w) = (runner, weak);
-    node.on("compute.run", handler(move |peer, req| {
-        let (r, w) = (r.clone(), w.clone());
-        async move {
-            let node = w.upgrade().context("node shut down")?;
-            let job: Job = serde_json::from_value(req["job"].clone())?;
-            let t0 = Instant::now();
-            let mut pulled = 0;
-            for h in job.inputs.iter().filter(|h| !r.blobs.has(h)) {
-                let tmp = r.blobs.path(h)?.with_extension("wire");
-                pulled += node.fetch_from(peer, h, &tmp).await.with_context(|| format!("pull {h:.14}… from caller"))?;
-                let res = r.blobs.put_verified(h, std::fs::File::open(&tmp)?);
-                let _ = std::fs::remove_file(&tmp);
-                res?;
-            }
-            let pull_ms = t0.elapsed().as_millis() as u64;
-            let r2 = r.clone();
-            let o = tokio::task::spawn_blocking(move || r2.run(&job)).await??;
-            offer(&node, &r.blobs, &o.hashes()).await?;
-            Ok(json!({ "outcome": o, "pulled": pulled, "pull_ms": pull_ms }))
-        }
-    }));
+    }
     Ok(())
+}
+
+/// Register the compute methods on a wire node (started with `accept_push`), running jobs
+/// with the runner at `home`.
+pub fn serve(node: &Arc<WireNode>, me: &str, home: PathBuf) -> Result<()> {
+    let r = Arc::new(Runner::open(me, &home)?);
+    node.on("compute.caps", method(node, &r, caps));
+    node.on("compute.missing", method(node, &r, missing));
+    node.on("compute.cache_get", method(node, &r, cache_get));
+    node.on("compute.run", method(node, &r, run));
+    Ok(())
+}
+
+async fn caps(_: Arc<WireNode>, r: Arc<Runner>, req: Value) -> Result<Value> {
+    let ask: Ask = serde_json::from_value(req)?;
+    tokio::task::spawn_blocking(move || Ok(json!(advert(&r, &ask)?))).await?
+}
+
+async fn missing(node: Arc<WireNode>, r: Arc<Runner>, req: Value) -> Result<Value> {
+    let mut out = vec![];
+    for h in serde_json::from_value::<Vec<Hash>>(req["hashes"].clone())? {
+        if !r.blobs.has(&h) && !node.has(&h).await? {
+            out.push(h);
+        }
+    }
+    Ok(json!(out))
+}
+
+async fn cache_get(node: Arc<WireNode>, r: Arc<Runner>, req: Value) -> Result<Value> {
+    let hit = r.cache.get(req["key"].as_str().unwrap_or_default()).filter(|o| o.outputs.iter().all(|(_, h)| r.blobs.has(h)));
+    if let Some(o) = &hit {
+        offer(&node, &r.blobs, &o.hashes()).await?;
+    }
+    Ok(json!(hit))
+}
+
+async fn run(node: Arc<WireNode>, r: Arc<Runner>, req: Value) -> Result<Value> {
+    let job: Job = serde_json::from_value(req["job"].clone())?;
+    take(&node, &r.blobs, &job.inputs).await?;
+    let r2 = r.clone();
+    let o = tokio::task::spawn_blocking(move || r2.run(&job)).await??;
+    offer(&node, &r.blobs, &o.hashes()).await?;
+    Ok(json!(o))
 }
 
 #[cfg(test)]
@@ -207,7 +211,7 @@ mod tests {
             std::fs::create_dir_all(d.join("wire"))?;
             std::fs::write(d.join("wire/config.json"), format!("{{\"name\":\"{n}\"}}"))?;
         }
-        let (a, b) = rt.block_on(async { anyhow::Ok((WireNode::start(&ha).await?, WireNode::start(&hb).await?)) })?;
+        let (a, b) = rt.block_on(async { anyhow::Ok((WireNode::start(&ha).await?, WireNode::start_with(&hb, entity_wire::Options { accept_push: true }).await?)) })?;
         serve(&b, "b", hb.clone())?;
         rt.block_on(async { a.accept(&b.pair_ticket().await).await })?;
         let peer = find_peer(&a, "b").context("paired")?;
@@ -226,7 +230,7 @@ mod tests {
         assert_eq!((o.node.as_str(), p.unwrap().node.as_str(), o.cached), ("b", "b", false));
         assert_eq!(local.blobs.get(o.output("stdout").unwrap())?, b"300000\n");
         assert_eq!(o.output("out/copy"), Some(&input));
-        assert!(Runner::open("b", &hb)?.blobs.has(&input), "b pulled the input");
+        assert!(Runner::open("b", &hb)?.blobs.has(&input), "b got the input");
         let (o2, _) = fleet.submit(&job)?;
         assert!(o2.cached && o2.key == o.key);
         // b's own cache answers when ours is gone.

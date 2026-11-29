@@ -58,11 +58,12 @@ Rust workspace + Tauri v2 shell + Swift voice face (Python prototype as fallback
 # once, if cargo isn't found in zsh:
 echo '. "$HOME/.cargo/env"' >> ~/.zprofile && exec zsh -l
 
-cargo test --workspace                                # all tests
-cargo build --release                                 # every binary into target/release/ (or your build.target-dir)
+taskpolicy -b cargo gc test --workspace -j 2          # all tests (Mac: low priority, -j 2 to stay cool)
+taskpolicy -b cargo gc build --release -j 2           # every binary into target/release/ (prefer building on backdesk)
 
 # the Mac half (the mind + voice; backdesk runs the rest 24/7):
 ENTITY_DEPTH_FROM=ssh:user01@backdesk target/release/entity run --voice --wire
+sh deploy/mac-relay.sh run                            # one incremental pass of Mac live logs + Chrome → backdesk:~/.entity/in/mac-live/ (enable|disable|status for 15-min launchd agent)
 cd apps/shell && npm install && npm run dev           # the shell window (2nd terminal)
 (cd apps/face-swift && swift build -c release --scratch-path ~/.cache/entity-face-swift/build)  # the native face, once
 
@@ -71,10 +72,10 @@ target/release/entity sessions --on local,backdesk    # every Claude Code/Codex/
 node apps/shell/dev/replay.mjs --auto --loop          # demo without the real core
 ```
 
-`entity run` = mind + shell bridge + **live depth** (from the store index: `ENTITY_DB` or `~/.entity/index.sqlite`, or `--depth-from ssh:user@host` which copies the far index over ssh when it changes; `--no-depth` turns it off). Each other part is behind a flag: `--voice` starts the face (speaks every `mind.said`; the native Swift face `apps/face-swift` when built, else the Python one via `uv`), `--mic` also listens (native face: echo-cancelled, speakers OK; Python face: headphones), `--wire` starts `entity-wire serve` so event logs sync with paired nodes (pair once: `target/release/entity-wire pair` here, `entity-wire accept <ticket>` on the other node). Details: [docs/architecture.md](docs/architecture.md) §4.1.
+`entity run` = mind + shell bridge + **live depth** (from the store index: `ENTITY_DB` or `~/.entity/index.sqlite`, or `--depth-from ssh:user@host` which copies the far index over ssh when it changes; `--no-depth` turns it off) + **agent sessions watcher** (`--no-sessions` turns it off). Each other part is behind a flag: `--voice` starts the face (speaks every `mind.said`; the native Swift face `apps/face-swift` when built, else the Python one via `uv`), `--mic` also listens (native face: echo-cancelled, speakers OK; Python face: headphones), `--wire` starts `entity-wire serve` so event logs sync with paired nodes (pair once: `target/release/entity-wire pair` here, `entity-wire accept <ticket>` on the other node). Details: [docs/architecture.md](docs/architecture.md) §4.1.
 
 On the owner's Mac, `~/.cargo/config.toml` sets `build.target-dir = ~/.cache/cargo-target` so builds stay out of iCloud-synced `~/Documents`; there, read `target/` as `~/.cache/cargo-target/`.
 
 The data dir is `~/.entity` (`ENTITY_DATA`).
 
-**Split (since 2026-11-29): backdesk runs everything but the mind 24/7, the Mac runs the one mind** (`claude` is logged in only there). backdesk: user service `entity` = `entity run --no-senses --no-mind --wire` (`journalctl --user -u entity -f`; update with `cd ~/entity-dev/src && git pull && sh deploy/backdesk.sh`). Mac: the command above (`entity run --voice --wire`); events backdesk logs while the Mac sleeps are handled when it starts (`~/.entity/wire/relayed.json`). Optional login agent: `sh deploy/mac-agent.sh enable|disable`. To move the mind to backdesk: log in there, drop `--no-mind` from the unit, run the Mac with `--no-mind`. Details: [docs/architecture.md](docs/architecture.md) §4.1 "Run it split".
+**Split (since 2026-11-29; connectors + sessions services 2026-11-30): backdesk runs everything but the mind 24/7, the Mac runs the one mind** (`claude` is logged in only there). backdesk: user unit `entity` = `entity run --no-senses --no-mind --wire` (sessions on by default, nvm node v26.7.0 / Codex on PATH; `journalctl --user -u entity -f`) + `entity-connect.timer` (`entity connect --all` every 15 min, `Nice=15`, `IOSchedulingClass=idle`; `systemctl --user list-timers entity-connect.timer`; `journalctl --user -u entity-connect -f`). Update backdesk: `cd ~/entity-dev/src && git pull && sh deploy/backdesk.sh`. Mac: `entity run --voice --wire` (catch-up via `~/.entity/wire/relayed.json`), plus optional login agents `sh deploy/mac-agent.sh enable|disable|status` and `sh deploy/mac-relay.sh enable|disable|status|run` (both off by default). To move the mind to backdesk: log in there (or set `ENTITY_MIND_MODEL=codex`), drop `--no-mind` from the unit, run the Mac with `--no-mind`. Details: [docs/architecture.md](docs/architecture.md) §4.1 "Run it split".

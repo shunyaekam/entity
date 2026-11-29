@@ -73,6 +73,7 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 - An empty scene (`{}`) means a blank screen. `status` is present only while something is active.
 - Optional fields: `sub`, `icon` and `body` on a thing, `icon` on a choice. Without an icon the canvas guesses from the words.
 - `body` is the thing's own content (a message's text, a note's excerpt), shown on touch.
+- `kind` decides the form the canvas draws (no extra fields needed): `node` (form from its `icon`: server box, calendar page, meeting screen, browser card…), `person`, `message`, `photo` (a `body` that is an image URL/path is shown in the frame), `note`, `doc`, `web`, `calendar` (date read from the words), `video`, `code`, `plan`, `variant`, `cloud`. Unknown kinds get a generic drawing. See `apps/shell/README.md`.
 - Thing icons: `calendar`, `server`, `video`, `link`, `message`, `ring` (the canvas also takes `clock`, `cloud`, `code`, `web`, `mail`, `file`). Choice icons: `yes`, `no`, `talk`, `next`.
 
 ### Depth: what lies behind the blank screen

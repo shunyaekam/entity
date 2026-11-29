@@ -92,7 +92,9 @@ async function demo() {
   if (!await wait(3200)) return;
 
   // 2. he comes in, with a sketch of what I'd build
-  show({ caption: "He wants a server that sets up Zoom meetings automatically, 24/7. Here's what I'd build.", status: '1 agent reading · 1 new message', things: [ravi('needs'), ...nodes([]), plan], edges: EDGES });
+  // his message rides next to his face as a speech bubble while you read it
+  const said = { id: 'ravi-msg', label: 'Ravi', state: 'idle', kind: 'message', body: MSG };
+  show({ caption: "He wants a server that sets up Zoom meetings automatically, 24/7. Here's what I'd build.", status: '1 agent reading · 1 new message', things: [ravi('needs'), said, ...nodes([]), plan], edges: [...EDGES, ['ravi', 'ravi-msg']] });
   send(say('planner', 'sketch: 4 nodes · host=backdesk (idle 92%) · est 40 min · cost ≈ 0'));
   if (!await wait(5600)) return;
 

@@ -22,6 +22,7 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 | [docs/roadmap.md](docs/roadmap.md) | the v1 plan, the next round, the backlog, open questions |
 | [docs/contracts.md](docs/contracts.md) | the shared shapes (Event, Thing, TranscriptLine, Job, Scene, Depth) |
 | [docs/compute.md](docs/compute.md), [docs/face.md](docs/face.md) | deep designs of distributed compute and the voice |
+| [docs/data.md](docs/data.md) | life data: imports vs senses, where received bytes land, importer order, every online source and how to export it |
 | `CLAUDE.local.md` | **local only, gitignored**: hardware, the owner's data, migration plans, pending items, rules they set |
 
 ## Design principles (the short version)

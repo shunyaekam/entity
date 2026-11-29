@@ -41,7 +41,9 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 
 - **Personal data never goes in git.** The `.gitignore` covers scan/, data/, *.sqlite, *.db, .env, .claude/ and CLAUDE.local.md. Keep the owner's personal details out of public docs and commits.
 - Parts depend only on `crates/proto`. The core (kernel + mind + engines) is one unit; it also uses `entity-store` as a library for depth only (see docs/contracts.md).
-- Build in waves of subagents: one git worktree per part, a "done when" test for each, then a review, `cargo test --workspace`, merge to `main` and push. Cargo.lock conflicts: take ours, then re-run the tests.
+- Build in waves of subagents: one twig worktree per part, a "done when" test for each, then a review, `cargo test --workspace`, merge to `main` and push. Cargo.lock conflicts: take ours, then re-run the tests.
+  - Worktrees (twig = copy-on-write, near-zero disk): `git twig new -b part/<name> ../entity-<name> main` · `git twig list` · merge with `git merge part/<name>` on `main`, then `git twig remove ../entity-<name>` (never `git worktree add`, never force).
+  - Builds: run cargo through `cargo gc` (`cargo gc build`, `cargo gc test --workspace`); it drops artifacts no recent build uses. One-off reclaim: `cargo gc --unused`.
 - On backdesk, agents write only in `~/entity-dev/` and `~/.entity/`. Never modify, move or delete the owner's files there without asking.
 - No real messages or notifications are sent, and the real Messages DB or mail is never read, until the owner switches that sense on.
 - UI mockups are local HTML files, never published.

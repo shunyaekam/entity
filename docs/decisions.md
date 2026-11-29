@@ -132,3 +132,8 @@ Every design decision, in order, with the reason and what was rejected. **Add ne
 | A gesture can never be an outward act. flick-away on a proposal puts it away (z −3) and tells the mind; declining or replying still needs a choice (✓). | Principle 8. Rejected: "throwing a proposal away declines it" from primate-interface.md rule 10 as a direct action: declining may send a message as the owner. |
 | Views: the 8 px frame is always a grip for every gesture; the inside belongs to the view unless it posts `{entity:{affords:[…]}}` (grammar gestures only). | A model-written view must stay usable (its own hover/clicks) and still be a physical thing. |
 | Canvas blur for distance dropped (size + haze only; views still blur in CSS). | It stalled headless/software rendering (4 s input stalls seen), and blur alone is a weak depth cue. |
+
+### 2026-11-29 (disk: twig worktrees + cargo-gc)
+| Decision / event | Why / rejected |
+|---|---|
+| Per-part worktrees are made with **twig** (`git twig new`, v0.6.0, `cargo install git-twig`); builds run through **cargo-gc** (`cargo gc build/test`, `cargo install --git https://github.com/leostera/cargo-gc`). Shared target dir `~/.cache/cargo-target` stays. | The Mac disk filled with near-identical worktrees and build output. twig makes ordinary linked worktrees with APFS copy-on-write, so a new part costs almost no disk; cargo-gc removes build units no recent build uses (first `cargo gc --unused`: 5.0 G → 4.7 G, 103 tests pass). Rejected: `cargo clean` (rebuilds everything), plain `git worktree add` (full copy per part). |

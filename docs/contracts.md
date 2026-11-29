@@ -93,3 +93,4 @@ Sent on its own, as a `depth.set` event (and `{"depth":…}` to the shell), not 
 
 - Data never goes in git. Commit only code, docs and test fixtures with fake data.
 - Parts depend only on `proto`, never on each other's internals. The one exception is the core (kernel + mind + engines), which is a single unit, so mind uses kernel and engines directly.
+- Bend (2026-11-29): the core also uses `entity-store` **as a library**, only for `depth::from_file` (read-only index → Depth), so live depth needs no second copy of the depth code. Store does not depend on the core. The other parts (wire, face) are children the core starts as processes and talks to in events, not linked in.

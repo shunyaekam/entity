@@ -20,9 +20,9 @@ Phases: 0 safety (exports + backup) · 1 core loop · 2 agents · 3 wire + inter
 
 ### 7.2 Next round (proposed at end of wave 2, not started — "do not start new waves without the user's go-ahead")
 1. Isolate the mind's `claude` config.
-2. Show early years in depth span.
+2. ~~Show early years in depth span.~~ Done (body branch).
 3. Move compute's shared types into proto (+ other proto requests status.md §6).
-4. Connect the parts into one system: mind uses wire (event logs across nodes), compute over wire from the mind, store feeding depth live, face connected to `entity run`.
+4. Connect the parts into one system: ~~mind uses wire (event logs across nodes)~~, compute over wire from the mind, ~~store feeding depth live~~, ~~face connected to `entity run`~~. Done except compute (body branch: `entity run --voice --wire`).
 5. First real sense switched on (Telegram, or WhatsApp on a burner via whatsmeow).
 6. Move the mind to the host 24/7 (install/login `claude` there) once the wired link exists; Mac runs only the shell.
 7. Full (non-quick) hash scan of the host when it's safe (after backup).

@@ -64,7 +64,13 @@ Dependency order sketched: Kernel → Engines → Mind → Hands; Wire → Sync 
                                          │
  bridge: ws://127.0.0.1:7878 ── scene / event / transcript / depth ──► shell (Tauri) ── said / choice / touch ──► inbox
 ```
-Wire, compute and store are separate binaries not yet wired into the mind loop (store's depth feed reaches the shell via `replay.mjs --depth` or a `depth.set` event).
+`entity run` also starts **the body** (`crates/mind/src/body/`), each part behind a flag:
+```
+ store index (local file, or ssh copy of backdesk's) ──every 5 min / 10 s after file.* ──► depth.set ──► {"depth"} to shell
+ face (child: uv run face [--no-mic]) ──stdout you.said──► kernel        kernel ──mind.said──► face stdin {"say"}
+ entity-wire serve (child) ◄──► paired nodes: events/<node>.jsonl gossip; other nodes' new lines ──► bus (not re-logged)
+```
+Compute is still a separate binary, not called from the mind.
 
 ### 3.4 Shared contracts (`docs/contracts.md`, `crates/proto`)
 - **Event** `{id: ULID, time, node, source, kind "noun.verb", body, parent?}`. Node names `[A-Za-z0-9_-]` (also log file names `events/<node>.jsonl`). Each node writes only its own log; the wire merges logs.
@@ -74,14 +80,19 @@ Wire, compute and store are separate binaries not yet wired into the mind loop (
 - **Job** `{id, run[], inputs[hash], needs{gpu, ram_gb, near, kind realtime|interactive|session|batch, max_usd}, env?, cache (default true), state, node, output[hash]}`; `key() = BLAKE3(run, inputs, env)`.
 - **Scene** `{caption?, status?, things[{id,label,sub?,state idle|working|needs|done,kind,icon?,body?}], edges[[a,b]], choices[{id,label,icon?}]}`. Mind sends meaning (~50 tokens), canvas draws. Scenes never contain chats. `{}` = blank screen. Thing icons: calendar, server, video, link, message, ring (+clock, cloud, code, web, mail, file). Choice icons: yes, no, talk, next.
 - **Depth** `{today[≤12 SceneThing], clusters[≤10 {id,name,count,kind,size?}], span (first,last year)}` sent as `depth.set` / `{"depth":…}`.
-- Rules: data never in git; parts depend only on proto **except** the core unit (kernel+mind+engines). *(Actually broken further — see status.md §9.)*
+- Rules: data never in git; parts depend only on proto **except** the core unit (kernel+mind+engines), which also links `entity-store` for depth. *(Actually broken further — see status.md §9.)*
 
 ## 4. How each built part works and how to run it
 
 **Prereqs:** Rust via rustup (Mac had cargo 1.100.1; iroh crates need Rust ≥ 1.91). In zsh, cargo needs `. "$HOME/.cargo/env"` in `~/.zprofile` (user must add). Node/npm for the shell. `uv` + Python 3.12 for face. `claude` CLI logged in (currently only on the Mac).
 
 ### 4.1 Core loop — `crates/kernel`, `crates/engines`, `crates/mind`
-- Binary `entity` (in `crates/mind`): `entity run [--ws[=addr] | --no-ws] | say "<text>" | tail [--data <dir>]`.
+- Binary `entity` (in `crates/mind`): `entity run [--ws[=addr] | --no-ws] [--no-depth | --depth-from <path|ssh:user@host[:path]>] [--voice] [--mic] [--wire] | say "<text>" | tail [--data <dir>]`.
+- **One command for everything on the Mac:** `cargo build --release && ENTITY_DEPTH_FROM=ssh:user01@backdesk target/release/entity run --voice --wire`, then the shell (`cd apps/shell && npm run dev`). Ctrl-C/SIGTERM stops the children too.
+- The body (`crates/mind/src/body/`), started by `entity run`:
+  - **depth** (on unless `--no-depth`/`ENTITY_DEPTH_FROM=off`): reads the index read-only with `entity_store::depth::from_file` (a missing index is skipped, never created) on start, every `ENTITY_DEPTH_EVERY` s (default 300) and 10 s after `file.new/changed/gone`; emits `depth.set` (body = the Depth) only when it changed. Source: `--depth-from`/`ENTITY_DEPTH_FROM` = a path, or `ssh:user@host[:path]` (default path `~/.entity/index.sqlite`): `stat` over ssh, and only when size/mtime changed, `ssh -C … cat` into `<data>/depth/<host>.sqlite` (+ `.stamp`, so restarts don't re-copy). Measured: 34 MB index from backdesk in 26 s over Wi-Fi, then 0.4 s per check. Default without either: `ENTITY_DB` or `~/.entity/index.sqlite`.
+  - **voice** (`--voice`/`ENTITY_VOICE=1`; `--mic`/`ENTITY_MIC=1` adds the ear): child `uv run --project face face --node <node> [--no-mic]` (`ENTITY_FACE_DIR`, `ENTITY_UV`). Its stdout `you.said` lines are emitted as events; each `mind.said` goes to its stdin as `{"say":…}`. Without uv or the face dir: logged, everything else runs. Restarted if it dies after ≥30 s; the face exits when its stdin closes.
+  - **wire** (`--wire`/`ENTITY_WIRE=1`): child `entity-wire --data <data> serve` (next to the `entity` binary, or `ENTITY_WIRE_BIN`), or the one already serving that data dir (its `ctl.sock` answers). Sets `wire/config.json` `name` to the node name when missing (else the kernel's log would not be the one gossiped). New lines in other nodes' logs (`events/<other>.jsonl`, after start) go on the bus via `Kernel::publish`: they reach the shell and wake the mind. Run the mind on one node only (two minds would both answer); on backdesk run `entity-wire --data ~/.entity serve` alone.
   - Run from source: `cargo run -p entity-mind --bin entity -- run` (or `cargo build --release`).
   - Env: `ENTITY_DATA` (default `~/.entity`), `ENTITY_NODE` (default `hostname -s`), `ENTITY_MIND_MODEL` (default sonnet), `ENTITY_WORKER_MODEL` (default sonnet), `ENTITY_WS` (default `127.0.0.1:7878`), `ENTITY_CLAUDE` (path to claude binary).
 - Data dir layout: `events/<node>.jsonl`, `inbox.jsonl`, `agents/<id>.jsonl`, `agents/tree.json`, `now.md`, `you.md` (optional), `work/` (worker cwd), `secrets/`, `inbox/` (media), `senses/` (cursors).
@@ -105,7 +116,7 @@ Wire, compute and store are separate binaries not yet wired into the mind loop (
 - SQLite (rusqlite bundled) + FTS5 `unicode61` tokenizer; BLAKE3 hashes; `made` decided in `detect::made` (video counts as camera if it has a container creation date); empty files skipped; quick mode = header-only reads, dates from EXIF / container / filename / `YYYY/MM` folder.
 - FUSE lenses: `by/time`, `by/kind`, `by/source`, `by/text` — read-only symlinks to real files; no libfuse headers needed (mounts via fusermount3); **fuse feature does not build on macOS**.
 - Measured (one month ≈1,028 files / 3.6 GB on an old HDD): full scan 74–118 MB/s (disk-bound; CPU 2.9 s of 49 s); unchanged rescan 0.03 s; index ~0.7 MB per 1,000 files; `ls -l` on 992 photos via FUSE 0.2 s. Quick scan of ~41.6k files took 10 min 57 s reading ~1.3% of bytes, peak memory 16 MB; incremental re-run 0.08 s. Full-hash estimate for ~480 GB: 1.1–1.8 h (or ~1.2 h over gigabit).
-- Depth: span opens only at years with ≥3 dated things (`SPAN_MIN`), so very sparse early years are dropped; "today" uses relative-time labels ("3 months ago").
+- Depth (`depth::depth`, `depth::from_file` for read-only use by the mind): one thing opens a year in the span, except a leading single-thing year more than 5 years before the next (`SPAN_GAP`, a stray date); backdesk now shows 2007–2026. "today" takes kinds in turn (one import can't fill the row); things that arrived >2 days ago are labelled with their own month ("Photo · Nov 2019"), fresh ones relatively ("Note · 5 minutes ago").
 
 ### 4.4 Wire — `crates/wire`
 - iroh `=1.5.0`, iroh-blobs `=0.105.0`, iroh-gossip `=0.103.0`, iroh-tickets `=1.0.0`.

@@ -179,6 +179,13 @@ uv run python -m face.models     # fetch models into ~/.cache (one time)
 
 # live (asks for mic permission); events appended to an inbox, say lines tailed from a file
 uv run face --inbox ~/entity/inbox.jsonl --say ~/entity/say.jsonl
+
+# mouth only: never opens the mic, speaks say lines (what `entity run --voice` uses without --mic)
+uv run face --no-mic
+
+# in the loop: entity run starts the face itself (stdin = say lines, stdout = you.said events)
+entity run --voice          # speaks every mind.said
+entity run --mic            # also listens
 ```
 
 - **Output:** one `proto::Event` per line: `{"kind":"you.said","source":"face","body":{"text":…,"audio_ms":…,"latency_ms":…,"barge_in":true?}}`. These lines parse with `entity-proto`.

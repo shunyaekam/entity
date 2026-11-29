@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub mod body;
 pub mod bridge;
 
 pub const RULES: &str = include_str!("rules.md");

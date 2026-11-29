@@ -22,7 +22,7 @@ A personal operating system built as one closed loop through the world:
 | senses | `crates/senses` | brings the world in: Telegram, iMessage, mail |
 | presence | `crates/presence` | reaches you: phone push via ntfy (calls later) |
 | face | `face/` | local voice: speech in, speech out (Python prototype, see [docs/face.md](docs/face.md)) |
-| shell | `apps/shell` | the one app on every device: blank screen, depth, canvas |
+| shell | `apps/shell` | the one app on every device: the work at full fidelity, depth, canvas |
 
 Every part is swappable, and parts share nothing except `proto`.
 

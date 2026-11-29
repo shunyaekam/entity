@@ -5,7 +5,7 @@ Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain 
 ## 7. Roadmap
 
 ### 7.1 The v1 plan (2026-11-27 00:44) — "the Ravi demo, for real"
-A real message arrives → drawn as the thing it asks for → ✓ → agents build it → reply goes out, all in the blank-screen interface on the Mac with captions.
+A real message arrives → drawn as the thing it asks for → ✓ → agents build it → reply goes out, all in the shell on the Mac. (Written for the blank-screen interface of mockup 6; that direction was replaced on 2026-11-29 by the workbench direction, mockup 8 — see vision.md §1.3.)
 | Part | v1 | Later |
 |---|---|---|
 | Core | Rust program: event log, mind loop (one `claude -p` per event), agents, JSONL transcripts | engine handoff on limits, budget tracker |
@@ -14,16 +14,27 @@ A real message arrives → drawn as the thing it asks for → ✓ → agents bui
 | Senses | one chat app + typed/spoken input | cameras, always-on mic, location |
 | Actions | send reply, run shell on host | Chrome control, GUI control, lamp |
 | Engines | Claude CLI | Codex, Gemini, local models |
-| Interface | mockup 6 as Tauri app on Mac, captions + Mac voice | iPad/iPhone apps, live voice |
+| Interface | mockup 6 as Tauri app on Mac, captions + Mac voice (built; predates the 11-29 pivot) → workbench (mockup 8) once approved | iPad/iPhone apps, live voice |
 | Phone | push when something needs you | Live Activities, the entity calls you |
 Phases: 0 safety (exports + backup) · 1 core loop · 2 agents · 3 wire + interface · 4 messages in/out with ✓ gate · 5 your things in depth · 6 phone ping. **Status:** 1, 2, 3 done; 4 built but not switched on (needs tokens, no first app chosen); 5 done via quick scan (depth from real index); 6 built (ntfy) but not configured; 0 pending on user.
 
-### 7.2 Next round (proposed at end of wave 2, not started — "do not start new waves without the user's go-ahead")
+### 7.2 Next round
+
+**First (re-prioritised 2026-11-29): do the owner's daily work through entity.** Today that work is deep bouts in many Claude Code / Codex chats shuffled in a cramped VS Code UI, plus ads/creative work and research. Ahead of messaging senses:
+1. **Agent sessions as things**: Claude Code / Codex / Gemini as engines a session runs on; live sync/import of the existing agent session logs (`~/.claude`, `~/.codex`, Gemini) into the store and own transcript format, so any session opens, continues and merges across harnesses.
+2. **Browser surface** (system WebKit/Chromium in the shell; the entity can drive it).
+3. **Workbench shell**: mockup 8 into `apps/shell` once the owner approves it.
+4. **Ads / creative workbench** (videos, instruments, variants, simulate → ✓ publish).
+5. **Scene model** (branch `part/scene-model`, WIP): a distilled small model (<2B) that writes scenes fast; runs locally on MLX, trained on a Colab GPU. Dataset generator + `scene-check` + draft server + `entity run --draft` exist; 76 examples so far, target thousands. Waits on the owner's Colab sign-in.
+6. **Voice v1.5** (branch `part/face-swift`, in progress): native Swift face (FluidAudio), picked first by `entity run`.
+7. **backdesk mind**: service built and running; waits on the owner's `claude auth login` there. Then pair the wire.
+
+**Then (proposed at end of wave 2):**
 1. Isolate the mind's `claude` config.
 2. ~~Show early years in depth span.~~ Done (body branch).
 3. Move compute's shared types into proto (+ other proto requests status.md §6).
 4. Connect the parts into one system: ~~mind uses wire (event logs across nodes)~~, compute over wire from the mind, ~~store feeding depth live~~, ~~face connected to `entity run`~~. Done except compute (body branch: `entity run --voice --wire`).
-5. First real sense switched on (Telegram, or WhatsApp on a burner via whatsmeow). **Ready 2026-11-29**: both built, `entity setup telegram` / `entity setup whatsapp`; waits on the owner's bot token or pairing.
+5. First real sense switched on — **after the daily-work items above** (Telegram, or WhatsApp on a burner via whatsmeow). **Ready 2026-11-29**: both built, `entity setup telegram` / `entity setup whatsapp`; waits on the owner's bot token or pairing.
 6. Move the mind to the host 24/7 (install/login `claude` there) once the wired link exists; Mac runs only the shell.
 7. Full (non-quick) hash scan of the host when it's safe (after backup).
 8. Write the permanent docs (CLAUDE.md, docs/vision|architecture|decisions|status|roadmap.md, gitignored CLAUDE.local.md; add `CLAUDE.local.md` to `.gitignore`).

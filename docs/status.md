@@ -4,7 +4,7 @@ Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain 
 
 What exists right now. **Update this whenever a part is built, changed or found broken.**
 
-_Last updated: 2026-11-29 (backdesk 24/7 run, branch `part/backdesk-run`), 105 Rust tests (104 on Linux) (`cargo test --workspace`) + 12 JS tests (`cd apps/shell && npm test`) + 3 Go tests passing._
+_Last updated: 2026-11-29 (docs: interface pivot + WIP branches; earlier: backdesk 24/7 run), 105 Rust tests (104 on Linux) (`cargo test --workspace`) + 12 JS tests (`cd apps/shell && npm test`) + 3 Go tests passing._
 
 ## Built vs not built (as of `9a75a8c`)
 | Part | Status | Where |
@@ -16,7 +16,7 @@ _Last updated: 2026-11-29 (backdesk 24/7 run, branch `part/backdesk-run`), 105 R
 | store | **built** (scan full/quick, watch, query, dups, FUSE lenses Linux-only, hash, depth) | `crates/store` |
 | wire | **built** (iroh pairing, blobs, event-log gossip sync, JSON RPC) | `crates/wire` |
 | compute | **built** (adverts, rules/scorer placement, runner, result cache, env hash, SSH + wire transports) | `crates/compute`, `docs/compute.md` |
-| shell (canvas) | **built** for Mac (Tauri v2); every kind drawn in its true form (`src/forms.js`, gallery `dev/forms.html`); **`view` things** (model-written HTML in a sandboxed iframe) and `{"patch"}` messages (branch `genui-view`; demo `replay.mjs --view`); **the hand** (`src/touch.js`, [interaction.md](interaction.md)): tap / hold / drag / throw / flick-away / stack / pull-apart / spread / pinch / ⌘Z undo, each one reversible hand patch applied in the same frame (6.5 ms median input → drawn), sent to the mind as `you.touched`; dev page `src/index.html?demo=touch`, headless check `npm run touch-check` | `apps/shell` |
+| shell (canvas) | **built** for Mac (Tauri v2) from mockup 6-blank, i.e. **before the 2026-11-29 pivot** to the workbench direction (mockup 8, not yet in the shell); every kind drawn in its true form (`src/forms.js`, gallery `dev/forms.html`); **`view` things** (model-written HTML in a sandboxed iframe) and `{"patch"}` messages (branch `genui-view`; demo `replay.mjs --view`); **the hand** (`src/touch.js`, [interaction.md](interaction.md)): tap / hold / drag / throw / flick-away / stack / pull-apart / spread / pinch / ⌘Z undo, each one reversible hand patch applied in the same frame (6.5 ms median input → drawn), sent to the mind as `you.touched`; dev page `src/index.html?demo=touch`, headless check `npm run touch-check` | `apps/shell` |
 | senses | **built**: Telegram (+ `entity setup telegram`, allow list required), iMessage (opt-in), mail (IMAP IDLE), WhatsApp sidecar (Go, whatsmeow; built, never paired). Started and restarted by `entity run`. Mock-tested; Telegram flow also run with a real `claude -p` mind against a mock Bot API | `crates/senses`, `senses/whatsapp` |
 | hands | **partial**: shell, message.out (Telegram/iMessage/WhatsApp via sidecar), open; the mind runs them with `{"hand":…}`, outward ones only on the owner's choice. No browser/GUI/Android hands | `crates/hands` |
 | presence | **partial**: ntfy push only (`entity run` pushes when a thing starts needing you, if `secrets/ntfy` exists). No Live Activities/CallKit/FCM | `crates/presence` |
@@ -28,7 +28,10 @@ _Last updated: 2026-11-29 (backdesk 24/7 run, branch `part/backdesk-run`), 105 R
 | topic / embeddings / people / place filling | **not built** (people only from contacts files in quick depth) | — |
 | node app on iPad/iPhone/Android/Linux desktop | **not built** | — |
 | browser surface / Chrome extension | **not built** | — |
-| backup | **not built** (deferred by user) | — |
+| backup | **manual, running** (2026-11-29): delta mirror of backdesk home onto drive A (done, verified); drive B = living additive backup (`~/.entity/backup/backup-b.sh`). No automated snapshots (restic) yet | backdesk `~/.entity/backup/` (not in repo) |
+| scene model (distilled small model for scenes) | **WIP** on branch `part/scene-model`: dataset generator (76 examples), `scene-check`, draft server, `entity run --draft`; training waits on the owner's Colab sign-in | branch only |
+| face v1.5 (Swift, FluidAudio) | **WIP** on branch `part/face-swift`; `entity run` prefers the native face | branch only |
+| agent sessions as things (Claude Code/Codex/Gemini log import, live sync) | **not built** — top of the next round | — |
 | **backdesk 24/7 run** | **running** (2026-11-29): user unit `entity` (`entity run --no-senses --wire`, linger, restart on failure, journal); bridge on 127.0.0.1:7878, reached from the Mac by ssh tunnel; depth from the local index; wire serving (not paired yet). `claude` 2.1.332 installed natively, **not logged in**: the mind waits (`Engine::ready`) until the owner runs `claude auth login` there | `deploy/`, architecture §4.1 |
 
 ## Known bugs / rough edges (as of `9a75a8c`)

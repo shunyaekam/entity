@@ -47,7 +47,7 @@ Dependency order sketched: Kernel → Engines → Mind → Hands; Wire → Sync 
 | topic / embeddings / people / place filling | **not built** (people only from contacts files in quick depth) | — |
 | node app on iPad/iPhone/Android/Linux desktop | **not built** | — |
 | browser surface / Chrome extension | **not built** | — |
-| backup | **not built** (deferred by user) | — |
+| backup | **manual** (2026-11-29): backdesk home mirrored to drive A; drive B is the living additive backup. No automated snapshots yet (see status.md) | — |
 
 ### 3.3 How the system fits together today
 ```

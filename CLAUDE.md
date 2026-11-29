@@ -6,7 +6,8 @@ A JARVIS-like personal operating system meant to **replace the owner's computer*
 - The core is a plain, always-on loop. The **mind** is one fresh `claude -p` call per meaningful event, run on a subscription, never the API. **Workers** are disposable agents, each with one append-only transcript.
 - Memory is plain files plus a throwaway SQLite index: the index is the map, the files are the territory.
 - Devices are linked with iroh (no Tailscale or Syncthing).
-- The interface is a **blank screen you look into by depth**: today → everything → whole life. Things appear in their true form, agents show up as light moving on things, and the entity speaks in one short first-person caption.
+- The interface is **a tool you work through, JARVIS-style** (owner, 2026-11-29: "high throughput low text software that he uses as a tool to enhance"): the real work at full fidelity in the middle, point + speak, agents as hands on the object, compare variants, instruments on the object, one phrase → many parallel jobs. Mockup 8 (workbench) is the direction under evaluation; the earlier calm "blank screen + one caption" direction (6/7) was rejected.
+- **Next priority: do the owner's daily work through entity** (agent sessions, browser, workbench). See docs/roadmap.md §7.2.
 
 Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-2.0, at github.com/shunyaekam/entity.
 
@@ -17,7 +18,7 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 | [docs/vision.md](docs/vision.md) | why it exists, the owner's wishes, the design principles |
 | [docs/decisions.md](docs/decisions.md) | every decision in order, with the reason and what was rejected |
 | [docs/architecture.md](docs/architecture.md) | the 15 planned parts, how today's system fits, how to run each part |
-| [docs/interface.md](docs/interface.md) | UI mockups 0–6, what was liked and disliked; 6-blank is the accepted direction |
+| [docs/interface.md](docs/interface.md) | UI mockups 0–8, what was liked and disliked; 6/7 rejected on 2026-11-29, 8-workbench under evaluation |
 | [docs/status.md](docs/status.md) | what is built, what isn't, known bugs |
 | [docs/roadmap.md](docs/roadmap.md) | the v1 plan, the next round, the backlog, open questions |
 | [docs/contracts.md](docs/contracts.md) | the shared shapes (Event, Thing, TranscriptLine, Job, Scene, Depth) |
@@ -30,12 +31,11 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 
 1. **Physically grounded.** Every part maps to something real: devices, bytes, sensors, actuators, wires, compute, time. Reject invented categories (products, values, topics taxonomies, Gantt charts, device roles).
 2. **Less is more.** Don't build a part until its absence hurts.
-3. **Visual, low text, but "you can have some words".** Show the thing, plus one short first-person line saying what's happening.
-4. **Show the error, not the state.** The screen is blank when all is fine; only change and "needs you" (amber glow) appear.
-5. **Things, not chats.** Chats exist only in the debug layer (`d`). Fork and merge happen internally and show up as variants.
-6. **Modular and swappable.** Parts share only `proto`.
-7. **Own the data, local first.**
-8. **Maximum access, no permission gates, but everything is logged and reversible.** Outward commitments (speaking as the owner, replying, spending, logging in) get a ✓.
+3. **Low text, visual — and the work is the interface.** The real artifact at full fidelity is the screen; words only as a spoken command and tiny tags on objects. Chats exist only in the debug layer (`d`).
+4. **A tool that multiplies throughput, not a calm screen.** Point + speak; agents are hands on the object; compare, don't read; instruments on the object (coloured only by deviation); one phrase → many parallel jobs; simulate, then ✓. ("Show the error, blank when all is fine" was dropped 2026-11-29: it kept "low cognitive load" and lost "do astronomically more".)
+5. **Modular and swappable.** Parts share only `proto`.
+6. **Own the data, local first.**
+7. **Maximum access, no permission gates, but everything is logged and reversible.** Outward commitments (speaking as the owner, replying, spending, logging in) get a ✓.
 
 ## Rules for working on this repo
 
@@ -44,6 +44,9 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 - Build in waves of subagents: one twig worktree per part, a "done when" test for each, then a review, `cargo test --workspace`, merge to `main` and push. Cargo.lock conflicts: take ours, then re-run the tests.
   - Worktrees (twig = copy-on-write, near-zero disk): `git twig new -b part/<name> ~/worktrees/entity-<name> main` · `git twig list` · merge with `git merge part/<name>` on `main`, then `git twig remove ~/worktrees/entity-<name>` (never `git worktree add`, never force).
   - Builds: run cargo through `cargo gc` (`cargo gc build`, `cargo gc test --workspace`); it drops artifacts no recent build uses. One-off reclaim: `cargo gc --unused`.
+- **Delegate long or multi-step operations to subagents** to conserve the main chat's context.
+- **Data rules (owner):** no replicas of physical files, but NEVER lose novel information; commit history always stays intact. Never delete `~/.codex` (in use).
+- Worktrees live in `~/worktrees` (outside iCloud-synced `~/Documents`).
 - On backdesk, agents write only in `~/entity-dev/` and `~/.entity/`. Never modify, move or delete the owner's files there without asking.
 - No real messages or notifications are sent, and the real Messages DB or mail is never read, until the owner switches that sense on.
 - UI mockups are local HTML files, never published.

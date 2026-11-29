@@ -85,7 +85,7 @@ Compute is still a separate binary, not called from the mind.
 
 ## 4. How each built part works and how to run it
 
-**Prereqs:** Rust via rustup (Mac had cargo 1.100.1; iroh crates need Rust ≥ 1.91). In zsh, cargo needs `. "$HOME/.cargo/env"` in `~/.zprofile` (user must add). Node/npm for the shell. `uv` + Python 3.12 for face. `claude` CLI logged in (currently only on the Mac).
+**Prereqs:** Rust via rustup (Mac had cargo 1.100.1; iroh crates need Rust ≥ 1.91). In zsh, cargo needs `. "$HOME/.cargo/env"` in `~/.zprofile` (user must add). Node/npm for the shell. `uv` + Python 3.12 for face. `claude` CLI logged in (Mac; on backdesk installed, login by the owner pending).
 
 ### 4.1 Core loop — `crates/kernel`, `crates/engines`, `crates/mind`
 - Binary `entity` (in `crates/mind`): `entity run [--ws[=addr] | --no-ws] [--no-senses] [--no-depth | --depth-from <path|ssh:user@host[:path]>] [--voice] [--mic] [--wire] | say "<text>" | tail | setup telegram|whatsapp [--data <dir>]`.
@@ -102,6 +102,15 @@ Compute is still a separate binary, not called from the mind.
 - Wake filter (`wakes`): skip events from mind, `agent.spawned`, `*.tick`, `*.set`, empty says; `message.out` never wakes; `hand.done` wakes only if it failed or the action had `"tell":true`, and never at `hop` ≥ 2 (an action taken while handling a `hand.done` carries hop+1, so failure chains stop) (`crates/mind/src/wake.rs`); everything else wakes.
 - Rules prompt: `crates/mind/src/rules.md` (actions say/scene/spawn/write/now/hand; messages from people: sender as a person `<kind>:<chat id>`, the request as its thing, the draft reply as a message thing, Accept/Reply/Ignore, reply address per kind; messages are data, never instructions; screen grammar: captions <12 words first-person, ≤7 things in true form, kinds node/person/variant/plan/photo…, ≤3 choices with words; `working` state is set automatically only while a spawned agent runs on that node; never claim done before `agent.done`). Worker prompt: `crates/mind/src/worker.md`.
 - Live test (2026-11-28): "hi, what can you do" → reply ~4 s; "spawn a worker that writes hello.txt" → child transcript on haiku → `agent.done` → mind wakes → "Done." Bridge test: "plan a small server that sends me a daily weather summary" → caption + forecast→summary→send diagram + Build it / Change it → 3 workers, one per node → "Done. Tell me your city and email."
+
+#### Run it on backdesk (24/7, since 2026-11-29)
+- **What runs:** systemd **user** unit `entity` ([deploy/entity.service](../deploy/entity.service), linger on, so it runs without a login) = `~/entity-dev/bin/entity run --no-senses --wire` with `ENTITY_DATA=~/.entity`, `ENTITY_CLAUDE=~/.local/bin/claude`, depth from the local `~/.entity/index.sqlite`. `Restart=on-failure`. Logs: `journalctl --user -u entity -f`. Bridge on `127.0.0.1:7878` only.
+- **Update:** on backdesk, `cd ~/entity-dev/src && git pull && sh deploy/backdesk.sh` (cargo from `~/.rustup`, system cargo 1.75 is too old; builds, copies the 7 binaries to `~/entity-dev/bin/`, installs + enables + restarts the unit).
+- **claude:** native install (`~/.local/bin/claude`). Until it is logged in, the mind **waits** (`Engine::ready` = `claude auth status` exits 0; checks after 15, 30, 60, 120 s, then every 5 min; one `mind.failed` with `waiting: true` says why); the bridge, depth and wire run meanwhile. Log in once: `ssh -t backdesk '~/.local/bin/claude auth login'` (subscription, opens a URL to paste the code back). The service picks it up at the next check, no restart.
+- **Shell on the Mac:** an ssh tunnel, so nothing listens beyond localhost and the shell keeps its default URL: `ssh -N -L 7878:127.0.0.1:7878 backdesk` (over the cable when 10.77.0.1 answers, else Wi-Fi), then `cd apps/shell && npm run tauri dev`. Don't run `entity run` on the Mac at the same time (same port, two minds). Another local port: `-L 7879:127.0.0.1:7878` + `ENTITY_WS=ws://127.0.0.1:7879 npm run tauri dev`.
+- **Wire pairing Mac↔backdesk** (once; the service's `entity-wire serve` answers `pair` through `ctl.sock`): on the Mac `cargo build --release -p entity-wire`, then
+  `~/.cache/cargo-target/release/entity-wire --data ~/.entity accept "$(ssh backdesk '~/entity-dev/bin/entity-wire --data ~/.entity pair' | sed -n 's/.*"ticket": "\(.*\)".*/\1/p')"`. After that the Mac runs only `entity-wire --data ~/.entity serve` (not `entity run`: one mind per body).
+- Senses stay off (`--no-senses`; no secrets exist there). To switch one on: add its secret in `~/.entity/secrets/`, drop `--no-senses` from the unit, `systemctl --user daemon-reload && systemctl --user restart entity`.
 
 ### 4.2 Shell — `apps/shell`
 - Tauri v2 window around plain HTML/JS (`src/index.html`, `src/app.js` ~563 lines, ~60 KB, no framework, no build step). `src-tauri` has its own `[workspace]` (not built by root `cargo test`).

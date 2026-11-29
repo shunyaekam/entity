@@ -1,0 +1,139 @@
+# Architecture
+
+Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain or unverified.
+
+## 3. Architecture
+
+### 3.1 The 15 components as originally planned (2026-11-27 00:54)
+| # | Part | Physical job | Leading candidates (then) | Research questions (then) |
+|---|---|---|---|---|
+| 1 | Wire | move bytes between devices through any network | **iroh** (QUIC, hole-punching), iroh-blobs, iroh-gossip; alt libp2p, headscale | hole-punch reliability on mobile; self-host relay; iOS background |
+| 2 | Sync | same files on several devices | iroh-docs, **Loro**/Automerge CRDTs, or simply one writer per append-only file | is CRDT needed or does one-writer cover 95%? large media |
+| 3 | Store | life as plain files + throwaway indexes | folder tree, **tantivy** full-text, small CPU embedding model, EXIF + face clustering | reuse Immich's ML; indexing speed on 4 cores; where made/received lives |
+| 4 | Kernel | event log, scheduler, agent tree, budget | Rust + tokio, append-only JSONL | event schema, timers/wakeups, backpressure |
+| 5 | Engines | context → thought | `claude -p` stream-json, `codex exec --json`, `gemini -p`, ACP, local models | **ToS/rate limits of running subscription CLI from a daemon (biggest risk)**, resume, limit detection/handoff, cache hit rate — *research skipped by user* |
+| 6 | Mind | wake → decide → act → sleep | neuron loop, now.md, stable prefix | context budget per wake; fetching related things; when to wake vs apply a rule |
+| 7 | Face (voice) | real-time talking | Kyutai Unmute, Moshi, Pipecat/LiveKit, Parakeet/Whisper on MLX, Kokoro, Silero | <500 ms; barge-in; echo cancel; fast face/slow mind |
+| 8 | Canvas | show things and motion with few tokens | model sends meaning (JSON scene), renderer draws: WebGPU/Three.js, D2/Mermaid, tldraw; generated-UI protocols A2UI, MCP-UI | scene format ~50 tokens/update; later real-time diffusion (StreamDiffusion, LCM) skin |
+| 9 | Shell | one app on every device = a node | Tauri v2 | iOS limits; webview speed; auto-update |
+| 10 | Hands | act on computers | shell over the wire, Chrome DevTools Protocol/Playwright, macOS accessibility API, Android ADB/accessibility, computer use | sandboxing, routing tool calls, reliable GUI control |
+| 11 | Senses | bring the world in | Telegram Bot API, whatsmeow, mautrix bridges, iMessage chat.db/BlueBubbles, IMAP→Maildir, Android camera RTSP, mic, location, screen | WhatsApp ban risk, consent law, camera storage |
+| 12 | Presence | reach you anywhere | **ntfy** (v1), then APNs, Live Activities, CallKit; FCM on Android | $99 Apple dev account; escalation rules |
+| 13 | Compute (distributed) | run work on best machine | capability registry, placement, checkpoints, rented GPUs (Modal, RunPod, vast) | placement, syncing working dirs, offline machines |
+| 14 | Sleep | squeeze the day into what's worth keeping | nightly worker: day→week→month→year→you.md | cost per night, made vs received weighting |
+| 15 | Guard | rules, secrets, audit | standing rules, outward-action gate, age/sops, full logging | rule format, revocation, stolen device |
+
+Dependency order sketched: Kernel → Engines → Mind → Hands; Wire → Sync → Store; Mind → Canvas → Shell; Mind → Senses → Presence; Mind → Face; Compute alongside; Sleep and Guard cross-cutting.
+
+### 3.2 Built vs not built (as of `9a75a8c`)
+| Part | Status | Where |
+|---|---|---|
+| proto (shared shapes) | **built** | `crates/proto` |
+| kernel | **built** (event log, bus, timers, inbox, agent tree, transcripts) — **no scheduler, no budget tracker** | `crates/kernel` |
+| engines | **built**: ClaudeCli live; Codex/Gemini **stubs, never run live**; Fake for tests; limit detection | `crates/engines` |
+| mind | **built** (neuron loop, actions, workers, bridge to shell) | `crates/mind` (binary `entity`) |
+| store | **built** (scan full/quick, watch, query, dups, FUSE lenses Linux-only, hash, depth) | `crates/store` |
+| wire | **built** (iroh pairing, blobs, event-log gossip sync, JSON RPC) | `crates/wire` |
+| compute | **built** (adverts, rules/scorer placement, runner, result cache, env hash, SSH + wire transports) | `crates/compute`, `docs/compute.md` |
+| shell (canvas) | **built** for Mac (Tauri v2); canvas is inside the shell, not a separate part | `apps/shell` |
+| senses | **built**: Telegram, iMessage, mail (IMAP IDLE). Mock-tested only; WhatsApp not built | `crates/senses` |
+| hands | **partial**: shell, message.out (Telegram/iMessage), open. No browser/GUI/Android hands | `crates/hands` |
+| presence | **partial**: ntfy push only. No Live Activities/CallKit/FCM | `crates/presence` |
+| face | **prototype** (Python, Mac): Silero + Parakeet + Kokoro | `face/`, `docs/face.md` |
+| sync (CRDT) | **not built** — de facto "one writer per append-only file" + gossip log replication | — |
+| sleep / consolidation / you.md generation / time pyramid | **not built** (mind reads `you.md` if present) | — |
+| guard (snapshots, age secrets, standing rules) | **not built** (secrets are plain files in `<data>/secrets/`) | — |
+| budget tracking + engine handoff on limit | **not built** (only `EngineError::Limited` detection) | — |
+| topic / embeddings / people / place filling | **not built** (people only from contacts files in quick depth) | — |
+| node app on iPad/iPhone/Android/Linux desktop | **not built** | — |
+| browser surface / Chrome extension | **not built** | — |
+| backup | **not built** (deferred by user) | — |
+
+### 3.3 How the system fits together today
+```
+ face (Python, Mac) ──you.said──► <data>/inbox.jsonl ◄── entity say / entity-senses / entity-hands (hand.done, message.out)
+                                         │ (kernel watches every 250 ms; file renamed before reading → no double reads)
+                                         ▼
+ kernel: events/<node>.jsonl (append-only, logged before broadcast on tokio bus), timers, agent tree (agents/tree.json)
+                                         │
+ mind: wakes(ev)? → context [rules.md, you.md | now.md, last 10 says/dones, current scene, event, ≤4 data-dir files named in the event]
+        → ONE engine call (claude -p, mind gets --tools "" and --system-prompt) → JSON action lines
+        → say / scene / spawn{brief, model, node} / write{path,content} / now
+                                         │
+ workers: claude -p with tool allowlist + acceptEdits, cwd <data>/work/, transcript agents/<id>.jsonl; may emit {"spawn":…}
+                                         │
+ bridge: ws://127.0.0.1:7878 ── scene / event / transcript / depth ──► shell (Tauri) ── said / choice / touch ──► inbox
+```
+Wire, compute and store are separate binaries not yet wired into the mind loop (store's depth feed reaches the shell via `replay.mjs --depth` or a `depth.set` event).
+
+### 3.4 Shared contracts (`docs/contracts.md`, `crates/proto`)
+- **Event** `{id: ULID, time, node, source, kind "noun.verb", body, parent?}`. Node names `[A-Za-z0-9_-]` (also log file names `events/<node>.jsonl`). Each node writes only its own log; the wire merges logs.
+- Event kinds in use: `you.said / you.chose / you.touched` (user), `mind.said / scene.set / mind.failed`, `depth.set`, `agent.spawned / agent.done {ok, limited}`, `file.new / file.changed / file.gone / file.written`, `message.in / message.out` (body: kind telegram/imessage/mail, from, chat, text, media hashes), `hand.done {hand, action, ok, result|error}`, `job.queued / job.done`. (compute.md also mentions `job.failed`, `agent.moved`, `cost.spent` — design only.)
+- **Thing** (index row) `{hash "b3:<hex>", where ["node:/path"…], kind, arrived, time?, source, made, size, people, place, topic, links}`. Quick scan uses placeholder `q:<blake3(node,path,size,mtime)>` until fully hashed.
+- **TranscriptLine** `{time, agent, parent, model, type text|tool_call|tool_result|spawn|done, content, fork_at?}`; one writer per `agents/<id>.jsonl`.
+- **Job** `{id, run[], inputs[hash], needs{gpu, ram_gb, near, kind realtime|interactive|session|batch, max_usd}, env?, cache (default true), state, node, output[hash]}`; `key() = BLAKE3(run, inputs, env)`.
+- **Scene** `{caption?, status?, things[{id,label,sub?,state idle|working|needs|done,kind,icon?,body?}], edges[[a,b]], choices[{id,label,icon?}]}`. Mind sends meaning (~50 tokens), canvas draws. Scenes never contain chats. `{}` = blank screen. Thing icons: calendar, server, video, link, message, ring (+clock, cloud, code, web, mail, file). Choice icons: yes, no, talk, next.
+- **Depth** `{today[≤12 SceneThing], clusters[≤10 {id,name,count,kind,size?}], span (first,last year)}` sent as `depth.set` / `{"depth":…}`.
+- Rules: data never in git; parts depend only on proto **except** the core unit (kernel+mind+engines). *(Actually broken further — see status.md §9.)*
+
+## 4. How each built part works and how to run it
+
+**Prereqs:** Rust via rustup (Mac had cargo 1.100.1; iroh crates need Rust ≥ 1.91). In zsh, cargo needs `. "$HOME/.cargo/env"` in `~/.zprofile` (user must add). Node/npm for the shell. `uv` + Python 3.12 for face. `claude` CLI logged in (currently only on the Mac).
+
+### 4.1 Core loop — `crates/kernel`, `crates/engines`, `crates/mind`
+- Binary `entity` (in `crates/mind`): `entity run [--ws[=addr] | --no-ws] | say "<text>" | tail [--data <dir>]`.
+  - Run from source: `cargo run -p entity-mind --bin entity -- run` (or `cargo build --release`).
+  - Env: `ENTITY_DATA` (default `~/.entity`), `ENTITY_NODE` (default `hostname -s`), `ENTITY_MIND_MODEL` (default sonnet), `ENTITY_WORKER_MODEL` (default sonnet), `ENTITY_WS` (default `127.0.0.1:7878`), `ENTITY_CLAUDE` (path to claude binary).
+- Data dir layout: `events/<node>.jsonl`, `inbox.jsonl`, `agents/<id>.jsonl`, `agents/tree.json`, `now.md`, `you.md` (optional), `work/` (worker cwd), `secrets/`, `inbox/` (media), `senses/` (cursors).
+- ClaudeCli: `claude -p --output-format stream-json --verbose --strict-mcp-config [--model m] [--resume s]`; mind: `--tools "" --system-prompt <stable parts>`; workers: `--tools/--allowedTools <list> --permission-mode acceptEdits --append-system-prompt`. Limits → `EngineError::Limited{resets_at}` (from rate-limit events, error results, 429s, stderr). `by_name`: `haiku|sonnet|opus` → Claude model; `codex[:m]`, `gemini[:m]` → stubs.
+- Wake filter (`wakes`): skip events from mind, `agent.spawned`, `*.tick`, `*.set`, empty says; everything else wakes.
+- Rules prompt: `crates/mind/src/rules.md` (actions say/scene/spawn/write/now; screen grammar: captions <12 words first-person, ≤7 things in true form, kinds node/person/variant/plan/photo…, ≤3 choices with words; `working` state is set automatically only while a spawned agent runs on that node; never claim done before `agent.done`). Worker prompt: `crates/mind/src/worker.md`.
+- Live test (2026-11-28): "hi, what can you do" → reply ~4 s; "spawn a worker that writes hello.txt" → child transcript on haiku → `agent.done` → mind wakes → "Done." Bridge test: "plan a small server that sends me a daily weather summary" → caption + forecast→summary→send diagram + Build it / Change it → 3 workers, one per node → "Done. Tell me your city and email."
+
+### 4.2 Shell — `apps/shell`
+- Tauri v2 window around plain HTML/JS (`src/index.html`, `src/app.js` ~563 lines, ~60 KB, no framework, no build step). `src-tauri` has its own `[workspace]` (not built by root `cargo test`).
+- Run with real core: terminal 1 `entity run --data <dir>`; terminal 2 `cd apps/shell && npm install && npm run tauri dev` (or `npm run dev`). Talk without window: `node dev/say.mjs "text" | --choice <id> | --touch <id> [--until-done]`.
+- Demo: `node dev/replay.mjs [--auto --loop] [--depth depth.json]` (fake core replaying the Ravi demo).
+- Protocol core→shell: `{"scene"}`, `{"event"}` and `{"transcript"}` (debug only), `{"depth"}`. Shell→core: `{"choice":{"id"}}`, `{"said":"…"}`, `{"touch":{"thing":id}}` (`"point"` = breathing point).
+- Inputs: scroll/drag/↑↓/+− depth; click thing/choice; type opens a quiet field; lone `d` (no other key within 380 ms) = debug layer; speaker toggle top-left. Top-right dot = socket connected.
+- Bridge (`crates/mind/src/bridge.rs`): on connect sends last 60 events, last 60 transcript lines, last depth, current scene; mind persists the current scene across restarts and puts it in context; status auto-derived from node states when absent.
+- Screenshots: `apps/shell/docs/1…6-*.png` (from replay).
+
+### 4.3 Store — `crates/store`
+- `entity-store scan <dirs…> [--quick] [--threads N] [--throttle ms] [--skip x] [--node n] [--db p]`, `watch <dir>` (JSONL `file.new/changed/gone` on stdout), `query '<filter>'` (`kind: year: month: source: made: node: path: hash: text:"…"`, plain words = text), `dups`, `mount <mnt>` (needs `--features fuse`, Linux; unmount `fusermount3 -u`), `hash <file>`, `depth [--today N]`.
+- Defaults: `--db $ENTITY_DB` or `~/.entity/index.sqlite`; node = hostname; threads 2; on Linux it ionice/renices itself to idle.
+- SQLite (rusqlite bundled) + FTS5 `unicode61` tokenizer; BLAKE3 hashes; `made` decided in `detect::made` (video counts as camera if it has a container creation date); empty files skipped; quick mode = header-only reads, dates from EXIF / container / filename / `YYYY/MM` folder.
+- FUSE lenses: `by/time`, `by/kind`, `by/source`, `by/text` — read-only symlinks to real files; no libfuse headers needed (mounts via fusermount3); **fuse feature does not build on macOS**.
+- Measured (one month ≈1,028 files / 3.6 GB on an old HDD): full scan 74–118 MB/s (disk-bound; CPU 2.9 s of 49 s); unchanged rescan 0.03 s; index ~0.7 MB per 1,000 files; `ls -l` on 992 photos via FUSE 0.2 s. Quick scan of ~41.6k files took 10 min 57 s reading ~1.3% of bytes, peak memory 16 MB; incremental re-run 0.08 s. Full-hash estimate for ~480 GB: 1.1–1.8 h (or ~1.2 h over gigabit).
+- Depth: span opens only at years with ≥3 dated things (`SPAN_MIN`), so very sparse early years are dropped; "today" uses relative-time labels ("3 months ago").
+
+### 4.4 Wire — `crates/wire`
+- iroh `=1.5.0`, iroh-blobs `=0.105.0`, iroh-gossip `=0.103.0`, iroh-tickets `=1.0.0`.
+- `entity-wire --data D serve | pair | accept <ticket> | add | fetch <hash> --out F | ping <peer> | emit | peers`. Pairing: `pair` prints a one-time ticket with token; an endpoint hook rejects unpaired nodes except the RPC `pair` call; re-pairing a name replaces and revokes its old id. Key at `<data>/wire/key`, peers `peers.json`, blobs `<data>/wire/blobs`, control socket `<data>/wire/ctl.sock`, config `<data>/wire/config.json` (`name`, `relay` — default n0 public relays).
+- `b3:<hex>` ↔ iroh hash (identical BLAKE3). `add` references in place (no copy). `fetch` tries each peer, downloads only missing ranges (resume verified: killed at 47 MB, resumed from 47,185,920 bytes).
+- Event logs: gossip announces `{node, size}`; peers pull whole new lines via RPC; catch-up every 30 s; relays third-node logs. ~4 s propagation.
+- RPC: ALPN `entity/rpc/0`, JSON in/out; built-ins `caps`, `logs`, `log`; `Node::on(method, handler)` for extensions. Added in wave 2: `Options::accept_push` (paired only), `fetch_from`, `push_to`, `has`, `export`, `request`.
+- Measured: 1 GB intact (SHA-256 match); direct (hole-punched) almost always, starting on relay; 0.3 MB/s Mac↔host on bad Wi-Fi, 66 MB/s node-to-node on the host (CPU-bound on 4 cores). RTT 25 ms one day, 0.4–1.2 s the next (Wi-Fi).
+- Limits: data path must be short (Unix socket path length); killing `fetch` while `serve` runs leaves the download running in `serve`; no `unpair`; `peers.json` edits need restart.
+
+### 4.5 Compute — `crates/compute`, `docs/compute.md`
+- Modules: `node` (advert + probe: load, RAM, battery, HID idle on macOS/Linux), `env` (env hash), `place` (`pin`, `Placer` trait, `Rules` v1, `Scorer` v2), `blob` (local CAS), `run` (`Runner` temp dir + pinned env + outputs→blobs; `Cache`), `transport` (`Local`, `Ssh`, `Fleet::submit`), `wire` (iroh transport; RPC `compute.caps`, `compute.missing`, `compute.cache_get`, `compute.run`).
+- CLI: `entity-compute --home H pair|accept <ticket>|serve|nodes|run --needs near=X,gpu=…,kind=… [--no-cache] --in FILE -- <cmd>`. `<home>/nodes.json`: `[{"id":"backdesk"}]` (wire if paired) or `{"via":"ssh","ssh":"user@host"}` fallback.
+- Design (§ compute.md): fleet table; four kinds of work; advert every ~5 s (`caps` arch/cores/ram/gpu/npu/speed/avail/usd_per_hr; `state` idle/ram_free/on_ac/battery/user_active/heat; `holds`); hard filters (GPU, RAM, battery <20%); v1 rules (near → most input bytes → not touched > on AC > most free power); v2 cost in seconds (data move + run + battery/heat + user-active penalty + dollars at $1 = 6 min + 5 s if not near); pull/work-stealing; key = BLAKE3(run, inputs, env), env = os+arch+every tool's path+`--version` (incl. inside `sh -c`), cached in `<home>/env.json`; `cache:false` never touches caches; only exit-0 cached; cache records gossiped as `job.done`; outputs copied to backdesk so a phone is never sole holder; sandbox = reproducibility not security (fresh temp dir, `in/N`, `out/`, env cleared except PATH HOME USER, `LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=0`); agent sessions checkpoint every turn end (transcript + workdir hash), lid-close → `agent.moved` → `claude --resume` on host, never live-migrated; failure → re-place, 3 tries then `job.failed`; phones (Android minis: LiteRT NPU via WorkManager while charging; iOS only own photos, foreground/BGProcessing; no background GPU on iPhone); cloud burst = leased node with `usd_per_hr`, autostop, `cost.spent` ledger, budgets ($2/job, $10/day example) → over budget becomes a Scene choice ("Rent an H100 for ~$1.40?").
+- **Caller always dials** (design change in wave 2): runner→caller pulls timed out (dead IPv6 direct path, likely macOS firewall) → caller pushes inputs (iroh-blobs push) and fetches outputs; all BLAKE3-verified.
+- Measured: SSH test (63 MB) — Mac 3.9 s; host 1.4 s compute but 35 s SSH push; cache hits 0 ms / 178 ms. Wire test (16 MB) — near host 18.5 s (push 3.3 s, run 1.1 s, fetch 13.4 s); repeat 0.47 s cache hit; on Mac ran fresh (env differs: gzip bytes differ between macOS and Linux — 3,189,904 vs 3,203,402 bytes); local repeat 0 ms; cache=false always runs. Each CLI call spends ~1–2 s opening/closing an iroh endpoint.
+
+### 4.6 Senses / hands / presence
+- `entity-senses [--data d] [telegram|imessage|mail …]` → `message.in` events into `<data>/inbox.jsonl` (wakes mind). Telegram long polling (50 s), media saved to `<data>/inbox/<b3hex>.<ext>`; iMessage copies `chat.db`(+wal/shm) to temp and reads the copy, incoming only, decodes `attributedBody`; mail IMAP over rustls with `BODY.PEEK` (stays unread) + IDLE, backoff. Cursors in `<data>/senses/`; iMessage/mail start at newest on first run. Missing secret → "not configured", others keep running.
+- Secrets (plain files): `secrets/telegram` (bot token), `secrets/telegram_allow` (numeric user ids — **required for safety: without it anyone finding the bot reaches a system that can run shell commands**), `secrets/mail` (`{"host","user","pass"}` app password, optional port/folder), `secrets/ntfy` (topic URL, optional token line 2). iMessage needs Full Disk Access; sending needs one macOS Automation prompt.
+- `entity-hands '<json>'`: `shell` (sh -c, timeout default 120 s, 64 KB capture), `message.out` (Telegram sendMessage or iMessage via osascript with text passed as argument), `open` (open/xdg-open). No permission gate; every action logged as `hand.done` (+ `message.out`) into the inbox — which wakes the mind.
+- `entity-notify [--level info|needs-you|urgent] [--title] [--click url] msg` → ntfy priorities 2/4/5. Self-hosting ntfy on the host documented (README's Docker image name flagged by its builder as from-memory [?]).
+- WhatsApp: not built; recommended path = whatsmeow Go sidecar (QR pairing, JSONL stdin/stdout), read-only first, human-pace replies, **burner number first** (ban risk); Business Cloud API wrong fit; GUI automation fragile.
+- All tested only against mock servers / fake data. Nothing real sent or read.
+
+### 4.7 Face — `face/`, `docs/face.md`
+- Stack v1: **Silero VAD v6 → Parakeet TDT 0.6B v3 (parakeet-mlx) → Kokoro-82M int8 (kokoro-onnx)**; Python 3.12 + uv (`uv.lock`), no torch; licenses MIT / CC-BY-4.0 / Apache-2.0 only.
+- Run: `cd face; uv sync; uv run python -m face.models; ./make_test_wavs.sh; uv run face --test-wav testdata/long.wav --out-wav /tmp/face.wav --metrics`; live: `uv run face --inbox <events.jsonl> --say <say.jsonl>` (stdout/stdin without flags). Flags `--stt stream`, `--end-ms`, `--ack-after`, `--voice`, `--node`, `--barge-on 0.7`.
+- Output `you.said` events (`body {text, audio_ms, latency_ms, barge_in?}`) that parse with entity-proto; input `mind.said`, `{"say"}`, `{"text"}` or plain text.
+- Measured on M4 Pro 24 GB with synthetic `say -o` speech: end-of-speech→text 426–519 ms (median ~450; 320 ms is the silence wait; Parakeet 64–134 ms); 200 ms window → 269–384 ms but splits "Wait, stop. / Actually, never mind."; TTS first audio 113–190 ms; "One sec." filler 0 ms (pre-synthesized); barge-in 96 ms; voice-to-voice ≈0.6 s before the mind answers; peak 2.9 GB; models 132 MB new + Parakeet 2.5 GB; venv 420 MB; streaming STT slower on short turns → batch default. **Mic never turned on; no echo cancellation → use headphones.**
+- Roadmap: v1.5 native Swift face on FluidAudio (CoreML/ANE) + Apple VoiceProcessingIO echo cancel + Smart Turn v3 (~150 ms turn end) + int8 Parakeet (~1 GB), same JSONL contract. v2: Unmute-style cascade on MLX (Kyutai STT 1B semantic VAD + Kyutai TTS 1.6B speaking streamed text), then a full-duplex face (Moshi int4 on MLX; later PersonaPlex / NemotronLabs VoiceChat) handling backchannels at ~200 ms and delegating via `ask_mind(text)`; gate: real-time and <8 GB.

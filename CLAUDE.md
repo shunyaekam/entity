@@ -54,7 +54,7 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 echo '. "$HOME/.cargo/env"' >> ~/.zprofile && exec zsh -l
 
 cargo test --workspace                                # all tests
-cargo build --release                                 # every binary into target/release/
+cargo build --release                                 # every binary into target/release/ (or your build.target-dir)
 
 # everything on the Mac, one command (the body):
 ENTITY_DEPTH_FROM=ssh:user01@backdesk target/release/entity run --voice --wire
@@ -65,5 +65,7 @@ node apps/shell/dev/replay.mjs --auto --loop          # demo without the real co
 ```
 
 `entity run` = mind + shell bridge + **live depth** (from the store index: `ENTITY_DB` or `~/.entity/index.sqlite`, or `--depth-from ssh:user@host` which copies the far index over ssh when it changes; `--no-depth` turns it off). Each other part is behind a flag: `--voice` starts the face (speaks every `mind.said`; needs `uv`), `--mic` also listens (headphones: no echo cancel yet), `--wire` starts `entity-wire serve` so event logs sync with paired nodes (pair once: `target/release/entity-wire pair` here, `entity-wire accept <ticket>` on the other node). Details: [docs/architecture.md](docs/architecture.md) §4.1.
+
+On the owner's Mac, `~/.cargo/config.toml` sets `build.target-dir = ~/.cache/cargo-target` so builds stay out of iCloud-synced `~/Documents`; there, read `target/` as `~/.cache/cargo-target/`.
 
 The data dir is `~/.entity` (`ENTITY_DATA`). The mind runs on the Mac because `claude` is only installed there. It moves to backdesk once `claude` is installed there and the Ethernet link exists. Per-part commands are in [docs/architecture.md](docs/architecture.md).

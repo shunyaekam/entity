@@ -1,0 +1,198 @@
+import EntityNodeKit
+import SwiftUI
+
+/// Node identity, bridge transport configuration (Direct WebSocket now, iroh wire seam ready),
+/// on-device voice model management, and local notification settings.
+public struct ConnectionSettingsView: View {
+    @Bindable public var controller: NodeController
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var nodeName: String = ""
+    @State private var bridgeURL: String = ""
+    @State private var transportKind: TransportKind = .directWebSocket
+    @State private var irohTicket: String = ""
+    @State private var notifStatus: String = "Local notifications enabled for needs-you"
+
+    public init(controller: NodeController) {
+        self.controller = controller
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    sectionCard("NODE IDENTITY") {
+                        labeledField("Node Name ([A-Za-z0-9_-])", text: $nodeName, placeholder: "ipad-pro")
+                        HStack {
+                            Text("Ed25519 Key (iroh-ready)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(EntityTheme.inkMuted)
+                            Spacer()
+                            Text(controller.identity.shortKey)
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(EntityTheme.cyan)
+                        }
+                    }
+
+                    sectionCard("CORE TRANSPORT") {
+                        Picker("Transport", selection: $transportKind) {
+                            Text("Direct Bridge (WS)").tag(TransportKind.directWebSocket)
+                            Text("iroh Wire (Upcoming)").tag(TransportKind.irohWire)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+
+                        if transportKind == .directWebSocket {
+                            labeledField("Bridge URL (LAN or SSH tunnel)", text: $bridgeURL, placeholder: "ws://192.168.1.50:7878")
+                            Text("Tip: On a LAN or via `ssh -N -L 7878:127.0.0.1:7878 backdesk`, point to `ws://<host>:7878`.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(EntityTheme.inkDim)
+                        } else {
+                            labeledField("iroh Pairing Ticket (`entity-wire pair`)", text: $irohTicket, placeholder: "node1…")
+                            Text("Transport runs behind the `NodeTransport` protocol. Linking the `crates/wire` UniFFI XCFramework swaps directly in here with zero UI changes.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(EntityTheme.amber)
+                        }
+
+                        Button {
+                            Task {
+                                await controller.updateIdentityAndReconnect(
+                                    name: nodeName,
+                                    bridgeURL: bridgeURL,
+                                    transportKind: transportKind,
+                                    irohTicket: irohTicket.isEmpty ? nil : irohTicket
+                                )
+                                dismiss()
+                            }
+                        } label: {
+                            Text("Save & Connect")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundStyle(EntityTheme.bg)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(RoundedRectangle(cornerRadius: 9).fill(EntityTheme.cyan))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    sectionCard("VOICE PIPELINE (ENTITY-FACE-CORE)") {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Parakeet TDT v3 · Kokoro 82M ANE · Smart Turn v3.2")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(EntityTheme.ink)
+                                Text(controller.voice.state.label)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(EntityTheme.inkMuted)
+                            }
+                            Spacer()
+                            Button("Load Models") {
+                                Task { await controller.voice.loadModels() }
+                            }
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(EntityTheme.bg)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(EntityTheme.cyan))
+                            .buttonStyle(.plain)
+                        }
+
+                        Toggle("Speak mind.said replies (Kokoro)", isOn: Binding(
+                            get: { controller.voice.speakReplies },
+                            set: { controller.voice.speakReplies = $0 }
+                        ))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(EntityTheme.ink)
+                        .tint(EntityTheme.cyan)
+
+                        Toggle("Smart Turn v3.2 end-of-turn", isOn: Binding(
+                            get: { controller.voice.useSmartTurn },
+                            set: { controller.voice.useSmartTurn = $0 }
+                        ))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(EntityTheme.ink)
+                        .tint(EntityTheme.cyan)
+
+                        Text("Cache: \(controller.voice.cacheDirectoryPath)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(EntityTheme.inkDim)
+                    }
+
+                    sectionCard("NOTIFICATIONS (NEEDS YOU)") {
+                        Toggle("Local notifications (needs / waiting / limited / failed)", isOn: Binding(
+                            get: { controller.notifier.enabled },
+                            set: { controller.notifier.enabled = $0 }
+                        ))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(EntityTheme.ink)
+                        .tint(EntityTheme.amber)
+
+                        HStack {
+                            Text(notifStatus)
+                                .font(.system(size: 11))
+                                .foregroundStyle(EntityTheme.inkMuted)
+                            Spacer()
+                            Button("Authorize") {
+                                Task {
+                                    let ok = await controller.notifier.requestPermission()
+                                    notifStatus = ok ? "Authorized (local; APNs later)" : "Not authorized"
+                                }
+                            }
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(EntityTheme.amber)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(EntityTheme.bg)
+            .navigationTitle("Entity Node")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .onAppear {
+            nodeName = controller.identity.name
+            bridgeURL = controller.identity.bridgeURL
+            transportKind = controller.transportKind
+            irohTicket = controller.identity.irohTicket ?? ""
+        }
+    }
+
+    private func sectionCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(EntityTheme.inkDim)
+            VStack(alignment: .leading, spacing: 10) {
+                content()
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 11).fill(EntityTheme.surface).overlay(RoundedRectangle(cornerRadius: 11).stroke(EntityTheme.hairline, lineWidth: 1)))
+        }
+    }
+
+    private func labeledField(_ label: String, text: Binding<String>, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(EntityTheme.inkMuted)
+            TextField(placeholder, text: text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(EntityTheme.ink)
+                .padding(9)
+                .background(RoundedRectangle(cornerRadius: 8).fill(EntityTheme.elevated).overlay(RoundedRectangle(cornerRadius: 8).stroke(EntityTheme.hairline, lineWidth: 1)))
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                #endif
+        }
+    }
+}

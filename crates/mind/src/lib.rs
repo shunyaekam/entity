@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 pub mod body;
 pub mod bridge;
 pub mod hand;
+pub mod sessions;
 pub mod supervise;
 pub mod wake;
 
@@ -53,6 +54,7 @@ pub fn parse_actions(text: &str) -> Vec<Action> {
 pub fn wakes(ev: &Event) -> bool {
     if ev.source == "mind" || ev.kind == "agent.spawned" || ev.kind.ends_with(".tick") || ev.kind.ends_with(".set") { return false; }
     if let Some(w) = wake::hands_rule(ev) { return w; }
+    if let Some(w) = wake::sessions_rule(ev) { return w; }
     // a quiet gesture (drag, throw, pinch, undo…) is logged and shown, but is not worth a model call
     if ev.kind == "you.touched" && ev.body["quiet"] == true { return false; }
     !(ev.kind == "you.said" && ev.body["text"].as_str().is_none_or(|t| t.trim().is_empty()))
@@ -326,7 +328,7 @@ impl Mind {
                 agent: id.clone(), parent: Some(parent.clone()), brief: brief.clone(),
                 context: vec![Part::stable("rules", WORKER_RULES)],
                 tools: WORKER_TOOLS.iter().map(|s| s.to_string()).collect(),
-                cwd: Some(cwd), resume: None,
+                cwd: Some(cwd), resume: None, fork: false,
             };
             let result = finish(engine.run(task), |l| { let _ = tr.write(l); }).await;
             let body = match &result {

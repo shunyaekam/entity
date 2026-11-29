@@ -1,0 +1,4 @@
+{"sessionId":"33333333-3333-4333-8333-333333333333","projectHash":"84a8cd7d7a26dbdf6a21211d423355ec1989088651da3ce8fb577dc9d95ffae4","startTime":"2026-11-29T12:00:00.000Z","lastUpdated":"2026-11-29T12:00:05.000Z","messages":[
+{"id":"m1","timestamp":"2026-11-29T12:00:00.000Z","type":"user","content":"Explain the greet function"},
+{"id":"m2","timestamp":"2026-11-29T12:00:04.000Z","type":"gemini","content":"It prints a greeting.","model":"gemini-2.5-pro","tokens":{"input":50,"output":10,"cached":20,"thoughts":5,"tool":0,"total":65},"toolCalls":[{"id":"r1","name":"read_file","args":{"absolute_path":"/tmp/demo/hello.py"},"result":"def greet(): pass","status":"success"}]}
+]}

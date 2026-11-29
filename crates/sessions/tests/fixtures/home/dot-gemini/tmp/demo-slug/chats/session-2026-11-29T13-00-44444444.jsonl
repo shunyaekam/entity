@@ -1,0 +1,8 @@
+{"sessionId":"44444444-4444-4444-8444-444444444444","projectHash":"x","startTime":"2026-11-29T13:00:00.000Z","lastUpdated":"2026-11-29T13:00:00.000Z","kind":"main"}
+{"id":"n1","timestamp":"2026-11-29T13:00:01.000Z","type":"user","content":"first try"}
+{"id":"n2","timestamp":"2026-11-29T13:00:02.000Z","type":"gemini","content":"draft"}
+{"$rewindTo":"n1"}
+{"id":"n3","timestamp":"2026-11-29T13:00:03.000Z","type":"user","content":"Rename greet to hello"}
+{"id":"n4","timestamp":"2026-11-29T13:00:04.000Z","type":"gemini","content":"partial"}
+{"id":"n4","timestamp":"2026-11-29T13:00:05.000Z","type":"gemini","content":"Renamed greet to hello."}
+{"$set":{"summary":"Rename greet","lastUpdated":"2026-11-29T13:00:05.000Z"}}

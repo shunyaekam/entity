@@ -4,6 +4,7 @@ Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain 
 
 What exists right now. **Update this whenever a part is built, changed or found broken.**
 
+_Last updated: 2026-11-29 (agent sessions v1 + Codex/Gemini/agy engines live, branch `part/sessions`), 131 Rust tests (`cargo test --workspace`)._
 _Last updated: 2026-11-29 (split: mind on the Mac, the rest on backdesk; earlier: interface pivot), 109 Rust tests (108 on Linux) (`cargo test --workspace`) + 12 JS tests (`cd apps/shell && npm test`) + 3 Go tests passing._
 _Last updated: 2026-11-29 (face v1.5 native, branch `part/face-swift`), 105 Rust tests (`cargo test --workspace`) + 12 JS tests (`cd apps/shell && npm test`) + 3 Go tests passing._  Face: `apps/face-swift/test/roundtrip.sh` (round trip, barge-in, hush) passes.
 
@@ -12,7 +13,7 @@ _Last updated: 2026-11-29 (face v1.5 native, branch `part/face-swift`), 105 Rust
 |---|---|---|
 | proto (shared shapes) | **built** | `crates/proto` |
 | kernel | **built** (event log, bus, timers, inbox, agent tree, transcripts) — **no scheduler, no budget tracker** | `crates/kernel` |
-| engines | **built**: ClaudeCli live; Codex/Gemini **stubs, never run live**; Fake for tests; limit detection | `crates/engines` |
+| engines | **built**: ClaudeCli, **Codex (`codex exec --json`, live: a real Claude→Codex handoff ran 2026-11-29), Gemini CLI (`-o stream-json`, parser tested, not run live: Mac has 0.1.13), Antigravity `agy` (stream-json verified live)**; `first_ready` picks the first logged-in engine from a list; Fake for tests; limit detection | `crates/engines` |
 | mind | **built** (neuron loop, actions, workers, bridge to shell) + **body**: live depth, voice (face child), wire (entity-wire child + remote events on the bus), each behind a flag of `entity run` | `crates/mind` (binary `entity`), `crates/mind/src/body/` |
 | store | **built** (scan full/quick, watch, query, dups, FUSE lenses Linux-only, hash, depth) | `crates/store` |
 | wire | **built** (iroh pairing, blobs, event-log gossip sync, JSON RPC) | `crates/wire` |
@@ -25,13 +26,13 @@ _Last updated: 2026-11-29 (face v1.5 native, branch `part/face-swift`), 105 Rust
 | sync (CRDT) | **not built** — de facto "one writer per append-only file" + gossip log replication | — |
 | sleep / consolidation / you.md generation / time pyramid | **not built** (mind reads `you.md` if present) | — |
 | guard (snapshots, age secrets, standing rules) | **not built** (secrets are plain files in `<data>/secrets/`) | — |
-| budget tracking + engine handoff on limit | **not built** (only `EngineError::Limited` detection) | — |
+| budget tracking + engine handoff on limit | **partial**: `entity sessions continue --engine a,b,c` hands on when an engine is limited or missing; per-session token usage read from the stores. No $ cost, no budget across sessions | `crates/mind/src/sessions.rs` |
 | topic / embeddings / people / place filling | **not built** (people only from contacts files in quick depth) | — |
 | node app on iPad/iPhone/Android/Linux desktop | **not built** | — |
 | browser surface / Chrome extension | **not built** | — |
 | backup | **manual, running** (2026-11-29): delta mirror of backdesk home onto drive A (done, verified); drive B = living additive backup (`~/.entity/backup/backup-b.sh`). No automated snapshots (restic) yet | backdesk `~/.entity/backup/` (not in repo) |
 | scene model (distilled small model for scenes) | **WIP** on branch `part/scene-model`: dataset generator (76 examples), `scene-check`, draft server, `entity run --draft`; training waits on the owner's Colab sign-in | branch only |
-| agent sessions as things (Claude Code/Codex/Gemini log import, live sync) | **not built** — top of the next round | — |
+| agent sessions as things | **built v1** (branch `part/sessions`): read-only discovery + incremental tail of Claude Code, Codex, Gemini CLI, Antigravity (list only), Cursor stores → `proto::Session` + TranscriptLines; `entity sessions list/search/show/tail/continue`, `--on <host>` over ssh; `session.seen`/`session.continue` events (body part, on by default). Ran on both machines 2026-11-29. Not yet: FTS index, $ cost, Antigravity/Cursor CLI transcripts, a shell surface, the phone node, deployed to backdesk's service | `crates/sessions`, `crates/mind/src/sessions.rs` |
 | **backdesk 24/7 run (split)** | **running** (2026-11-29): backdesk user unit `entity` = `entity run --no-senses --no-mind --wire` (linger, restart on failure, journal): event log, bridge on 127.0.0.1:7878, depth from the local index, wire. **The one mind runs on the Mac** (`entity run --wire`, `claude` logged in only there). **Wire paired Mac (`book`)↔backdesk**, logs sync both ways. Catch-up verified live: an event said on backdesk while the Mac's entity was stopped was answered by the Mac's mind at its next start (`wire/relayed.json`). Optional Mac login agent `deploy/mac-agent.sh` (off) | `deploy/`, architecture §4.1 "Run it split" |
 
 ## Known bugs / rough edges (as of `9a75a8c`)

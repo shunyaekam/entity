@@ -62,7 +62,11 @@ pub struct Thing {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum LineType { Text, ToolCall, ToolResult, Spawn, Done }
+pub enum LineType {
+    Text, ToolCall, ToolResult, Spawn, Done,
+    /// What the owner (or whoever drives the agent) typed. Added 2026-11-29 for agent sessions.
+    User,
+}
 
 /// One step of an agent. One writer per file: agents/<agent>.jsonl
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -75,6 +79,125 @@ pub struct TranscriptLine {
     pub content: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_at: Option<u64>,
+}
+
+/// Where a coding-agent session stands (docs/contracts.md §3.1).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    /// Mid-turn and written to in the last few minutes.
+    Running,
+    /// The turn ended (or stalled) recently: the agent waits for its owner.
+    Waiting,
+    /// Quiet for a long time.
+    #[default]
+    Done,
+    /// Stopped by a rate or usage limit that has not reset yet.
+    Limited,
+}
+
+/// Tokens a session used, summed once per model message.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct Usage {
+    #[serde(default)] pub input: u64,
+    #[serde(default)] pub output: u64,
+    #[serde(default)] pub cache_read: u64,
+    #[serde(default)] pub cache_write: u64,
+    #[serde(default)] pub reasoning: u64,
+}
+
+impl Usage {
+    pub fn add(&mut self, o: &Usage) {
+        self.input += o.input; self.output += o.output; self.cache_read += o.cache_read;
+        self.cache_write += o.cache_write; self.reasoning += o.reasoning;
+    }
+    pub fn total(&self) -> u64 { self.input + self.output + self.cache_read + self.cache_write + self.reasoning }
+}
+
+/// One coding-agent session (Claude Code, Codex, Gemini, Antigravity, Cursor) found in an engine's
+/// own store on some node. Its steps read as TranscriptLines; it indexes as a Thing (`Session::thing`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Session {
+    /// The engine's own session id (what `--resume` takes).
+    pub id: String,
+    /// claude, codex, gemini, antigravity, cursor
+    pub engine: String,
+    pub node: NodeId,
+    /// The store file on `node`.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<Time>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Time>,
+    /// Prompts the owner typed.
+    #[serde(default)]
+    pub turns: u64,
+    /// Transcript steps read.
+    #[serde(default)]
+    pub steps: u64,
+    #[serde(default)]
+    pub usage: Usage,
+    /// true while the agent is mid-turn (a prompt or tool result waits for the model).
+    #[serde(default)]
+    pub open: bool,
+    /// The last limit the session hit, and when it resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited_until: Option<Time>,
+    /// Who drives it: "human" (someone typing), "sdk" (`claude -p`/SDK), "codex_exec", an IDE originator…
+    /// Headless runs (sdk, exec) never wait for the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The parent session for a subagent thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The first prompt, clipped: what the session is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
+    #[serde(default)]
+    pub status: SessionStatus,
+}
+
+impl Session {
+    /// `engine:id`, unique across engines and nodes (ids are UUIDs).
+    pub fn key(&self) -> String { format!("{}:{}", self.engine, self.id) }
+
+    /// A scripted run (`claude -p`, the SDK, `codex exec`), not a chat someone is in.
+    pub fn headless(&self) -> bool { matches!(self.origin.as_deref(), Some("sdk" | "codex_exec" | "exec")) }
+
+    /// Work out `status` at `now` from what was read.
+    pub fn status_at(&self, now: Time) -> SessionStatus {
+        let age = self.last.map(|l| now - l).unwrap_or(chrono::Duration::days(365));
+        if self.limited_until.is_some_and(|t| t > now) { return SessionStatus::Limited; }
+        if self.limit.is_some() && self.limited_until.is_none() && age < chrono::Duration::hours(5) { return SessionStatus::Limited; }
+        if self.open && age < chrono::Duration::minutes(10) { return SessionStatus::Running; }
+        if self.headless() && !self.open { return SessionStatus::Done; }
+        if age < chrono::Duration::hours(12) { return SessionStatus::Waiting; }
+        SessionStatus::Done
+    }
+
+    /// The session as a row of the index.
+    pub fn thing(&self) -> Thing {
+        Thing {
+            hash: format!("session:{}", self.key()),
+            r#where: vec![format!("{}:{}", self.node, self.path)],
+            kind: "session".into(),
+            arrived: self.started,
+            time: self.last,
+            source: self.engine.clone(),
+            made: true,
+            size: self.steps,
+            topic: self.title.iter().cloned().collect(),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

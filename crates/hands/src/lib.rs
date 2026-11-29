@@ -4,6 +4,9 @@
 //! - `{"hand":"shell","cmd":"ls ~","timeout_s":60,"cwd":"/tmp"}`
 //! - `{"hand":"message.out","via":"telegram","chat":123,"text":"hi"}`
 //! - `{"hand":"message.out","via":"imessage","to":"+15550001111","text":"hi"}`
+//! - `{"hand":"message.out","via":"whatsapp","chat":"15550001111@s.whatsapp.net","text":"hi"}` (queued for the sidecar)
+//!
+//! Telegram's API base can be overridden with `<data>/secrets/telegram_api` (a local Bot API server, or a mock).
 //! - `{"hand":"open","target":"https://example.com"}`
 //!
 //! There is no permission gate. Every action is logged as events instead:
@@ -79,6 +82,18 @@ pub struct MessageOut {
     pub telegram_token: Option<String>,
     /// The AppleScript runner, `osascript` (swappable in tests).
     pub osascript: String,
+    /// The data dir: WhatsApp sends are queued in `<data>/outbox/whatsapp.jsonl` for the sidecar.
+    pub data: Option<PathBuf>,
+}
+
+/// Queue one line for a long-running sense (the WhatsApp sidecar reads it through `entity run`).
+pub fn outbox_push(data: &std::path::Path, via: &str, line: &Value) -> Result<()> {
+    use std::io::Write;
+    let dir = data.join("outbox");
+    std::fs::create_dir_all(&dir)?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{via}.jsonl")))?;
+    f.write_all(format!("{line}\n").as_bytes())?;
+    Ok(())
 }
 
 /// AppleScript that sends argv[2] to argv[1] over iMessage. Text travels as an
@@ -100,7 +115,9 @@ pub fn imessage_args(to: &str, text: &str) -> Vec<String> {
 
 impl MessageOut {
     pub fn new(data: &std::path::Path) -> Self {
-        Self { telegram_api: "https://api.telegram.org".into(), telegram_token: secret(data, "telegram"), osascript: "osascript".into() }
+        let telegram_api = secret(data, "telegram_api").map(|s| s.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| "https://api.telegram.org".into());
+        Self { telegram_api, telegram_token: secret(data, "telegram"), osascript: "osascript".into(), data: Some(data.to_path_buf()) }
     }
 }
 
@@ -127,7 +144,15 @@ impl Hand for MessageOut {
                 if !out.status.success() { bail!("osascript: {}", String::from_utf8_lossy(&out.stderr).trim()); }
                 Ok(json!({"sent": true}))
             }
-            other => bail!("unknown message.out via {other:?} (telegram | imessage)"),
+            "whatsapp" => {
+                // The sidecar owns the WhatsApp session; it sends at human pace and reports back
+                // (`message.out` when sent, `hand.done` with ok=false if it could not).
+                let data = self.data.as_deref().context("whatsapp needs the data dir")?;
+                let chat = a.get("chat").or(a.get("to")).and_then(Value::as_str).context("whatsapp needs \"chat\" (the chat id from message.in)")?;
+                outbox_push(data, "whatsapp", &json!({"chat": chat, "text": text, "reply_to": a.get("reply_to")}))?;
+                Ok(json!({"queued": true}))
+            }
+            other => bail!("unknown message.out via {other:?} (telegram | imessage | whatsapp)"),
         }
     }
 }
@@ -198,7 +223,8 @@ impl Hands {
             Err(e) => log(format!("{name} failed in {ms} ms: {e}")),
         }
         if name == "message.out" {
-            if let Ok(r) = &res {
+            // A queued send (WhatsApp) is logged as message.out by the sidecar once it really went out.
+            if let Some(r) = res.as_ref().ok().filter(|r| r["queued"] != true) {
                 let body = json!({"kind": action["via"].as_str().unwrap_or("telegram"), "to": action.get("chat").or(action.get("to")),
                     "text": action["text"], "result": r});
                 let _ = events.send(Event::new(&self.node, &source, "message.out", body)).await;

@@ -1,4 +1,5 @@
 //! entity-senses [--data <dir>] [telegram|imessage|mail ...]
+//! entity-senses [--data <dir>] setup telegram [--token <t>] [--user <id>]
 //!
 //! Runs the senses (all of them, or the ones named) and drops every event in
 //! `<data>/inbox.jsonl`, where a running `entity run` picks it up and the mind wakes.
@@ -24,11 +25,25 @@ async fn main() -> anyhow::Result<()> {
         data = PathBuf::from(args.remove(i + 1));
         args.remove(i);
     }
+    if args.first().map(String::as_str) == Some("setup") {
+        return setup(&data, &args[1..]).await;
+    }
     let ctx = Ctx::new(&data, &node());
     let senses: Vec<_> = all(&ctx).into_iter().filter(|s| args.is_empty() || args.iter().any(|a| a == s.name())).collect();
     anyhow::ensure!(!senses.is_empty(), "no sense named {args:?}; known: telegram imessage mail");
     eprintln!("entity-senses: node {}, data {}", ctx.node, data.display());
 
+    if std::env::var_os("ENTITY_SUPERVISED").is_some() {
+        // Started by `entity run`: our stdin is its pipe. End-of-file means it died, so stop too.
+        tokio::spawn(async {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 64];
+            let mut stdin = tokio::io::stdin();
+            while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {}
+            eprintln!("entity-senses: entity run is gone, stopping");
+            std::process::exit(0);
+        });
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
     for s in senses {
         let tx = tx.clone();
@@ -44,4 +59,21 @@ async fn main() -> anyhow::Result<()> {
     }
     eprintln!("entity-senses: no sense is running (see the messages above for what to configure)");
     Ok(())
+}
+
+const SETUP_USAGE: &str = "usage: entity-senses setup telegram [--token <bot token>] [--user <your numeric id>]";
+
+/// `setup telegram [--token T] [--user ID]`: asks for what is missing on the terminal.
+async fn setup(data: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    match args.first().map(String::as_str) {
+        Some("telegram") => {
+            let user = flag("--user").map(|u| u.parse::<i64>()).transpose().map_err(|_| anyhow::anyhow!("--user takes a number\n{SETUP_USAGE}"))?;
+            let api = std::fs::read_to_string(data.join("secrets/telegram_api")).ok().map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()).unwrap_or_else(|| entity_senses::telegram::API.into());
+            entity_senses::setup::telegram(data, &api, flag("--token"), user, 30, &mut entity_senses::setup::Terminal).await?;
+            Ok(())
+        }
+        _ => { eprintln!("{SETUP_USAGE}"); std::process::exit(2) }
+    }
 }

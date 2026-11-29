@@ -10,3 +10,4 @@ data/
 .env
 .claude/
 CLAUDE.local.md
+senses/whatsapp/entity-whatsapp

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 fn hands(api: &str, osascript: &str) -> Hands {
     Hands::with("n1", vec![
         Box::new(Shell { default_timeout: Duration::from_secs(5) }),
-        Box::new(MessageOut { telegram_api: api.into(), telegram_token: Some("T:K".into()), osascript: osascript.into() }),
+        Box::new(MessageOut { telegram_api: api.into(), telegram_token: Some("T:K".into()), osascript: osascript.into(), data: None }),
         Box::new(Open { program: "true".into() }),
     ])
 }
@@ -72,7 +72,7 @@ async fn telegram_send_is_an_event() {
 
 #[tokio::test]
 async fn telegram_unconfigured_fails_and_is_logged() {
-    let h = Hands::with("n1", vec![Box::new(MessageOut { telegram_api: "http://unused".into(), telegram_token: None, osascript: "echo".into() })]);
+    let h = Hands::with("n1", vec![Box::new(MessageOut { telegram_api: "http://unused".into(), telegram_token: None, osascript: "echo".into(), data: None })]);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let e = h.act(json!({"hand":"message.out","chat":1,"text":"x"}), &tx).await.unwrap_err();
     assert!(e.to_string().contains("not configured"));
@@ -105,6 +105,20 @@ async fn open_and_unknown() {
     assert_eq!(evs.iter().filter(|e| e.kind == "hand.done").count(), 3);
 }
 
+#[tokio::test]
+async fn whatsapp_is_queued_for_the_sidecar() {
+    let t = tempfile::tempdir().unwrap();
+    let h = Hands::new(t.path(), "n1");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let r = h.act(json!({"hand":"message.out","via":"whatsapp","chat":"1555@s.whatsapp.net","text":"hi"}), &tx).await.unwrap();
+    assert_eq!(r["queued"], true);
+    let line: Value = serde_json::from_str(std::fs::read_to_string(t.path().join("outbox/whatsapp.jsonl")).unwrap().trim()).unwrap();
+    assert_eq!(line["chat"], "1555@s.whatsapp.net");
+    assert_eq!(line["text"], "hi");
+    // Only hand.done now; the sidecar logs message.out once it is really sent.
+    assert_eq!(drain(&mut rx).await.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["hand.done"]);
+}
+
 #[test]
 fn secrets_are_read_from_the_data_dir() {
     let t = tempfile::tempdir().unwrap();
@@ -112,4 +126,7 @@ fn secrets_are_read_from_the_data_dir() {
     std::fs::create_dir_all(t.path().join("secrets")).unwrap();
     std::fs::write(t.path().join("secrets/telegram"), "abc\n").unwrap();
     assert_eq!(MessageOut::new(t.path()).telegram_token.as_deref(), Some("abc"));
+    assert_eq!(MessageOut::new(t.path()).telegram_api, "https://api.telegram.org");
+    std::fs::write(t.path().join("secrets/telegram_api"), "http://127.0.0.1:1/\n").unwrap();
+    assert_eq!(MessageOut::new(t.path()).telegram_api, "http://127.0.0.1:1");
 }

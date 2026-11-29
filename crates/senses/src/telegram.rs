@@ -1,8 +1,10 @@
 //! Telegram: Bot API long polling (`getUpdates`) into `message.in`.
 //!
 //! Secrets: `telegram` holds the bot token from @BotFather.
-//! Optional `telegram_allow` holds the user ids allowed to talk to entity
-//! (whitespace separated). Without it, every sender gets through.
+//! `telegram_allow` holds the user ids allowed to talk to entity (whitespace separated).
+//! It is required: without it the sense refuses to run, because anyone who finds the bot
+//! would reach a system that can run shell commands. `entity setup telegram` writes both.
+//! Optional `telegram_api` overrides the Bot API base URL (a local Bot API server, or a mock).
 //! Media are downloaded into `<data>/inbox/` and referenced by BLAKE3 hash.
 use crate::{log, Ctx, Sense};
 use entity_proto::Event;
@@ -26,8 +28,10 @@ impl Telegram {
     pub fn new(ctx: Ctx) -> Self {
         let token = ctx.secret("telegram");
         let allow = ctx.secret("telegram_allow")
-            .map(|s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect());
-        Self { ctx, api: API.into(), token, wait: 50, allow }
+            .map(|s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect::<Vec<i64>>())
+            .filter(|v| !v.is_empty());
+        let api = ctx.secret("telegram_api").map(|s| s.trim_end_matches('/').to_string()).unwrap_or_else(|| API.into());
+        Self { ctx, api, token, wait: 50, allow }
     }
 
     fn url(&self, method: &str) -> String {
@@ -118,7 +122,9 @@ impl Sense for Telegram {
             return;
         }
         if self.allow.is_none() {
-            log("telegram", "no secrets/telegram_allow: anyone who finds the bot can reach entity");
+            log("telegram", "refusing to run without <data>/secrets/telegram_allow (your numeric user id): \
+                anyone who finds the bot could reach entity. Run `entity setup telegram`.");
+            return;
         }
         let http = crate::http(Duration::from_secs(self.wait + 20));
         let mut offset: i64 = self.ctx.load_state("telegram.offset").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -209,7 +215,7 @@ mod tests {
     async fn run_sends_events_and_saves_offset() {
         let t = tempfile::tempdir().unwrap();
         let ctx = Ctx::new(t.path(), "n1");
-        let tg = Telegram { ctx: ctx.clone(), api: mock().await, token: Some("TEST:TOKEN".into()), wait: 0, allow: None };
+        let tg = Telegram { ctx: ctx.clone(), api: mock().await, token: Some("TEST:TOKEN".into()), wait: 0, allow: Some(vec![7, 666]) };
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let task = tokio::spawn(async move { tg.run(tx).await });
         let mut got = vec![];
@@ -224,6 +230,20 @@ mod tests {
     async fn unconfigured_returns() {
         let t = tempfile::tempdir().unwrap();
         let tg = Telegram::new(Ctx::new(t.path(), "n1"));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(Duration::from_secs(1), tg.run(tx)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuses_without_allow_list() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("secrets")).unwrap();
+        std::fs::write(t.path().join("secrets/telegram"), "TEST:TOKEN").unwrap();
+        // The API points nowhere: if the sense polled, it would retry forever and time out.
+        std::fs::write(t.path().join("secrets/telegram_api"), "http://127.0.0.1:9/").unwrap();
+        let tg = Telegram::new(Ctx::new(t.path(), "n1"));
+        assert_eq!(tg.api, "http://127.0.0.1:9");
+        assert!(tg.allow.is_none());
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         tokio::time::timeout(Duration::from_secs(1), tg.run(tx)).await.unwrap();
     }

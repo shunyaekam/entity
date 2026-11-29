@@ -4,7 +4,7 @@ Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain 
 
 What exists right now. **Update this whenever a part is built, changed or found broken.**
 
-_Last updated: 2026-11-29, main = `9a75a8c`, 71 tests passing._
+_Last updated: 2026-11-29 (senses wave, branch `worktree-agent-a1c9f366448be6ab2` on `854c8b4`), 88 Rust tests + 3 Go tests passing._
 
 ## Built vs not built (as of `9a75a8c`)
 | Part | Status | Where |
@@ -17,9 +17,9 @@ _Last updated: 2026-11-29, main = `9a75a8c`, 71 tests passing._
 | wire | **built** (iroh pairing, blobs, event-log gossip sync, JSON RPC) | `crates/wire` |
 | compute | **built** (adverts, rules/scorer placement, runner, result cache, env hash, SSH + wire transports) | `crates/compute`, `docs/compute.md` |
 | shell (canvas) | **built** for Mac (Tauri v2); canvas is inside the shell, not a separate part | `apps/shell` |
-| senses | **built**: Telegram, iMessage, mail (IMAP IDLE). Mock-tested only; WhatsApp not built | `crates/senses` |
-| hands | **partial**: shell, message.out (Telegram/iMessage), open. No browser/GUI/Android hands | `crates/hands` |
-| presence | **partial**: ntfy push only. No Live Activities/CallKit/FCM | `crates/presence` |
+| senses | **built**: Telegram (+ `entity setup telegram`, allow list required), iMessage (opt-in), mail (IMAP IDLE), WhatsApp sidecar (Go, whatsmeow; built, never paired). Started and restarted by `entity run`. Mock-tested; Telegram flow also run with a real `claude -p` mind against a mock Bot API | `crates/senses`, `senses/whatsapp` |
+| hands | **partial**: shell, message.out (Telegram/iMessage/WhatsApp via sidecar), open; the mind runs them with `{"hand":…}`, outward ones only on the owner's choice. No browser/GUI/Android hands | `crates/hands` |
+| presence | **partial**: ntfy push only (`entity run` pushes when a thing starts needing you, if `secrets/ntfy` exists). No Live Activities/CallKit/FCM | `crates/presence` |
 | face | **prototype** (Python, Mac): Silero + Parakeet + Kokoro | `face/`, `docs/face.md` |
 | sync (CRDT) | **not built** — de facto "one writer per append-only file" + gossip log replication | — |
 | sleep / consolidation / you.md generation / time pyramid | **not built** (mind reads `you.md` if present) | — |
@@ -42,7 +42,9 @@ _Last updated: 2026-11-29, main = `9a75a8c`, 71 tests passing._
 - Wire: short data path needed; no `unpair`; `fetch` keeps running in `serve` if killed; peers.json reload needs restart; CLI calls pay 1–2 s iroh endpoint setup.
 - Compute: `Job.output` unnamed; advert/Outcome/cache record not in proto; wire `caps` reply differs from compute advert.
 - Codex/Gemini engines are stubs, never run live.
-- Hands log to the inbox, and every non-mind event wakes the mind → each hand action triggers a model call (possible noisy loops) **[observation from code, untested]**.
+- ~~Hands log to the inbox and every hand action woke the mind~~ → fixed 2026-11-29 (senses wave): `message.out` never wakes, `hand.done` only on failure or `"tell":true`, capped by `hop`.
+- `parse_actions` silently drops an action line that does not parse. Seen live: a real model's scene was lost because one thing had no `state` (proto now defaults `state` to idle). Other malformed lines still vanish without a trace; logging them as `mind.failed` would help.
+- Telegram/WhatsApp: only the mock Bot API and `go test` have been exercised. No real bot token or WhatsApp pairing yet; whatsmeow's API moves fast (pinned by go.sum).
 - Root workspace `tokio` dependency unused in store (harmless warning).
 - `src-tauri` not built by root `cargo test`; `tauri build` never tried (only `tauri dev`).
 - Screenshots of the live bridge couldn't be taken (no screen-recording permission).

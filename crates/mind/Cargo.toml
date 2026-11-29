@@ -21,3 +21,6 @@ ulid.workspace = true
 chrono.workspace = true
 tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+
+[dev-dependencies]
+axum = "0.8"

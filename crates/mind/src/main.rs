@@ -1,6 +1,8 @@
-//! entity run [--ws[=addr] | --no-ws] | say "<text>" | tail      [--data <dir>]
+//! entity run [--ws[=addr] | --no-ws] [--no-senses] | say "<text>" | tail | setup telegram|whatsapp   [--data <dir>]
 //!
-//! `run` also serves the shell on a websocket (default 127.0.0.1:7878, see apps/shell/README.md).
+//! `run` also serves the shell on a websocket (default 127.0.0.1:7878, see apps/shell/README.md),
+//! starts the senses whose secrets exist (restarting them if they exit; `--no-senses` to skip),
+//! and pushes to the phone when something needs you (if secrets/ntfy exists).
 //!
 //! Env: ENTITY_DATA (default ~/.entity), ENTITY_NODE (default hostname),
 //!      ENTITY_MIND_MODEL (default sonnet), ENTITY_WORKER_MODEL (default sonnet),
@@ -13,7 +15,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const USAGE: &str = "usage: entity run [--ws[=addr] | --no-ws] | say \"<text>\" | tail   [--data <dir>]";
+const USAGE: &str = "usage: entity run [--ws[=addr] | --no-ws] [--no-senses] | say \"<text>\" | tail | setup telegram|whatsapp   [--data <dir>]";
 
 fn env_or(key: &str, default: &str) -> String { std::env::var(key).unwrap_or_else(|_| default.into()) }
 
@@ -36,14 +38,17 @@ async fn main() -> anyhow::Result<()> {
         args.remove(i);
     }
     let mut ws = Some(env_or("ENTITY_WS", bridge::DEFAULT_ADDR));
+    let mut senses = true;
     args.retain(|a| match a.as_str() {
         "--no-ws" => { ws = None; false }
+        "--no-senses" => { senses = false; false }
         "--ws" => false,
         a if a.starts_with("--ws=") => { ws = Some(a[5..].into()); false }
         _ => true,
     });
     match args.first().map(String::as_str) {
-        Some("run") => run(data, ws).await,
+        Some("run") => run(data, ws, senses).await,
+        Some("setup") => entity_mind::supervise::setup(&data, &args[1..]),
         Some("say") if args.len() > 1 => {
             let text = args[1..].join(" ");
             inbox_push(&data, &Event::new(&node(), "you", "you.said", serde_json::json!({"text": text})))
@@ -53,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn run(data: PathBuf, ws: Option<String>) -> anyhow::Result<()> {
+async fn run(data: PathBuf, ws: Option<String>, senses: bool) -> anyhow::Result<()> {
     let node = node();
     let k = Kernel::open(&data, &node)?;
     let think = entity_engines::by_name(&env_or("ENTITY_MIND_MODEL", "sonnet"));
@@ -65,6 +70,8 @@ async fn run(data: PathBuf, ws: Option<String>) -> anyhow::Result<()> {
         let m = mind.clone();
         tokio::spawn(async move { if let Err(e) = bridge::serve(m, &addr).await { eprintln!("entity: shell bridge on {addr} stopped: {e}"); } });
     }
+    if senses { entity_mind::supervise::start(&k); } else { eprintln!("entity: senses off (--no-senses)"); }
+    entity_mind::supervise::notify_needs(&k);
     mind.run().await;
     Ok(())
 }

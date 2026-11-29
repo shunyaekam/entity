@@ -10,6 +10,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub mod bridge;
+pub mod hand;
+pub mod supervise;
+pub mod wake;
 
 pub const RULES: &str = include_str!("rules.md");
 pub const WORKER_RULES: &str = include_str!("worker.md");
@@ -26,6 +29,8 @@ pub enum Action {
     Spawn { brief: String, #[serde(default)] model: Option<String>, #[serde(default)] node: Option<String> },
     Write { path: String, content: String },
     Now(String),
+    /// One `entity-hands` action, e.g. a reply (`message.out`). Outward ones wait for the owner (see hand.rs).
+    Hand(Value),
 }
 
 /// Pull actions out of a reply. Non-JSON lines are ignored; a reply with no actions at all is said as-is.
@@ -44,6 +49,7 @@ pub fn parse_actions(text: &str) -> Vec<Action> {
 /// Cheap rules: which events are worth a model call.
 pub fn wakes(ev: &Event) -> bool {
     if ev.source == "mind" || ev.kind == "agent.spawned" || ev.kind.ends_with(".tick") || ev.kind.ends_with(".set") { return false; }
+    if let Some(w) = wake::hands_rule(ev) { return w; }
     !(ev.kind == "you.said" && ev.body["text"].as_str().is_none_or(|t| t.trim().is_empty()))
 }
 
@@ -168,6 +174,7 @@ impl Mind {
         if !recent.is_empty() { parts.push(Part::live("recent", recent.join("\n"))); }
         let scene = self.scene();
         if scene != Scene::default() { parts.push(Part::live("scene", serde_json::to_string(&scene).unwrap_or_default())); }
+        if let Some(p) = hand::messages(&self.k, ev) { parts.push(p); }
         parts.push(Part::live("event", serde_json::to_string(ev).unwrap_or_default()));
         for path in self.related(&ev.body) {
             if let Ok(text) = std::fs::read_to_string(self.k.data.join(&path)) {
@@ -205,7 +212,7 @@ impl Mind {
         let run = self.think.run(task);
         let result = finish(run, |l| { let _ = self.transcript.lock().unwrap().write(l); }).await;
         match result {
-            Ok((text, _)) => for a in parse_actions(&text) { self.act(a, "mind"); },
+            Ok((text, _)) => for a in parse_actions(&text) { self.act_on(a, "mind", Some(ev)); },
             Err(e) => self.failed("mind", &e),
         }
     }
@@ -221,6 +228,7 @@ impl Mind {
             Action::Say(text) => k.emit(k.event("mind", "mind.said", json!({"text": text}))),
             Action::Scene(s) => self.set_scene(s),
             Action::Spawn { brief, model, node } => { self.spawn_on(&brief, model.as_deref(), from, node.as_deref()); Ok(()) }
+            Action::Hand(h) => hand::run(self, h, None),
             Action::Now(text) => {
                 let tmp = k.data.join("now.md.tmp");
                 std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, k.data.join("now.md"))).map_err(Into::into)

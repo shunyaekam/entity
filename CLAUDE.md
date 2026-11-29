@@ -18,7 +18,7 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 | [docs/vision.md](docs/vision.md) | why it exists, the owner's wishes, the design principles |
 | [docs/decisions.md](docs/decisions.md) | every decision in order, with the reason and what was rejected |
 | [docs/architecture.md](docs/architecture.md) | the 15 planned parts, how today's system fits, how to run each part |
-| [docs/interface.md](docs/interface.md) | UI mockups 0–8, what was liked and disliked; 6/7 rejected on 2026-11-29, 8-workbench under evaluation |
+| [docs/interface.md](docs/interface.md) | UI mockups 0–9, what was liked and disliked; 6/7 rejected on 2026-11-29, 8-workbench "lacked something", 9-presence (8 + JARVIS as one presence) under evaluation |
 | [docs/status.md](docs/status.md) | what is built, what isn't, known bugs |
 | [docs/roadmap.md](docs/roadmap.md) | the v1 plan, the next round, the backlog, open questions |
 | [docs/contracts.md](docs/contracts.md) | the shared shapes (Event, Thing, TranscriptLine, Job, Scene, Depth) |

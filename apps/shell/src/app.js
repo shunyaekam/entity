@@ -129,7 +129,7 @@ let cur={caption:null,status:null,things:[],edges:[],choices:[]};
 let mode='none',knock=false,choicePending=false,choiceSig='',lastChoice=null,packet=null,settleT=0,capText=null;
 let flow={L:1,fwd:[],back:[]};
 const STATES=['idle','working','needs','done'];
-const roleOf=k=>k==='person'||k==='face'?'person':k==='node'?'node':k==='variant'?'variant':k==='plan'?'plan':'thing';
+const roleOf=k=>k==='person'||k==='face'?'person':k==='view'?'view':k==='node'?'node':k==='variant'?'variant':k==='plan'?'plan':'thing';
 function list(role,withGone){const a=[];for(const it of items.values())if(it.role===role&&(withGone||!it.gone))a.push(it);return a}
 const mainP=()=>{for(const it of items.values())if(it.role==='person'&&(!it.gone||it.al>.003))return it;return null};
 // pictogram for a flow node: the Scene's `icon` if we know it, else guessed from its words
@@ -157,7 +157,7 @@ function applyScene(s0){
    if(it.state!==st){logS(`[scene] ${id}  ${it.state} → ${st}`);if(st==='done')it.flash=1;
     if(role==='person'){if(st==='done'){if(hadNodes)packet={t0:now,P:it};else it.replied=true}else it.replied=false}}}
   if(it.gone){it.fresh=true}
-  Object.assign(it,{gone:false,alt:1,hold:0,role,state:st,kind:String(t.kind||'thing'),label:String(t.label??''),sub:t.sub==null?'':String(t.sub),body:t.body==null?'':String(t.body)});
+  Object.assign(it,{gone:false,alt:1,hold:0,role,state:st,kind:String(t.kind||'thing'),label:String(t.label??''),sub:t.sub==null?'':String(t.sub),body:t.body==null?'':String(t.body),size:Array.isArray(t.size)&&t.size.length===2?t.size.map(Number):null});
   it.icon=iconOf(t);it.form=formFor(t,role,it.icon);it.hum=/24\/7|always[ -]on|keeps running/i.test(it.label+' '+it.sub);if(role==='variant'){it.vk=vk++;it.vn=nv}}
  const removed=[];
  for(const it of items.values())if(!ids.has(it.id)&&!it.gone){it.gone=true;it.alt=0;removed.push(it);logS(`[scene] − ${it.id}`)}
@@ -273,7 +273,7 @@ function connect(){try{ws=new WebSocket(WSURL)}catch(_){return reconnect()}
  ws.onclose=()=>{if(linkB.classList.contains('on'))log('t','[link]  closed · retrying');linkB.classList.remove('on');linkB.title='not connected · '+WSURL;reconnect()};
  ws.onerror=()=>{}}
 function reconnect(){setTimeout(connect,Math.min(5000,400*2**retry++))}
-function handle(m){try{if(m.scene)applyScene(m.scene);if(m.event)logEvent(m.event);if(m.transcript)logTr(m.transcript);if(m.depth){depthFromCore=true;setDepth(m.depth)}}catch(err){log('n','[shell] '+err.message);console.error(err)}}
+function handle(m){try{if(m.scene)applyScene(m.scene);if(m.patch)applyPatch(m.patch);if(m.event)logEvent(m.event);if(m.transcript)logTr(m.transcript);if(m.depth){depthFromCore=true;setDepth(m.depth)}}catch(err){log('n','[shell] '+err.message);console.error(err)}}
 function send(o){const s=JSON.stringify(o);log('u','[you]   '+s);if(ws&&ws.readyState===1)ws.send(s);else log('n','[link]  not connected, dropped')}
 function choose(id){if(choicePending)return;choicePending=true;lastChoice=id;T('dec',0,4);T('appr',0,4);send({choice:{id}})}
 function touch(id){send({touch:{thing:id}})}
@@ -487,7 +487,7 @@ function drawScene(now,dt){const c=X;c.setTransform(DPR,0,0,DPR,0,0);c.clearRect
  else for(const pl of list('plan',true))chip(c,W/2,H/2+U*.085,hostOf(pl.label),costOf(pl.label),pl.al,pl.label);
  // things in their true form
  const things=list('thing',true).filter(t=>t.al>.003||!t.gone);for(const t of things)t.anc=t.form==='message'?anchorOf(t):null;
- if(things.length){const n=things.filter(t=>!t.gone&&!t.anc).length||1,sz=Math.min(U*.13,W*.7/n),sp=Math.min(U*.2,W*.86/n),y0=nodes.some(x=>!x.gone)||mode==='variants'?H/2-U*.26:H/2-U*.03;let i=0;
+ if(things.length){const n=things.filter(t=>!t.gone&&!t.anc).length||1,sz=Math.min(U*.13,W*.7/n),sp=Math.min(U*.2,W*.86/n),y0=nodes.some(x=>!x.gone)||mode==='variants'||list('view').length?H/2-U*.26:H/2-U*.03;let i=0;
   for(const t of things){if(t.anc)continue;if(!t.gone){t.tx2=W/2+(i-(n-1)/2)*sp;i++}if(t.fresh||!t.sz){t.x=t.tx2;t.y=y0;t.sz=sz;t.fresh=false}const k=1-Math.exp(-3*dt);t.x+=(t.tx2-t.x)*k;t.y+=(y0-t.y)*k;t.sz+=(sz-t.sz)*k}
   // a message rides next to its person, its tail pointing at the face
   for(const t of things){if(!t.anc)continue;const a=posOf(t.anc,g);if(!a)continue;const bw=Math.min(U*.26,280),bh=bw*.62;
@@ -500,6 +500,7 @@ function drawScene(now,dt){const c=X;c.setTransform(DPR,0,0,DPR,0,0);c.clearRect
    FM.flow(c,pa.x+ux*pa.r*1.15,pa.y+uy*pa.r*1.15,pb.x-ux*pb.r*1.15,pb.y-uy*pb.r*1.15,now,{alpha:ea,line:.14,dots:.3+.5*busy,speed:U*(.02+.1*busy),gap:Math.max(10,U*.022),dot:busy>.3?CW:[226,233,241],glow:busy>.3})}
   else{c.strokeStyle=`rgba(200,212,226,${.16*ea})`;c.lineWidth=1;c.setLineDash([2,5]);c.beginPath();c.moveTo(pa.x,pa.y);c.lineTo(pb.x,pb.y);c.stroke();c.setLineDash([])}}
  for(const t of things)drawThing(c,t,now);
+ drawViews(c,now,dt);
  // choices attached to the thing that needs you (e.g. Approve over the amber node)
  const free=choices.filter(ch=>!list('variant').some(vi=>vi.id===String(ch.id)));
  const needIt=[...items.values()].find(it=>!it.gone&&it.state==='needs'&&(it.role==='node'||it.role==='thing'));
@@ -540,6 +541,46 @@ function drawScene(now,dt){const c=X;c.setTransform(DPR,0,0,DPR,0,0);c.clearRect
  // tap ripples
  for(let j=RIP.length-1;j>=0;j--){const q=RIP[j],t=(tnow()-q.t)/.75;if(t>=1){RIP.splice(j,1);continue}c.strokeStyle=`rgba(235,242,250,${.45*(1-t)})`;c.lineWidth=1.2;c.beginPath();c.arc(q.x,q.y,6+t*30,0,7);c.stroke()}
  if(ba>.4)hits.push({id:'point',x:W/2,y:H/2,r:14})}
+/* ---------------- views: model-written HTML/JS (kind "view") in a sandboxed frame.
+   allow-scripts without allow-same-origin = an opaque origin: no access to this page, Tauri or storage.
+   The CSP below blocks every request (no network); only inline script/style and data: images run.
+   A view sits in the world like any thing: it grows out of the point where the entity is, keeps its
+   place, and leaves toward the field. A new body (a patch) cross-fades in place. */
+const VIEWCSP="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:";
+const worldEl=$('world'),VD=new Map();
+function viewDoc(b){b=String(b||'').trim().replace(/^```[a-z]*\s*/i,'').replace(/\s*```$/,'');
+ return '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+VIEWCSP+'"><meta name="color-scheme" content="dark">'+
+  '<style>:root{color-scheme:dark}html,body{margin:0;height:100%;background:transparent;color:#e8eef5;font:13px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;overflow:hidden}</style></head><body>'+b+'</body></html>'}
+function viewFrame(d,body){const f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts');f.setAttribute('referrerpolicy','no-referrer');f.setAttribute('allow','');f.title=d.id;
+ f.onload=()=>{f.classList.add('in');for(const o of [...d.el.querySelectorAll('iframe')])if(o!==f&&o.classList.contains('in')){o.classList.remove('in');setTimeout(()=>o.remove(),600)}};
+ f.srcdoc=viewDoc(body);d.el.appendChild(f);d.body=body;logS(`[view] ${d.id}  ${String(body).length} B`)}
+function drawViews(c,now,dt){const vs=list('view',true);
+ for(const[id,d]of VD){const it=items.get(id);if(!it||it.role!=='view'){d.el.remove();VD.delete(id)}}
+ if(!vs.length)return;
+ const live=vs.filter(v=>!v.gone),n=live.length||1,busy=list('node').length||list('variant').length,others=list('thing').length||!!mainP();let i=0;
+ for(const it of vs){let[w,h]=it.size||[360,220];w=clamp(w||360,120,640);h=clamp(h||220,80,420);
+  const maxW=busy?Math.min(W*.42,W-32):(W-32-(n-1)*24)/n,maxH=busy?H*.34:others?H*.4:H*.56,k=Math.min(1,maxW/w,maxH/h);w*=k;h*=k;
+  if(!it.gone){if(busy){it.vx2=W-w/2-24;it.vy2=H-h/2-Math.max(96,H*.14)}else{it.vx2=W/2+(i-(n-1)/2)*(w+24);it.vy2=others?Math.min(H/2+U*.08,H-h/2-Math.max(96,H*.14)):H/2-U*.03}it.vs2=1;i++}
+  else{const p=settlePt();it.vx2=p[0];it.vy2=p[1];it.vs2=.06}
+  if(it.vx==null){it.vx=W/2;it.vy=H/2;it.vs=.12}
+  const kk=1-Math.exp(-(it.gone?1.8:3.4)*dt);it.vx+=(it.vx2-it.vx)*kk;it.vy+=(it.vy2-it.vy)*kk;it.vs+=(it.vs2-it.vs)*kk;
+  let d=VD.get(it.id);if(!d){const el=document.createElement('div');el.className='view';worldEl.appendChild(el);d={id:it.id,el,body:null,k:''};VD.set(it.id,d)}
+  if(d.body!==it.body)viewFrame(d,it.body);
+  const a=it.al,s2=it.vs,key=`${w|0},${h|0},${(it.vx-w/2).toFixed(1)},${(it.vy-h/2).toFixed(1)},${s2.toFixed(3)},${a.toFixed(3)}`;
+  if(key!==d.k){d.k=key;const st=d.el.style;st.width=(w|0)+'px';st.height=(h|0)+'px';st.transform=`translate(${(it.vx-w/2).toFixed(1)}px,${(it.vy-h/2).toFixed(1)}px) scale(${s2.toFixed(3)})`;st.opacity=a.toFixed(3);st.pointerEvents=a>.5&&!it.gone?'auto':'none'}
+  // on the canvas: light around it (amber = needs you, a running light = an agent on it) and its label
+  const x=it.vx,y=it.vy,ww=w*s2,hh=h*s2;if(a<.003)continue;
+  c.globalCompositeOperation='lighter';glow(c,x,y,Math.max(ww,hh)*.75,[200,214,234],.05*a);if(it.am>.01)glow(c,x,y,Math.max(ww,hh)*.85,CA,.25*it.am*a*(.8+.2*Math.sin(now*3.2)));c.globalCompositeOperation='source-over';
+  c.strokeStyle=it.am>.3?rgba(CA,.5*a):`rgba(214,224,236,${.09*a})`;c.lineWidth=1;rrect(c,x-ww/2-.5,y-hh/2-.5,ww+1,hh+1,12*s2);c.stroke();
+  if(it.w>.02)edgeLight(c,x-ww/2,y-hh/2,ww,hh,now,it.w*a);
+  if(it.label&&s2>.5){c.save();c.globalAlpha=a*clamp((s2-.5)*2);c.font=`600 12px ${FONT}`;c.textAlign='center';c.textBaseline='top';c.fillStyle=it.am>.3?rgba(CA,.95):'rgba(226,234,243,.8)';c.fillText(it.label,x,y+hh/2+8);
+   if(it.sub&&it.state!=='idle'){c.font=`11px ${FONT}`;c.fillStyle=it.state==='needs'?rgba(CA,.9):it.state==='working'?rgba(CW,.85):'rgba(190,203,218,.6)';c.fillText(it.sub,x,y+hh/2+25)}c.restore();
+   if(a>.5&&!it.gone)hits.push({id:'t:'+it.id,x,y:y+hh/2+14,r:Math.max(14,c.measureText(it.label).width/2)})}}}
+// a patch: only some fields of things already on screen (e.g. a view's new body)
+function applyPatch(p){if(!p||typeof p!=='object')return;const s={...cur,things:cur.things.map(t=>({...t}))};if(p.caption!=null)s.caption=p.caption;
+ for(const tp of Array.isArray(p.things)?p.things:[]){if(!tp||tp.id==null)continue;const t=s.things.find(x=>String(x.id)===String(tp.id));
+  if(t)Object.assign(t,tp);else if(tp.label!=null&&tp.kind)s.things.push({state:'idle',...tp})}
+ logS(`[patch] ${(p.things||[]).map(t=>t&&t.id).join(' ')}`);applyScene(s)}
 function anchorOf(t){let best=null;const P=mainP();
  for(const[a,b]of cur.edges){const o=String(a)===t.id?String(b):String(b)===t.id?String(a):null;const it=o!=null&&items.get(o);if(it&&!it.gone&&(it===P||it.form==='face'))best=it}
  if(!best&&P&&!P.gone)best=P;return best}
@@ -600,5 +641,5 @@ log('u','[boot]  entity shell up · waiting for the core at '+WSURL);
 log('t','[depth] sample field until the core sends {"depth":…}');
 resize();requestAnimationFrame(frame);connect();
 // for tests and the console
-window.entity={applyScene,setDepth,handle,items,get mode(){return mode}};
+window.entity={applyScene,applyPatch,setDepth,handle,items,get mode(){return mode}};
 })();

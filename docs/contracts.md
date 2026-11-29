@@ -17,7 +17,7 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 | Kind | From |
 |---|---|
 | `you.said`, `you.chose`, `you.touched` | the user (shell, CLI, voice) |
-| `mind.said`, `scene.set`, `mind.failed` | mind (`scene.set` carries a whole Scene) |
+| `mind.said`, `scene.set`, `scene.patch`, `mind.failed` | mind (`scene.set` carries a whole Scene, `scene.patch` a ScenePatch) |
 | `depth.set` | whoever knows the depth view (carries a Depth) |
 | `agent.spawned`, `agent.done` | kernel (`agent.done` carries `ok` and `limited`) |
 | `file.new`, `file.changed`, `file.gone`, `file.written` | store, mind |
@@ -74,7 +74,20 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 - Optional fields: `sub`, `icon` and `body` on a thing, `icon` on a choice. Without an icon the canvas guesses from the words.
 - `body` is the thing's own content (a message's text, a note's excerpt), shown on touch.
 - `kind` decides the form the canvas draws (no extra fields needed): `node` (form from its `icon`: server box, calendar page, meeting screen, browser card…), `person`, `message`, `photo` (a `body` that is an image URL/path is shown in the frame), `note`, `doc`, `web`, `calendar` (date read from the words), `video`, `code`, `plan`, `variant`, `cloud`. Unknown kinds get a generic drawing. See `apps/shell/README.md`.
+- `view` (2026-11-29): a picture the model draws itself. `body` is a small self-contained HTML page (inline style/script, SVG or canvas, about 2 KB), drawn in a sandboxed iframe with no network (see `apps/shell/README.md`). Optional `size: [w, h]` in CSS px (default about [360, 220], at most [640, 420]). The HTML is in the event log like any scene, so it replays.
 - Thing icons: `calendar`, `server`, `video`, `link`, `message`, `ring` (the canvas also takes `clock`, `cloud`, `code`, `web`, `mail`, `file`). Choice icons: `yes`, `no`, `talk`, `next`.
+
+### ScenePatch: a small change to the current Scene
+
+Sent as a `scene.patch` event (and `{"patch":…}` to the shell). Only what changed; fields left out stay as they are.
+
+```json
+{"caption":"Five of seven nights fell short.","things":[{"id":"sleep","body":"<svg>…</svg>"}]}
+```
+
+- Each entry in `things` names a thing by `id` and carries any of `label`, `sub`, `state`, `kind`, `icon`, `body`, `size`.
+- An unknown id is added if it has a `label` and a `kind`, and ignored otherwise.
+- A mind that restarts replays the patches after the last `scene.set`. `Scene::apply` in proto is the one merge; the shell and `replay.mjs` do the same.
 
 ### Depth: what lies behind the blank screen
 

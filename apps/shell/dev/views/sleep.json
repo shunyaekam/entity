@@ -1,0 +1,37 @@
+{
+ "_": "Written by the real mind (claude -p, sonnet) on 2026-11-29 from the two you.said lines below; fake data. Replayed by dev/replay.mjs --view.",
+ "said": [
+  "Show me my sleep this week as a picture: Mon 6.5h, Tue 7h, Wed 5h, Thu 8h, Fri 6h, Sat 9h, Sun 7.5h.",
+  "Show it against an 8 hour goal, and mark the nights under it."
+ ],
+ "scene": {
+  "caption": "Here's your week. You averaged 7 hours.",
+  "choices": [],
+  "edges": [],
+  "status": null,
+  "things": [
+   {
+    "body": "<style>body{margin:0;font:11px system-ui;color:#ddd}rect.b{fill:#7aa7ff}rect.b:hover{fill:#b5ceff}.lo{fill:#ff9a7a!important}text{fill:#ddd}</style><svg width='360' height='220' viewBox='0 0 360 220'><text x='20' y='16' style='font-size:12px'>Sleep, hours per night</text><line x1='14' y1='72' x2='350' y2='72' stroke='#888' stroke-dasharray='4 4'/><text x='318' y='67' style='fill:#999;font-size:10px'>avg 7h</text><line x1='14' y1='170' x2='350' y2='170' stroke='#555'/><rect class='b' x='22' y='79' width='30' height='91' rx='4'/><rect class='b' x='68' y='72' width='30' height='98' rx='4'/><rect class='b lo' x='114' y='100' width='30' height='70' rx='4'/><rect class='b' x='160' y='58' width='30' height='112' rx='4'/><rect class='b' x='206' y='86' width='30' height='84' rx='4'/><rect class='b' x='252' y='44' width='30' height='126' rx='4'/><rect class='b' x='298' y='65' width='30' height='105' rx='4'/><g text-anchor='middle'><text x='37' y='75'>6.5</text><text x='83' y='68'>7</text><text x='129' y='96'>5</text><text x='175' y='54'>8</text><text x='221' y='82'>6</text><text x='267' y='40'>9</text><text x='313' y='61'>7.5</text><text x='37' y='188'>Mon</text><text x='83' y='188'>Tue</text><text x='129' y='188'>Wed</text><text x='175' y='188'>Thu</text><text x='221' y='188'>Fri</text><text x='267' y='188'>Sat</text><text x='313' y='188'>Sun</text></g><text x='20' y='210' style='fill:#999;font-size:10px'>Wednesday was the shortest night at 5h.</text></svg>",
+    "id": "sleep",
+    "kind": "view",
+    "label": "Sleep",
+    "size": [
+     360,
+     220
+    ],
+    "state": "idle",
+    "sub": null
+   }
+  ]
+ },
+ "patch": {
+  "caption": "Five of seven nights fell short of 8 hours.",
+  "things": [
+   {
+    "body": "<style>body{margin:0;font:11px system-ui;color:#ddd}rect.b{fill:#7aa7ff}rect.b:hover{fill:#b5ceff}.lo{fill:#ff9a7a!important}.g{fill:none;stroke:#ff9a7a;stroke-dasharray:3 3;opacity:.7}text{fill:#ddd}</style><svg width='360' height='220' viewBox='0 0 360 220'><text x='20' y='16' style='font-size:12px'>Sleep vs 8h goal</text><line x1='14' y1='170' x2='350' y2='170' stroke='#555'/><rect class='g' x='22' y='58' width='30' height='21' rx='4'/><rect class='g' x='68' y='58' width='30' height='14' rx='4'/><rect class='g' x='114' y='58' width='30' height='42' rx='4'/><rect class='g' x='206' y='58' width='30' height='28' rx='4'/><rect class='g' x='298' y='58' width='30' height='7' rx='4'/><rect class='b lo' x='22' y='79' width='30' height='91' rx='4'/><rect class='b lo' x='68' y='72' width='30' height='98' rx='4'/><rect class='b lo' x='114' y='100' width='30' height='70' rx='4'/><rect class='b' x='160' y='58' width='30' height='112' rx='4'/><rect class='b lo' x='206' y='86' width='30' height='84' rx='4'/><rect class='b' x='252' y='44' width='30' height='126' rx='4'/><rect class='b lo' x='298' y='65' width='30' height='105' rx='4'/><line x1='14' y1='58' x2='350' y2='58' stroke='#9fe3a0' stroke-width='1.5'/><text x='296' y='53' style='fill:#9fe3a0;font-size:10px'>goal 8h</text><g text-anchor='middle' style='fill:#111'><text x='37' y='125' style='fill:#111'>6.5</text><text x='83' y='125' style='fill:#111'>7</text><text x='129' y='125' style='fill:#111'>5</text><text x='175' y='125' style='fill:#111'>8</text><text x='221' y='125' style='fill:#111'>6</text><text x='267' y='125' style='fill:#111'>9</text><text x='313' y='125' style='fill:#111'>7.5</text></g><g text-anchor='middle'><text x='37' y='188'>Mon</text><text x='83' y='188'>Tue</text><text x='129' y='188'>Wed</text><text x='175' y='188'>Thu</text><text x='221' y='188'>Fri</text><text x='267' y='188'>Sat</text><text x='313' y='188'>Sun</text></g><text x='20' y='210' style='fill:#ff9a7a;font-size:10px'>Orange: under goal. Dashed: hours missing.</text></svg>",
+    "id": "sleep",
+    "sub": "vs 8h goal"
+   }
+  ]
+ }
+}

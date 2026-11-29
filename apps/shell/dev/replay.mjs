@@ -2,12 +2,15 @@
 // Replays the Ravi / Zoom-server demo from the mockup as Scene messages, so the shell
 // can be shown without the backend. Speaks the same protocol as the core (see ../README.md).
 //
-//   node dev/replay.mjs [--port 7878] [--auto] [--loop] [--depth file.json]
+//   node dev/replay.mjs [--port 7878] [--auto] [--loop] [--depth file.json] [--view [file.json]]
 //
 //   --auto   picks the choices by itself (accept, backdesk, tap zoom, approve)
 //   --loop   starts again a few seconds after the demo ends
 //   --depth  sends this {"depth":…} message instead of the sample, e.g. the output of
 //            `entity-store depth` (crates/store)
+//   --view   plays a generated view instead: a model-written HTML `view` thing appears, is patched
+//            with a new body, then leaves. Default file: dev/views/sleep.json (recorded from a real
+//            `claude -p` mind round: {said:[…], scene, patch}).
 // Without --auto the demo waits for you at every choice. Tap the breathing point
 // (or press space on the blank screen) to play it again.
 import { readFileSync } from 'node:fs';
@@ -15,7 +18,9 @@ import { WebSocketServer } from 'ws';
 
 const arg = n => process.argv.includes(n);
 const port = Number(process.argv[process.argv.indexOf('--port') + 1]) || Number(process.env.PORT) || 7878;
-const AUTO = arg('--auto'), LOOP = arg('--loop');
+const AUTO = arg('--auto'), LOOP = arg('--loop'), VIEW = arg('--view');
+const viewAt = process.argv.indexOf('--view'), viewArg = process.argv[viewAt + 1];
+const VIEWREC = VIEW ? JSON.parse(readFileSync(viewArg && !viewArg.startsWith('--') ? viewArg : new URL('./views/sleep.json', import.meta.url), 'utf8')) : null;
 
 /* ---------- protocol helpers (shapes from crates/proto) */
 const B32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -58,11 +63,19 @@ const clients = new Set();
 let lastScene = scene(), lastDepth = null;
 function send(msg) {
   if (msg.scene) lastScene = msg;
+  if (msg.patch && lastScene.scene) lastScene = { scene: patched(lastScene.scene, msg.patch) };
   if (msg.depth) lastDepth = msg;
   const s = JSON.stringify(msg);
   for (const c of clients) if (c.readyState === 1) c.send(s);
 }
 const show = o => send(scene(o));
+// the same merge as Scene::apply in crates/proto: fields of things by id
+function patched(s, p) {
+  const out = { ...s, things: (s.things || []).map(t => ({ ...t })) };
+  if (p.caption != null) out.caption = p.caption;
+  for (const tp of p.things || []) { const t = out.things.find(x => x.id === tp.id); if (t) Object.assign(t, tp); else if (tp.label != null && tp.kind) out.things.push({ state: 'idle', ...tp }); }
+  return out;
+}
 
 let run = 0, playing = false, pending = null;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -79,7 +92,31 @@ function answer(id, auto) {
   p.resolve(id);
 }
 
+// a generated view: the recorded mind round, replayed with the same timing a real core would have
+async function viewDemo() {
+  const me = ++run; playing = true;
+  const alive = () => me === run, wait = async ms => { await sleep(ms); return alive(); };
+  const [ask, ask2] = VIEWREC.said || [];
+  console.log('▶ view demo');
+  if (ask) send(event('shell', 'you.said', { text: ask }));
+  show({ status: '1 agent thinking' });
+  if (!await wait(2500)) return;
+  send({ scene: VIEWREC.scene });
+  send(event('mind', 'scene.set', VIEWREC.scene));
+  if (!await wait(6000)) return;
+  if (ask2) send(event('shell', 'you.said', { text: ask2 }));
+  if (!await wait(2500)) return;
+  send({ patch: VIEWREC.patch });
+  send(event('mind', 'scene.patch', VIEWREC.patch));
+  if (!await wait(7000)) return;
+  show({});
+  playing = false;
+  console.log('■ view demo done');
+  if (LOOP) { await sleep(5000); if (alive() && !playing) viewDemo(); }
+}
+
 async function demo() {
+  if (VIEW) return viewDemo();
   const me = ++run; playing = true; host = 'backdesk';
   const alive = () => me === run;
   const wait = async ms => { await sleep(ms); return alive(); };

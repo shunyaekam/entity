@@ -48,6 +48,7 @@ One JSON object per websocket message (newline-separated objects also work).
 
 ```jsonc
 {"scene": <proto::Scene>}             // render; diffed against the previous scene so changes animate
+{"patch": <proto::ScenePatch>}        // merge into the current scene by thing id, e.g. a view's new body
 {"event": <proto::Event>}             // debug layer only
 {"transcript": <proto::TranscriptLine>} // debug layer only
 {"depth": <proto::Depth>}             // the depth view (optional; a sample is built in):
@@ -78,6 +79,7 @@ The Scene says what is going on, and the shell picks the form. Every thing is dr
 | `person` / `face` | a face generated from the name (skin tone, hair, eyes that blink, initials on the shirt; no images). The first one is the person this is about, with a message badge; `body` (or `sub`) comes up as a speech bubble on tap. When it goes `done` while a flow is on screen, a light flies from the last node to them, then ✓✓ sent. |
 | `message` / `mail` / `chat` | a speech bubble with its text (`body`, else `label`), attached to its person: the person it shares an edge with, else the main person; the tail points at the face. |
 | `photo` / `image` | a polaroid with a generated picture. If `body` is an image URL (`https:`, `data:image/`, `blob:`) or a path ending in an image extension, that image is loaded instead (in Tauri via `convertFileSrc` when the asset protocol is enabled). |
+| `view` | model-written HTML/JS (`body`) in a sandboxed iframe: `sandbox="allow-scripts"` (opaque origin: no access to the shell, Tauri or storage) and a CSP `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:` (no network). `size` [w, h] is a hint, clamped to the screen. It grows out of the centre (where the entity is), sits below the other things (bottom right while a flow is on screen), and on leaving shrinks toward the field. A new `body` (by scene or patch) cross-fades in place. Demo: `node dev/replay.mjs --view`. |
 | `note` / `doc` / `file` / `pdf` | a page with lines (a note) or a printed page (a doc). |
 | `web` / `link` / `page` | a browser card; the URL bar shows the domain found in `body`/`sub`/`label`. |
 | `calendar` / `event` | a calendar page; the date comes from the words (`2026-12-03`, `Dec 3`, `3 Dec`, `tomorrow`), else today. |

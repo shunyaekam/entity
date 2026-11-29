@@ -1,6 +1,6 @@
 //! The bridge to the shell: a websocket on 127.0.0.1:7878 (see apps/shell/README.md).
 //!
-//! Out: every event as `{"event":…}`, every `scene.set` also as `{"scene":…}`, every `depth.set`
+//! Out: every event as `{"event":…}`, every `scene.set` also as `{"scene":…}`, every `scene.patch` as `{"patch":…}`, every `depth.set`
 //! as `{"depth":…}`, every transcript line as `{"transcript":…}`. On connect: the current scene,
 //! the last depth, and recent history for the debug layer.
 //! In: `{"said":"…"}` → `you.said`, `{"choice":{"id"}}` → `you.chose`, `{"touch":{"thing"}}` → `you.touched`.
@@ -70,6 +70,7 @@ fn outbound(ev: &Event) -> Vec<String> {
     let mut out = vec![];
     match ev.kind.as_str() {
         "scene.set" => out.push(json!({"scene": ev.body}).to_string()),
+        "scene.patch" => out.push(json!({"patch": ev.body}).to_string()),
         "depth.set" => out.push(json!({"depth": ev.body}).to_string()),
         _ => {}
     }

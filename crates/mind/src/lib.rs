@@ -2,7 +2,7 @@
 //! make ONE engine call, run the actions it returns, sleep.
 use entity_engines::{finish, Engine, EngineError, Part, Task};
 use entity_kernel::{Agent, AgentState, Kernel, Transcript};
-use entity_proto::{Event, LineType, Scene, ThingState, TranscriptLine};
+use entity_proto::{Event, LineType, Scene, ScenePatch, ThingState, TranscriptLine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -25,6 +25,8 @@ pub const WORKER_TOOLS: &[&str] = &["Read", "Write", "Edit", "Bash", "Glob", "Gr
 pub enum Action {
     Say(String),
     Scene(Scene),
+    /// Change some fields of things already on screen (e.g. a view's body), without resending the scene.
+    Patch(ScenePatch),
     /// `node`: the id of the scene thing this work belongs to. It goes `working` while the agent
     /// (and the agents it spawns) run, then `done` (or `needs` if it failed), with no model call.
     Spawn { brief: String, #[serde(default)] model: Option<String>, #[serde(default)] node: Option<String> },
@@ -103,8 +105,12 @@ impl Mind {
         k.register(Agent { id: "mind".into(), parent: None, model: think.name(), state: AgentState::Running });
         let transcript = Mutex::new(Transcript::open(&k.data, "mind")?);
         // Start from the last scene in the log; nodes left `working` by a dead process are idle again.
-        let mut scene: Scene = k.events().iter().rev().find(|e| e.kind == "scene.set")
-            .and_then(|e| serde_json::from_value(e.body.clone()).ok()).unwrap_or_default();
+        let evs = k.events();
+        let last = evs.iter().rposition(|e| e.kind == "scene.set");
+        let mut scene: Scene = last.and_then(|i| serde_json::from_value(evs[i].body.clone()).ok()).unwrap_or_default();
+        for e in &evs[last.map_or(0, |i| i + 1)..] {
+            if e.kind == "scene.patch" { if let Ok(p) = serde_json::from_value::<ScenePatch>(e.body.clone()) { scene.apply(&p); } }
+        }
         for t in &mut scene.things { if t.state == ThingState::Working { t.state = ThingState::Idle; } }
         if scene.status.is_some() { scene.status = auto_status(&scene); }
         Ok(Arc::new(Self { k, think, pick, worker_model: worker_model.into(), transcript, scene: Mutex::new(scene), busy: Mutex::default() }))
@@ -126,6 +132,19 @@ impl Mind {
         let body = serde_json::to_value(&s)?;
         *self.scene.lock().unwrap() = s;
         self.k.emit(self.k.event("mind", "scene.set", body))
+    }
+
+    /// Patch what is on screen. `working` stays the truth, as in `set_scene`. The event carries only the
+    /// patch, so a view's new body is logged once and the shell gets a small `{"patch":…}`.
+    pub fn patch_scene(&self, mut p: ScenePatch) -> anyhow::Result<()> {
+        let busy = self.busy.lock().unwrap().clone();
+        for t in &mut p.things {
+            if busy.get(&t.id).is_some_and(|n| *n > 0) { t.state = Some(ThingState::Working); }
+            else if t.state == Some(ThingState::Working) { t.state = None; }
+        }
+        let mut s = self.scene.lock().unwrap();
+        s.apply(&p);
+        self.k.emit(self.k.event("mind", "scene.patch", serde_json::to_value(&p)?))
     }
 
     /// One more (+1) or one fewer (-1) agent on a scene node; redraws the scene when the node's state changes.
@@ -228,6 +247,7 @@ impl Mind {
         let r = match a {
             Action::Say(text) => k.emit(k.event("mind", "mind.said", json!({"text": text}))),
             Action::Scene(s) => self.set_scene(s),
+            Action::Patch(p) => self.patch_scene(p),
             Action::Spawn { brief, model, node } => { self.spawn_on(&brief, model.as_deref(), from, node.as_deref()); Ok(()) }
             Action::Hand(h) => hand::run(self, h, None),
             Action::Now(text) => {

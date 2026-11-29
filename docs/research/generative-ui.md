@@ -210,6 +210,8 @@ worker (any model, seconds) ── view file (HTML/SVG/3D, hashed) ─┤
 
 ## 5. Concrete next build step
 
+**Status (2026-11-29):** steps 1 and 2 are built on branch `genui-view` — measured (§6), `view` things in proto and the shell, `scene.patch`, the mind writes views itself (inline, not via a worker). See [../decisions.md](../decisions.md).
+
 **"Scene patches + generated views", measured.**
 
 1. **Measure first.** Time `claude -p` from event to `scene.set` for a 50-token Scene: cold start, standard mode, and `fastMode` (credits). Write the numbers into `docs/status.md`. This decides whether the local fast model is needed now.
@@ -219,6 +221,41 @@ worker (any model, seconds) ── view file (HTML/SVG/3D, hashed) ─┤
 3. **Done when:** saying "show me how attention works" yields a caption within the mind's normal latency, then a generated, interactive diagram appears in the canvas as a `view` thing. It is logged in the event log and replayable with `replay.mjs`. `cargo test --workspace` passes.
 
 After that, add a local MLX scene-patcher for touch and depth reactions (target under 1 s), then experiment with a CoreML one-step ControlNet skin over the depth galaxy.
+
+---
+
+## 6. Measured (2026-11-29)
+
+*Measured* on the owner's Mac (M4 Pro), `claude` 2.1.295 on the subscription (never the API), called the way the mind calls it: `claude -p --strict-mcp-config --tools "" --system-prompt …`, cwd `/tmp`, one fresh process per call, sequential. Wall clock from spawn to exit. 6 runs per cell (5 for `--effort low`). Aliases resolved to `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`; no flag = `claude-opus-5-5[1m]`.
+
+- **(a) scene**: one Scene JSON line, ~260 B (about 70 visible tokens).
+- **(b) view**: a self-contained HTML/SVG sleep chart with hover, 1.1–1.5 KB, `--output-format json`.
+- **(c) view, streamed**: the same with `--output-format stream-json --verbose --include-partial-messages`; "first" is the first visible `text_delta`.
+
+| Model | (a) scene total | (b) view total | (c) view total | (c) first text | view size / out tokens* |
+|---|---|---|---|---|---|
+| haiku | 2.6 / 3.9 s | 5.5 / 8.3 s | 7.5 / 8.7 s | 5.1 / 6.0 s | 1.35 KB / 1.1–1.7k |
+| **haiku `--effort low`** | **2.0 / 3.0 s** | — | **4.0 / 4.5 s** | **0.83 / 1.0 s** | 1.35 KB / 680 |
+| sonnet | 2.8 / 3.2 s | 6.1 / 6.5 s | 6.0 / 6.3 s | 1.2 / 1.5 s | 1.29 KB / 720 |
+| sonnet `--effort low` | 2.7 / 2.8 s | — | 5.8 / 6.3 s | 1.3 / 1.5 s | 1.12 KB / 620 |
+| opus | 3.2 / 5.0 s | 11.6 / 13.5 s | 8.3 / 10.7 s | 1.3 / 2.6 s | 1.48 KB / 830 |
+| default (opus 1M) | 2.6 / 2.8 s | 8.0 / 12.0 s † | 9.0 / 11.1 s † | 1.0 / 3.7 s | 1.45 KB / 780 |
+
+Cells are **median / p90**. \* output tokens include thinking. † 4 of 12 view runs on the default model returned an empty result (success, ~600 tokens out, no text); medians are over the 8 that answered.
+
+**End to end through the real mind** (`entity run --no-senses --no-depth`, full `rules.md` context, headless Chrome on the shell, `you.said` → frame on screen):
+
+| Mind | "Show me my sleep this week as a picture…" → view on screen | "Show it against an 8 hour goal…" → updated view |
+|---|---|---|
+| sonnet (the default `ENTITY_MIND_MODEL`) | **9.0 s** (1.6 KB view) | **12.7 s** (`scene.patch`, 2.1 KB) |
+| haiku | 11.7 s | 4.1 s (sent a whole `scene.set` with the same id, not a patch; same effect on screen) |
+
+**What it means**
+
+- The floor is the CLI plus the first token, about **2 s** for anything. A 5x longer answer (scene → view) costs only about 2x the time. Output length is not the main cost; thinking is (haiku at default effort thinks for 1–1.7k tokens before writing, so its first visible text comes at 5 s; `--effort low` removes that and makes it the fastest at 0.8 s to first text, 4 s for a whole view).
+- Streaming does not make a view appear sooner unless the renderer can draw partial HTML. It lets the caption ("Drawing it now.") arrive at about 1 s.
+- A view is a **4–12 s** thing on the subscription CLI today. That is fine for "show me" (the caption covers the wait) and too slow for anything on the touch/hover path. A 50-token Scene patch at 2–3 s is still too slow for touch too; the local fast model from §3 is still needed for that.
+- Not measured: fast mode (`fastMode`, credits only — not spent without the owner's say), cold first-call after boot, and a persistent CLI session (`--input-format stream-json`) that would skip the ~2 s spawn.
 
 ---
 

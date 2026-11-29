@@ -4,7 +4,7 @@ Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain 
 
 What exists right now. **Update this whenever a part is built, changed or found broken.**
 
-_Last updated: 2026-11-29 (senses wave, branch `worktree-agent-a1c9f366448be6ab2` on `854c8b4`), 88 Rust tests + 3 Go tests passing._
+_Last updated: 2026-11-29 (generative UI first step, branch `genui-view` on `9fb3c2d`), 101 Rust tests (`cargo test --workspace`) + 3 Go tests passing._
 
 ## Built vs not built (as of `9a75a8c`)
 | Part | Status | Where |
@@ -16,7 +16,7 @@ _Last updated: 2026-11-29 (senses wave, branch `worktree-agent-a1c9f366448be6ab2
 | store | **built** (scan full/quick, watch, query, dups, FUSE lenses Linux-only, hash, depth) | `crates/store` |
 | wire | **built** (iroh pairing, blobs, event-log gossip sync, JSON RPC) | `crates/wire` |
 | compute | **built** (adverts, rules/scorer placement, runner, result cache, env hash, SSH + wire transports) | `crates/compute`, `docs/compute.md` |
-| shell (canvas) | **built** for Mac (Tauri v2); every kind drawn in its true form (`src/forms.js`, gallery `dev/forms.html`) | `apps/shell` |
+| shell (canvas) | **built** for Mac (Tauri v2); every kind drawn in its true form (`src/forms.js`, gallery `dev/forms.html`); **`view` things** (model-written HTML in a sandboxed iframe) and `{"patch"}` messages (branch `genui-view`; demo `replay.mjs --view`) | `apps/shell` |
 | senses | **built**: Telegram (+ `entity setup telegram`, allow list required), iMessage (opt-in), mail (IMAP IDLE), WhatsApp sidecar (Go, whatsmeow; built, never paired). Started and restarted by `entity run`. Mock-tested; Telegram flow also run with a real `claude -p` mind against a mock Bot API | `crates/senses`, `senses/whatsapp` |
 | hands | **partial**: shell, message.out (Telegram/iMessage/WhatsApp via sidecar), open; the mind runs them with `{"hand":…}`, outward ones only on the owner's choice. No browser/GUI/Android hands | `crates/hands` |
 | presence | **partial**: ntfy push only (`entity run` pushes when a thing starts needing you, if `secrets/ntfy` exists). No Live Activities/CallKit/FCM | `crates/presence` |
@@ -31,6 +31,7 @@ _Last updated: 2026-11-29 (senses wave, branch `worktree-agent-a1c9f366448be6ab2
 | backup | **not built** (deferred by user) | — |
 
 ## Known bugs / rough edges (as of `9a75a8c`)
+- **Views (genui-view)**: the sandbox (no parent access, no storage, no fetch/WebSocket/remote images, opaque origin) was checked in headless Chrome only, not yet in the Tauri WKWebView. A leaving view shrinks toward the generic field spot (the people cluster), not a place of its own. Touching inside a view does not reach the mind (no postMessage bridge; only its label is touchable). Haiku as mind updated a view with a whole `scene.set` instead of a `patch` (same result on screen). A view costs 4–12 s of mind time (see research/generative-ui.md §6).
 - (Low priority, owner does not mind) **Mind's `claude` inherits the user's personal Claude config/memory**: a real-looking personal email address appeared in a worker brief during the bridge test (only in a /tmp data dir, not git). Fix planned: run the mind's `claude` with an isolated config so it only knows what entity gives it. **Not fixed yet.**
 - Live depth from a remote index copies the whole SQLite file (34 MB) whenever it changes; fine on Ethernet, slow (~30 s) on the Wi-Fi stick. A remote `-wal` not yet checkpointed is not copied (depth lags until the scanner checkpoints).
 - Remote events are put on the bus, so a second mind on another node would answer too: run one mind per body.

@@ -74,7 +74,7 @@ Compute is still a separate binary, not called from the mind.
 
 ### 3.4 Shared contracts (`docs/contracts.md`, `crates/proto`)
 - **Event** `{id: ULID, time, node, source, kind "noun.verb", body, parent?}`. Node names `[A-Za-z0-9_-]` (also log file names `events/<node>.jsonl`). Each node writes only its own log; the wire merges logs.
-- Event kinds in use: `you.said / you.chose / you.touched` (user), `mind.said / scene.set / mind.failed`, `depth.set`, `agent.spawned / agent.done {ok, limited}`, `file.new / file.changed / file.gone / file.written`, `message.in / message.out` (body: kind telegram/imessage/mail, from, chat, text, media hashes), `hand.done {hand, action, ok, result|error}`, `job.queued / job.done`. (compute.md also mentions `job.failed`, `agent.moved`, `cost.spent` — design only.)
+- Event kinds in use: `you.said / you.chose / you.touched` (user), `mind.said / scene.set / scene.patch / mind.failed`, `depth.set`, `agent.spawned / agent.done {ok, limited}`, `file.new / file.changed / file.gone / file.written`, `message.in / message.out` (body: kind telegram/imessage/mail, from, chat, text, media hashes), `hand.done {hand, action, ok, result|error}`, `job.queued / job.done`. (compute.md also mentions `job.failed`, `agent.moved`, `cost.spent` — design only.)
 - **Thing** (index row) `{hash "b3:<hex>", where ["node:/path"…], kind, arrived, time?, source, made, size, people, place, topic, links}`. Quick scan uses placeholder `q:<blake3(node,path,size,mtime)>` until fully hashed.
 - **TranscriptLine** `{time, agent, parent, model, type text|tool_call|tool_result|spawn|done, content, fork_at?}`; one writer per `agents/<id>.jsonl`.
 - **Job** `{id, run[], inputs[hash], needs{gpu, ram_gb, near, kind realtime|interactive|session|batch, max_usd}, env?, cache (default true), state, node, output[hash]}`; `key() = BLAKE3(run, inputs, env)`.
@@ -106,7 +106,7 @@ Compute is still a separate binary, not called from the mind.
 - Tauri v2 window around plain HTML/JS (`src/index.html`, `src/app.js` ~563 lines, ~60 KB, no framework, no build step). `src-tauri` has its own `[workspace]` (not built by root `cargo test`).
 - Run with real core: terminal 1 `entity run --data <dir>`; terminal 2 `cd apps/shell && npm install && npm run tauri dev` (or `npm run dev`). Talk without window: `node dev/say.mjs "text" | --choice <id> | --touch <id> [--until-done]`.
 - Demo: `node dev/replay.mjs [--auto --loop] [--depth depth.json]` (fake core replaying the Ravi demo).
-- Protocol core→shell: `{"scene"}`, `{"event"}` and `{"transcript"}` (debug only), `{"depth"}`. Shell→core: `{"choice":{"id"}}`, `{"said":"…"}`, `{"touch":{"thing":id}}` (`"point"` = breathing point).
+- Protocol core→shell: `{"scene"}`, `{"patch"}` (a few fields of things by id), `{"event"}` and `{"transcript"}` (debug only), `{"depth"}`. Shell→core: `{"choice":{"id"}}`, `{"said":"…"}`, `{"touch":{"thing":id}}` (`"point"` = breathing point).
 - Inputs: scroll/drag/↑↓/+− depth; click thing/choice; type opens a quiet field; lone `d` (no other key within 380 ms) = debug layer; speaker toggle top-left. Top-right dot = socket connected.
 - Bridge (`crates/mind/src/bridge.rs`): on connect sends last 60 events, last 60 transcript lines, last depth, current scene; mind persists the current scene across restarts and puts it in context; status auto-derived from node states when absent.
 - Screenshots: `apps/shell/docs/1…6-*.png` (from replay).

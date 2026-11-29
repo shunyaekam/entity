@@ -152,14 +152,49 @@ pub struct SceneThing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     /// The thing's own content, e.g. a message's text. Shown on touch.
+    /// For `kind: "view"` it is model-written HTML/JS, drawn in a sandboxed iframe (no network).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// Optional size hint in CSS px, [width, height]. Used by `view` things; the canvas clamps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(u32, u32)>,
 }
 
 impl SceneThing {
     pub fn new(id: &str, label: &str, kind: &str, state: ThingState) -> Self {
-        Self { id: id.into(), label: label.into(), sub: None, state, kind: kind.into(), icon: None, body: None }
+        Self { id: id.into(), label: label.into(), sub: None, state, kind: kind.into(), icon: None, body: None, size: None }
     }
+}
+
+/// A change to some fields of one scene thing, by id. Fields left out stay as they are.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ThingPatch {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ThingState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(u32, u32)>,
+}
+
+/// A small update to the current Scene (`scene.patch` event / `{"patch":…}` message): only what
+/// changed, e.g. a `view` thing's new body. A patch for an unknown id adds the thing if it has
+/// a label and a kind, and is ignored otherwise.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScenePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub things: Vec<ThingPatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -217,6 +252,29 @@ pub struct Scene {
     pub choices: Vec<Choice>,
 }
 
+impl Scene {
+    /// Merge a patch into this scene.
+    pub fn apply(&mut self, p: &ScenePatch) {
+        if let Some(c) = &p.caption { self.caption = Some(c.clone()); }
+        for tp in &p.things {
+            let t = match self.things.iter_mut().find(|t| t.id == tp.id) {
+                Some(t) => t,
+                None => match (&tp.label, &tp.kind) {
+                    (Some(l), Some(k)) => { self.things.push(SceneThing::new(&tp.id, l, k, ThingState::Idle)); self.things.last_mut().unwrap() }
+                    _ => continue,
+                },
+            };
+            if let Some(v) = &tp.label { t.label = v.clone(); }
+            if let Some(v) = &tp.sub { t.sub = Some(v.clone()); }
+            if let Some(v) = tp.state { t.state = v; }
+            if let Some(v) = &tp.kind { t.kind = v.clone(); }
+            if let Some(v) = &tp.icon { t.icon = Some(v.clone()); }
+            if let Some(v) = &tp.body { t.body = Some(v.clone()); }
+            if let Some(v) = tp.size { t.size = Some(v); }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +303,21 @@ mod tests {
         assert_eq!(d.span, Some((2007, 2026)));
         let t: SceneThing = serde_json::from_str(r#"{"id":"r","label":"Reply","kind":"message"}"#).unwrap();
         assert_eq!(t.state, ThingState::Idle);
+    }
+    #[test]
+    fn view_things_and_patches() {
+        // old scenes (no size) still parse; a view carries HTML in body and an optional size
+        let mut s: Scene = serde_json::from_str(r#"{"things":[{"id":"sleep","label":"Sleep","kind":"view","body":"<svg></svg>","size":[360,200]},{"id":"r","label":"R","kind":"note"}]}"#).unwrap();
+        assert_eq!(s.things[0].size, Some((360, 200)));
+        assert!(!serde_json::to_string(&s.things[1]).unwrap().contains("size"));
+        let p: ScenePatch = serde_json::from_str(r#"{"caption":"Updated.","things":[{"id":"sleep","body":"<svg id=2></svg>"},{"id":"new","label":"N","kind":"view","body":"<p>"},{"id":"ghost","body":"x"}]}"#).unwrap();
+        s.apply(&p);
+        assert_eq!(s.caption.as_deref(), Some("Updated."));
+        assert_eq!(s.things[0].body.as_deref(), Some("<svg id=2></svg>"));
+        assert_eq!(s.things[0].label, "Sleep");
+        assert_eq!(s.things[0].size, Some((360, 200)));
+        assert_eq!(s.things.len(), 3);
+        assert_eq!(s.things[2].kind, "view");
+        assert_eq!(serde_json::to_string(&ScenePatch::default()).unwrap(), "{}");
     }
 }

@@ -176,3 +176,25 @@ async fn bridge_maps_shell_messages() {
     // a restarted mind picks up the last scene
     assert_eq!(idle_mind(&k).scene().choices[0].label, "Build it");
 }
+
+#[tokio::test]
+async fn view_patch_updates_scene_and_survives_restart() {
+    let d = tmp("view");
+    let k = Kernel::open(&d, "n1").unwrap();
+    let mind = idle_mind(&k);
+    // the model writes the view inline, one JSON line; then patches its body
+    let text = r#"{"scene":{"caption":"Here's your week.","things":[{"id":"sleep","label":"Sleep","kind":"view","size":[360,200],"body":"<svg><rect width=\"10\" height=\"20\"/></svg>"}]}}
+{"patch":{"things":[{"id":"sleep","body":"<svg><rect width=\"10\" height=\"40\"/></svg>"}]}}"#;
+    let acts = parse_actions(text);
+    assert!(matches!(&acts[1], Action::Patch(p) if p.things[0].id == "sleep"));
+    for a in acts { mind.act(a, "mind"); }
+    let s = mind.scene();
+    assert_eq!(s.things[0].kind, "view");
+    assert!(s.things[0].body.as_deref().unwrap().contains("40"));
+    assert_eq!(s.caption.as_deref(), Some("Here's your week."));
+    let p = k.events().into_iter().find(|e| e.kind == "scene.patch").unwrap();
+    assert!(!wakes(&p));
+    assert!(p.body.get("caption").is_none()); // only what changed is logged
+    // a restarted mind replays the patch onto the last scene
+    assert_eq!(idle_mind(&k).scene(), s);
+}

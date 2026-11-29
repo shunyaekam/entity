@@ -27,6 +27,7 @@ Phases: 0 safety (exports + backup) · 1 core loop · 2 agents · 3 wire + inter
 6. Move the mind to the host 24/7 (install/login `claude` there) once the wired link exists; Mac runs only the shell.
 7. Full (non-quick) hash scan of the host when it's safe (after backup).
 8. Write the permanent docs (CLAUDE.md, docs/vision|architecture|decisions|status|roadmap.md, gitignored CLAUDE.local.md; add `CLAUDE.local.md` to `.gitignore`).
+9. **Generative UI** (research/generative-ui.md §5): ~~measure `claude -p`~~ and ~~`view` things + `scene.patch`~~ done on branch `genui-view` (2026-11-29). Next: a local fast model (MLX) that patches the Scene on touch/hover in under 1 s; try a persistent `claude` session (stream-json input) to cut the ~2 s spawn; check views in the Tauri WKWebView.
 
 ### 7.3 Future ideas mentioned anywhere (backlog)
 - **Sleep/consolidation** as an "anthropologist" over all storage; **time pyramid** day→week→month→year→you.md; weighting made > returned-to > received; evidence-based `you.md` with cited sources, editable.

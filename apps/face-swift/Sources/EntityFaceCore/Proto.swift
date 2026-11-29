@@ -6,7 +6,7 @@ import Foundation
 private let crockford = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
 
 /// A ULID: 48-bit milliseconds + 80 random bits, Crockford base32.
-func ulid() -> String {
+public func ulid() -> String {
     let ms = UInt64(Date().timeIntervalSince1970 * 1000)
     var s = (0..<10).reversed().map { crockford[Int((ms >> (5 * UInt64($0))) & 31)] }
     s += (0..<16).map { _ in crockford[Int.random(in: 0..<32)] }
@@ -20,19 +20,19 @@ private let isoTime: ISO8601DateFormatter = {
 }()
 
 /// One proto::Event as a JSON line.
-func eventLine(_ kind: String, _ body: [String: Any], node: String) -> String {
+public func eventLine(_ kind: String, _ body: [String: Any], node: String) -> String {
     let o: [String: Any] = ["id": ulid(), "time": isoTime.string(from: Date()), "node": node, "source": "face", "kind": kind, "body": body]
     let d = try! JSONSerialization.data(withJSONObject: o, options: [.withoutEscapingSlashes])
     return String(decoding: d, as: UTF8.self)
 }
 
-enum Inbound: Equatable {
+public enum Inbound: Equatable, Sendable {
     case say(String)
     case hush
 }
 
 /// One stdin line → something to say, a hush, or nothing.
-func parseInbound(_ raw: String) -> Inbound? {
+public func parseInbound(_ raw: String) -> Inbound? {
     let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if line.isEmpty { return nil }
     guard line.first == "{" else { return .say(line) }
@@ -51,7 +51,7 @@ func parseInbound(_ raw: String) -> Inbound? {
 }
 
 /// Split so the first audio comes from a short first piece.
-func sentences(_ text: String) -> [String] {
+public func sentences(_ text: String) -> [String] {
     var out: [String] = []
     var cur = ""
     let chars = Array(text.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -74,19 +74,20 @@ func sentences(_ text: String) -> [String] {
     return out
 }
 
-let stderrLock = NSLock()
-func log(_ msg: String) {
+private let stderrLock = NSLock()
+public func log(_ msg: String) {
     stderrLock.lock(); defer { stderrLock.unlock() }
     FileHandle.standardError.write(Data("face: \(msg)\n".utf8))
 }
 
 /// stdout carries events only; one writer at a time.
-final class Out {
+public final class Out {
     private let lock = NSLock()
-    func write(_ line: String) {
+    public init() {}
+    public func write(_ line: String) {
         lock.lock(); defer { lock.unlock() }
         FileHandle.standardOutput.write(Data((line + "\n").utf8))
     }
 }
 
-func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+public func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }

@@ -6,6 +6,7 @@
 //   entity-face --test-wav a.wav --out-wav out.wav --metrics     files instead of mic and speakers
 //   entity-face --fetch                 download every model into ~/.cache/entity-face, then exit
 //   entity-face --transcribe a.wav      print what Parakeet hears in a file, then exit
+import EntityFaceCore
 import FluidAudio
 import Foundation
 

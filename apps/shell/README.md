@@ -1,7 +1,7 @@
 # shell
 
 The one app that runs on every device. It shows a blank screen with a breathing point, and draws whatever the core sends it.
-It is a Tauri v2 window around plain HTML/JS (`src/index.html` + `src/app.js`, about 60 KB, no framework, no build step).
+It is a Tauri v2 window around plain HTML/JS (`src/index.html` + `src/app.js` + `src/forms.js`, about 95 KB, no framework, no build step).
 
 ![something needs you](docs/1-something-needs-you.png)
 
@@ -70,17 +70,27 @@ One JSON object per websocket message (newline-separated objects also work).
 
 ## How a Scene is drawn
 
-The Scene says what is going on, and the shell picks the form. `kind` decides the form:
+The Scene says what is going on, and the shell picks the form. Every thing is drawn as what it is (`src/forms.js`, one draw function per form; open `dev/forms.html` in a browser to see every kind in every state):
 
 | `kind` | Drawn as |
 |---|---|
-| `person` / `face` | the first one is the person this is about: a face with a message badge. `body` (or else `sub`) is their message, shown on tap. When it goes `done` while a flow is on screen, a light flies from the last node to them, then ✓✓ sent. |
-| `node` | a step in a flow. Nodes are laid out left to right by `edges` (a DAG). An edge back to an earlier node is drawn as the "keeps running" loop underneath. The pictogram is the thing's `icon` (calendar, server, video, link, message, ring; also clock, cloud, code, web, mail, file); without one it is picked from the id/label. While every node is `idle` the flow is a dashed sketch; once one starts, it becomes the solid project. |
-| `variant` | options side by side. Each variant shows a mini copy of the flow plus its `label` and `sub` (`free` / `$` set the cost bar, `cloud` the glyph). A choice with the same id makes it tappable, and the picked variant grows into the real flow. |
-| `plan` | a small chip under the sketch (where · effort · cost). |
-| anything else | the thing in its true form (photo, note, doc, web, place, code, paper …), in a row. |
+| `node` | a step in a flow, laid out left to right by `edges` (a DAG); an edge back to an earlier node is the "keeps running" loop underneath. The step takes the form of its `icon` (or, without one, the words in its id/label): server → a physical box with status lights, calendar/clock → a calendar page with the date, video → a meeting screen, web/link → a browser card, message/mail → a speech bubble, file → a page, code → a terminal, cloud → a cloud; `ring`/unknown → the old circle with a pictogram. While every node is `idle` the flow is a dashed sketch (ghosted forms); once one starts, it becomes the solid project. A server whose words say "24/7"/"always on" hums once it is `done` (its power light breathes, a faint wave comes off its side). |
+| `person` / `face` | a face generated from the name (skin tone, hair, eyes that blink, initials on the shirt; no images). The first one is the person this is about, with a message badge; `body` (or `sub`) comes up as a speech bubble on tap. When it goes `done` while a flow is on screen, a light flies from the last node to them, then ✓✓ sent. |
+| `message` / `mail` / `chat` | a speech bubble with its text (`body`, else `label`), attached to its person: the person it shares an edge with, else the main person; the tail points at the face. |
+| `photo` / `image` | a polaroid with a generated picture. If `body` is an image URL (`https:`, `data:image/`, `blob:`) or a path ending in an image extension, that image is loaded instead (in Tauri via `convertFileSrc` when the asset protocol is enabled). |
+| `note` / `doc` / `file` / `pdf` | a page with lines (a note) or a printed page (a doc). |
+| `web` / `link` / `page` | a browser card; the URL bar shows the domain found in `body`/`sub`/`label`. |
+| `calendar` / `event` | a calendar page; the date comes from the words (`2026-12-03`, `Dec 3`, `3 Dec`, `tomorrow`), else today. |
+| `video` / `zoom` / `meeting` | a meeting screen with people in tiles and a camera light. |
+| `code` / `terminal` | a terminal window. |
+| `plan` | a small chip under the sketch (where · effort · cost) with a tiny blueprint; elsewhere a blueprint sheet. |
+| `variant` | options side by side, each a ghost copy of the flow plus its `label` and `sub` (`free` / `$` set the cost bar, `cloud` the glyph). A choice with the same id makes it tappable, and the picked variant grows into the real flow. On its own (e.g. in the depth view) a variant is two ghost copies forked from one point. |
+| `cloud` | a cloud. |
+| anything else | the old sprite (place, paper, chart …). |
 
-`state`: `working` = cyan agent light (orbit on nodes, packets along the incoming edge, light running round a card); `needs` = amber; `done` = white flash, then ✓.
+`state` reads physically: `working` = light moves on the thing (a cyan light runs round it; a server's activity lights blink, a terminal scrolls, a note gets written, a meeting's speaker tile lights); `needs` = the thing comes forward (scales up, lifts toward you) in amber, and a face raises its brows; `done` = it settles back and dims, with a white flash and ✓.
+
+**Edges** carry what flows: data moves along them as dots. Into a working node the dots run fast and cyan; once everything is done they trickle steadily; in the sketch the wires stay dashed.
 
 Other rules:
 
@@ -92,7 +102,7 @@ Other rules:
 
 ## Files
 
-- `src/` is the whole UI (served as-is by Tauri).
+- `src/` is the whole UI (served as-is by Tauri). `src/forms.js` draws things in their true form (`window.Forms`: `formOf`, `draw`, `flow`, `edgeLight`), self-contained so other views can reuse it; `src/app.js` is the scene, depth and input.
 - `src-tauri/` holds the native window; Rust only opens it and passes `ENTITY_WS`.
-- `dev/replay.mjs` is the demo replayer; `dev/say.mjs` talks to a running core.
+- `dev/replay.mjs` is the demo replayer; `dev/say.mjs` talks to a running core; `dev/forms.html` is the gallery of every form in every state (`?still` freezes time, `?size=` sets the cell size).
 - `docs/` has screenshots of the replayed demo.

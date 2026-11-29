@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>entity forms</title>
+<!-- Every kind in every state, drawn by src/forms.js. Open this file in a browser (no server needed).
+     ?still freezes time (for screenshots); ?size=90 changes the cell size. -->
+<style>
+:root{color-scheme:dark}
+html,body{margin:0;background:#030407;color:#c9d3de;font:12px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+canvas{display:block}
+</style></head><body>
+<canvas id="c"></canvas>
+<script src="../src/forms.js"></script>
+<script>
+const q=new URLSearchParams(location.search),STILL=q.has('still'),SZ=Number(q.get('size'))||96;
+const ROWS=[
+ ['node',{label:'Server',sub:'runs on backdesk'}],
+ ['node',{label:'Server',sub:'runs 24/7 on backdesk',hum:true},'node · 24/7'],
+ ['person',{label:'Ravi',body:'could you build me a server?'}],
+ ['person',{label:'Maya Lin'},'person (other)'],
+ ['message',{label:'Ravi',body:'hey! could you build me a server that runs 24/7 and sets up zoom meetings automatically?'}],
+ ['photo',{label:'Lake, July 2019'}],
+ ['photo',{label:'loaded from body',body:'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120"><rect width="160" height="120" fill="#2b5876"/><circle cx="110" cy="40" r="16" fill="#ffd27a"/><path d="M0 120 L50 60 L90 100 L120 70 L160 120Z" fill="#14324a"/></svg>')},'photo · body URL'],
+ ['note',{label:'Entropy ideas'}],
+ ['doc',{label:'Lease.pdf'}],
+ ['web',{label:'Paper',body:'https://arxiv.org/abs/1706.03762'}],
+ ['calendar',{label:'Dentist',sub:'Dec 3, 10:00'}],
+ ['video',{label:'Zoom',sub:'creates the meeting'}],
+ ['code',{label:'ML project'}],
+ ['plan',{label:'backdesk · ~40 min · free'}],
+ ['variant',{label:'Backdesk / Cloud',of:'server'},'variant (of server)'],
+ ['variant',{label:'Two drafts'},'variant'],
+ ['cloud',{label:'Cloud',sub:'$5/mo · always on'}],
+ ['place',{label:'Café'},'place (no form: fallback)'],
+];
+const STATES=['idle','working','needs','done'];
+const c=document.getElementById('c'),x=c.getContext('2d');
+const LW=170,CW=SZ*1.9,RH=SZ*1.45,TOP=60,cols=STATES.length+1;
+let W,H,DPR;
+function size(){DPR=Math.min(2,devicePixelRatio||1);W=Math.max(innerWidth,LW+CW*cols+20);H=TOP+RH*(ROWS.length+1)+40;c.width=W*DPR;c.height=H*DPR;c.style.width=W+'px';c.style.height=H+'px'}
+size();addEventListener("resize",()=>{size();if(STILL)frame()});
+const t0=performance.now();
+function frame(){const now=STILL?2.15:(performance.now()-t0)/1000;x.setTransform(DPR,0,0,DPR,0,0);x.clearRect(0,0,W,H);
+ x.font='600 12px -apple-system,system-ui,sans-serif';x.fillStyle='rgba(214,224,236,.8)';x.textAlign='center';x.textBaseline='middle';
+ [...STATES,'edge / attached'].forEach((s,i)=>x.fillText(s,LW+CW*(i+.5),TOP/2));
+ ROWS.forEach(([kind,o,name],r)=>{const cy=TOP+RH*(r+.5);x.textAlign='left';x.fillStyle='rgba(214,224,236,.7)';x.font='12px -apple-system,system-ui,sans-serif';
+  x.fillText(name||kind,14,cy);x.fillStyle='rgba(214,224,236,.32)';x.fillText('→ '+(Forms.formOf(kind)||'fallback'),14,cy+16);
+  STATES.forEach((st,i)=>{const cx=LW+CW*(i+.5);const b=Forms.draw(x,kind,cx,cy,SZ,Object.assign({id:kind+r,state:st,now},o));
+   if(!b){x.strokeStyle='rgba(200,212,226,.4)';x.setLineDash([3,4]);x.strokeRect(cx-SZ*.4,cy-SZ*.4,SZ*.8,SZ*.8);x.setLineDash([])}
+   else if(i===0){x.fillStyle='rgba(226,234,243,.6)';x.textAlign='center';x.font='600 11px -apple-system,system-ui,sans-serif';x.fillText(o.label,cx,cy+b.h/2+12)}});
+ });
+ // last column: a message attached to its person, data flowing along edges
+ const ex=LW+CW*(STATES.length+.5);
+ let cy=TOP+RH*2.5;Forms.draw(x,'person',ex-SZ*.5,cy+SZ*.15,SZ*.6,{id:'ravi',label:'Ravi',now});
+ Forms.draw(x,'message',ex+SZ*.25,cy-SZ*.3,SZ*1.1,{id:'m',body:'could you build me a server?',tail:[-1,1],now});
+ cy=TOP+RH*.5;const a=[ex-SZ*.75,cy],b=[ex+SZ*.75,cy];
+ Forms.draw(x,'calendar',a[0],a[1],SZ*.45,{id:'t',now});Forms.draw(x,'node',b[0],b[1],SZ*.5,{id:'s',state:'working',now});
+ Forms.flow(x,a[0]+SZ*.25,a[1],b[0]-SZ*.3,b[1],now,{speed:60,gap:12,dot:[95,214,201],glow:true,lw:1.2});
+ cy=TOP+RH*1.5;Forms.flow(x,ex-SZ*.8,cy,ex+SZ*.8,cy,now,{speed:18,gap:18});
+ x.fillStyle='rgba(214,224,236,.35)';x.textAlign='center';x.font='11px -apple-system,system-ui,sans-serif';x.fillText('idle wire: slow data',ex,cy+16);
+ if(!STILL)requestAnimationFrame(frame)}
+frame();
+</script>
+</body></html>

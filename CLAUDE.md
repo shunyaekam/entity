@@ -61,7 +61,7 @@ echo '. "$HOME/.cargo/env"' >> ~/.zprofile && exec zsh -l
 cargo test --workspace                                # all tests
 cargo build --release                                 # every binary into target/release/ (or your build.target-dir)
 
-# everything on the Mac, one command (the body):
+# the Mac half (the mind + voice; backdesk runs the rest 24/7):
 ENTITY_DEPTH_FROM=ssh:user01@backdesk target/release/entity run --voice --wire
 cd apps/shell && npm install && npm run dev           # the shell window (2nd terminal)
 (cd apps/face-swift && swift build -c release --scratch-path ~/.cache/entity-face-swift/build)  # the native face, once
@@ -76,4 +76,4 @@ On the owner's Mac, `~/.cargo/config.toml` sets `build.target-dir = ~/.cache/car
 
 The data dir is `~/.entity` (`ENTITY_DATA`).
 
-**On backdesk (24/7):** the user service `entity` runs `entity run --no-senses --wire` (`journalctl --user -u entity -f`; update with `cd ~/entity-dev/src && git pull && sh deploy/backdesk.sh`). Its mind waits until `claude` is logged in there: `ssh -t backdesk '~/.local/bin/claude auth login'`. Shell from the Mac: `ssh -N -L 7878:127.0.0.1:7878 backdesk`, then `npm run tauri dev` as usual. Details and wire pairing: [docs/architecture.md](docs/architecture.md) §4.1 "Run it on backdesk".
+**Split (since 2026-11-29): backdesk runs everything but the mind 24/7, the Mac runs the one mind** (`claude` is logged in only there). backdesk: user service `entity` = `entity run --no-senses --no-mind --wire` (`journalctl --user -u entity -f`; update with `cd ~/entity-dev/src && git pull && sh deploy/backdesk.sh`). Mac: the command above (`entity run --voice --wire`); events backdesk logs while the Mac sleeps are handled when it starts (`~/.entity/wire/relayed.json`). Optional login agent: `sh deploy/mac-agent.sh enable|disable`. To move the mind to backdesk: log in there, drop `--no-mind` from the unit, run the Mac with `--no-mind`. Details: [docs/architecture.md](docs/architecture.md) §4.1 "Run it split".

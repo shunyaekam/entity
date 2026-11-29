@@ -1,8 +1,9 @@
-# entity on backdesk: the core + mind, 24/7, as a user service.
+# entity on backdesk: everything but the mind, 24/7, as a user service (the mind runs on the Mac,
+# where `claude` is logged in; it handles backdesk's events over the wire and catches up after sleep).
 # Install: deploy/backdesk.sh (builds, copies binaries to ~/entity-dev/bin, enables this unit).
 # Logs: journalctl --user -u entity -f
 [Unit]
-Description=entity core + mind (entity run)
+Description=entity core without the mind (entity run --no-mind)
 After=network-online.target
 StartLimitIntervalSec=0
 
@@ -12,8 +13,10 @@ Environment=ENTITY_CLAUDE=%h/.local/bin/claude
 Environment=PATH=%h/.local/bin:%h/entity-dev/bin:/usr/local/bin:/usr/bin:/bin
 # Bridge stays on 127.0.0.1:7878 (reach it with an ssh tunnel). Depth from ~/.entity/index.sqlite.
 # Senses off until the owner switches one on; --wire so paired nodes sync event logs.
-# Until `claude auth login` is done the mind waits (checks every 15 s .. 5 min); the rest runs.
-ExecStart=%h/entity-dev/bin/entity run --no-senses --wire
+# --no-mind: one mind per body, and it is on the Mac. To move the mind here later: log in
+# (`~/.local/bin/claude auth login`), drop --no-mind, stop `entity run` on the Mac, then
+# `systemctl --user daemon-reload && systemctl --user restart entity`.
+ExecStart=%h/entity-dev/bin/entity run --no-senses --no-mind --wire
 Restart=on-failure
 RestartSec=10
 Nice=5

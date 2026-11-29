@@ -6,6 +6,7 @@ use crate::bridge::{jsonl_files, Follow};
 use entity_kernel::Kernel;
 use entity_proto::Event;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -30,25 +31,58 @@ pub fn align_name(data: &Path, node: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Other nodes' new events, from their synced logs. Lines already there at start, and events
-/// older than `since` (a newly synced log's history), are skipped.
-pub struct Remote { f: Follow, own: String, since: entity_proto::Time }
+/// Other nodes' new events, from their synced logs. Where this node stopped reading each log is
+/// kept in `<data>/wire/relayed.json`, so lines that arrived while it was off (or asleep, or not
+/// yet synced) are relayed when it starts again: the mind catches up. A log with no saved place
+/// is new to this node: lines already there at start, and events older than `since` (a newly
+/// synced log's history), are skipped.
+pub struct Remote { f: Follow, own: String, since: entity_proto::Time, cursor: std::path::PathBuf, known: HashSet<String> }
+
+fn file_name(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 
 impl Remote {
     pub fn new(data: &Path, own: &str) -> Self {
+        let cursor = data.join("wire").join("relayed.json");
+        let saved: HashMap<String, u64> = std::fs::read(&cursor).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut f = Follow::default();
-        for p in jsonl_files(&data.join("events")) { f.skip_to_end(&p); }
-        Self { f, own: format!("{own}.jsonl"), since: entity_proto::now() }
+        let mut known = HashSet::new();
+        for p in jsonl_files(&data.join("events")) {
+            let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            match saved.get(&file_name(&p)) {
+                Some(&at) if at <= len => { f.seek(&p, at); known.insert(file_name(&p)); }
+                _ => f.skip_to_end(&p),
+            }
+        }
+        let r = Self { f, own: format!("{own}.jsonl"), since: entity_proto::now(), cursor, known };
+        r.save(data); // so a log seen now is caught up after a stop, even if nothing new arrived
+        r
     }
 
     pub fn poll(&mut self, data: &Path) -> Vec<Event> {
         let mut out = vec![];
+        let mut moved = false;
         for p in jsonl_files(&data.join("events")) {
-            if p.file_name().is_some_and(|n| n.to_string_lossy() == self.own) { continue; }
-            out.extend(self.f.new_lines(&p).iter().filter_map(|l| serde_json::from_str::<Event>(l).ok()).filter(|e| e.time >= self.since));
+            let name = file_name(&p);
+            if name == self.own { continue; }
+            let before = self.f.offset(&p);
+            let lines = self.f.new_lines(&p);
+            moved |= self.f.offset(&p) != before;
+            let evs = lines.iter().filter_map(|l| serde_json::from_str::<Event>(l).ok());
+            if self.known.contains(&name) { out.extend(evs) } else { out.extend(evs.filter(|e| e.time >= self.since)) }
         }
-        out.sort_by_key(|e| e.id);
+        if moved { self.save(data); }
+        out.sort_by_key(|e| (e.time, e.id));
         out
+    }
+
+    fn save(&self, data: &Path) {
+        let at: HashMap<String, u64> = jsonl_files(&data.join("events")).iter()
+            .filter_map(|p| Some((file_name(p), self.f.offset(p)?))).filter(|(n, _)| *n != self.own).collect();
+        let tmp = self.cursor.with_extension("tmp");
+        let ok = std::fs::create_dir_all(self.cursor.parent().unwrap()).is_ok()
+            && std::fs::write(&tmp, serde_json::to_vec(&at).unwrap_or_default()).is_ok()
+            && std::fs::rename(&tmp, &self.cursor).is_ok();
+        if !ok { eprintln!("entity: wire: cannot save {}", self.cursor.display()); }
     }
 }
 
@@ -125,5 +159,33 @@ mod tests {
         let got = r.poll(d.path());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].body["text"], "new");
+    }
+
+    #[test]
+    fn events_that_arrived_while_off_are_caught_up() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("events")).unwrap();
+        let log = d.path().join("events/backdesk.jsonl");
+        let append = |e: &Event| {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+            std::io::Write::write_all(&mut f, (serde_json::to_string(e).unwrap() + "\n").as_bytes()).unwrap();
+        };
+        append(&Event::new("backdesk", "x", "you.said", json!({"text": "history"})));
+        // first run: history is skipped, a new line is relayed, the place is saved
+        let mut r = Remote::new(d.path(), "mac");
+        append(&Event::new("backdesk", "x", "you.said", json!({"text": "live"})));
+        assert_eq!(r.poll(d.path()).iter().map(|e| e.body["text"].clone()).collect::<Vec<_>>(), [json!("live")]);
+        drop(r);
+        // off: backdesk's events sync in (older than the next start)
+        append(&Event::new("backdesk", "x", "you.said", json!({"text": "while off 1"})));
+        append(&Event::new("backdesk", "x", "you.said", json!({"text": "while off 2"})));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // next run: both are relayed once, nothing older
+        let mut r = Remote::new(d.path(), "mac");
+        let got: Vec<_> = r.poll(d.path()).iter().map(|e| e.body["text"].clone()).collect();
+        assert_eq!(got, [json!("while off 1"), json!("while off 2")]);
+        assert!(r.poll(d.path()).is_empty());
+        drop(r);
+        assert!(Remote::new(d.path(), "mac").poll(d.path()).is_empty(), "nothing is relayed twice");
     }
 }

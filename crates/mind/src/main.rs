@@ -1,9 +1,11 @@
-//! entity run [--ws[=addr] | --no-ws] [--no-senses] [body flags] | say "<text>" | tail | setup telegram|whatsapp   [--data <dir>]
+//! entity run [--ws[=addr] | --no-ws] [--no-senses] [--no-mind] [body flags] | say "<text>" | tail | setup telegram|whatsapp   [--data <dir>]
 //!
 //! `run` also serves the shell on a websocket (default 127.0.0.1:7878, see apps/shell/README.md),
 //! starts the body parts that are switched on (live depth by default; voice, wire by flag;
 //! see body/mod.rs), starts the senses whose secrets exist (restarting them if they exit;
 //! `--no-senses` to skip), and pushes to the phone when something needs you (if secrets/ntfy exists).
+//! `--no-mind` (or ENTITY_MIND=off): everything but the mind, for a node whose events another
+//! node's mind handles over the wire (one mind per body).
 //!
 //! Env: ENTITY_DATA (default ~/.entity), ENTITY_NODE (default hostname),
 //!      ENTITY_MIND_MODEL (default sonnet), ENTITY_WORKER_MODEL (default sonnet),
@@ -16,7 +18,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const USAGE: &str = "usage: entity run [--ws[=addr] | --no-ws] [--no-senses] [--no-depth | --depth-from <path|ssh:user@host[:path]>] [--voice] [--mic] [--wire]\n       entity say \"<text>\" | tail | setup telegram|whatsapp   [--data <dir>]";
+const USAGE: &str = "usage: entity run [--ws[=addr] | --no-ws] [--no-senses] [--no-mind] [--no-depth | --depth-from <path|ssh:user@host[:path]>] [--voice] [--mic] [--wire]\n       entity say \"<text>\" | tail | setup telegram|whatsapp   [--data <dir>]";
 
 fn env_or(key: &str, default: &str) -> String { std::env::var(key).unwrap_or_else(|_| default.into()) }
 
@@ -41,15 +43,17 @@ async fn main() -> anyhow::Result<()> {
     let body = entity_mind::body::Opts::take(&mut args)?;
     let mut ws = Some(env_or("ENTITY_WS", bridge::DEFAULT_ADDR));
     let mut senses = true;
+    let mut think = !matches!(env_or("ENTITY_MIND", "on").as_str(), "off" | "0" | "false" | "no");
     args.retain(|a| match a.as_str() {
         "--no-ws" => { ws = None; false }
         "--no-senses" => { senses = false; false }
+        "--no-mind" => { think = false; false }
         "--ws" => false,
         a if a.starts_with("--ws=") => { ws = Some(a[5..].into()); false }
         _ => true,
     });
     match args.first().map(String::as_str) {
-        Some("run") => run(data, ws, body, senses).await,
+        Some("run") => run(data, ws, body, senses, think).await,
         Some("setup") => entity_mind::supervise::setup(&data, &args[1..]),
         Some("say") if args.len() > 1 => {
             let text = args[1..].join(" ");
@@ -60,13 +64,17 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn run(data: PathBuf, ws: Option<String>, body: entity_mind::body::Opts, senses: bool) -> anyhow::Result<()> {
+async fn run(data: PathBuf, ws: Option<String>, body: entity_mind::body::Opts, senses: bool, on: bool) -> anyhow::Result<()> {
     let node = node();
     let k = Kernel::open(&data, &node)?;
     let think = entity_engines::by_name(&env_or("ENTITY_MIND_MODEL", "sonnet"));
     let mind = Mind::new(k.clone(), think, std::sync::Arc::new(entity_engines::by_name), &env_or("ENTITY_WORKER_MODEL", "sonnet"))?;
     k.watch_inbox(Duration::from_millis(250));
-    eprintln!("entity: node {node}, data {}, mind {}", data.display(), mind.think.name());
+    // Subscribe before the body starts, so events the wire catches up on at start (other nodes'
+    // lines that arrived while this node was off) reach the mind even while it waits for its engine.
+    let rx = mind.k.subscribe();
+    if on { eprintln!("entity: node {node}, data {}, mind {}", data.display(), mind.think.name()); }
+    else { eprintln!("entity: node {node}, data {}, mind off (--no-mind): another node's mind handles these events over the wire", data.display()); }
     if let Some(addr) = ws {
         eprintln!("entity: shell bridge on ws://{addr}");
         let m = mind.clone();
@@ -75,11 +83,17 @@ async fn run(data: PathBuf, ws: Option<String>, body: entity_mind::body::Opts, s
     body.start(&mind.k);
     if senses { entity_mind::supervise::start(&k); } else { eprintln!("entity: senses off (--no-senses)"); }
     entity_mind::supervise::notify_needs(&k);
+    if !on {
+        drop(rx);
+        entity_mind::body::stopped().await;
+        eprintln!("entity: stopping");
+        return Ok(());
+    }
     // The bridge and the body run meanwhile; the mind starts once its engine can think
     // (e.g. after `claude auth login`), checking every 15 s at first, then every 5 min.
     let backoff: Vec<Duration> = [15, 30, 60, 120, 300].map(Duration::from_secs).into();
     let think = mind.think.clone();
-    let start = async { entity_mind::wait_ready(&mind.k, think, &backoff).await; mind.run().await };
+    let start = async { entity_mind::wait_ready(&mind.k, think, &backoff).await; mind.run_from(rx).await };
     // On Ctrl-C or SIGTERM, return: the runtime drops the body's tasks, which kills its children.
     tokio::select! { _ = start => {}, _ = entity_mind::body::stopped() => eprintln!("entity: stopping") }
     Ok(())

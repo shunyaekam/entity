@@ -200,8 +200,10 @@ impl Mind {
     }
 
     /// The loop. Events are handled one at a time; the bus buffers what arrives meanwhile.
-    pub async fn run(self: Arc<Self>) {
-        let mut rx = self.k.subscribe();
+    pub async fn run(self: Arc<Self>) { let rx = self.k.subscribe(); self.run_from(rx).await }
+
+    /// The loop on a receiver taken earlier (events published since then are handled too).
+    pub async fn run_from(self: Arc<Self>, mut rx: entity_kernel::Receiver<Event>) {
         loop {
             match rx.recv().await {
                 Ok(ev) if wakes(&ev) => self.handle(&ev).await,

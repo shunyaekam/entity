@@ -37,6 +37,10 @@ impl Follow {
         buf[..end].lines().map(String::from).collect()
     }
     pub fn skip_to_end(&mut self, path: &Path) { self.at.insert(path.into(), std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)); }
+    /// Byte offset read up to in `path` (None = never read).
+    pub fn offset(&self, path: &Path) -> Option<u64> { self.at.get(path).copied() }
+    /// Resume `path` at byte offset `at` (the start of a line).
+    pub fn seek(&mut self, path: &Path, at: u64) { self.at.insert(path.into(), at); }
 }
 
 pub fn jsonl_files(dir: &Path) -> Vec<PathBuf> {

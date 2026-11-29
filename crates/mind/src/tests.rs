@@ -259,3 +259,11 @@ async fn waits_for_login_without_crashing() {
     wait_ready(&k2, Fake::new(|_| Ok(String::new())), &[ms(1)]).await;
     assert!(k2.events().is_empty());
 }
+
+#[test]
+fn connector_health_wakes_only_when_the_owner_must_act() {
+    let h = |state: &str| Event::new("n", "connectors", "connector.health", serde_json::json!({"connector": "takeout", "state": state}));
+    assert!(!crate::wakes(&h("ok")) && !crate::wakes(&h("failing")));
+    assert!(crate::wakes(&h("auth_needed")) && crate::wakes(&h("broken")));
+    assert!(crate::wakes(&Event::new("n", "connectors", "import.done", serde_json::json!({"count": 3}))));
+}

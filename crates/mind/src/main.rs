@@ -1,4 +1,4 @@
-//! entity run [--ws[=addr] | --no-ws] [--no-senses] [--no-mind] [body flags] | say "<text>" | tail | sessions … | setup telegram|whatsapp   [--data <dir>]
+//! entity run [--ws[=addr] | --no-ws] [--no-senses] [--no-mind] [body flags] | say "<text>" | tail | sessions … | connect … | import <path> | setup telegram|whatsapp   [--data <dir>]
 //!
 //! `run` also serves the shell on a websocket (default 127.0.0.1:7878, see apps/shell/README.md),
 //! starts the body parts that are switched on (live depth by default; voice, wire by flag;
@@ -19,7 +19,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const USAGE: &str = "usage: entity run [--ws[=addr] | --no-ws] [--no-senses] [--no-mind] [--no-depth | --depth-from <path|ssh:user@host[:path]>] [--voice] [--mic] [--wire] [--no-sessions]\n       entity say \"<text>\" | tail | sessions [list|search|show|tail|continue] … | setup telegram|whatsapp   [--data <dir>]";
+const USAGE: &str = "usage: entity run [--ws[=addr] | --no-ws] [--no-senses] [--no-mind] [--no-depth | --depth-from <path|ssh:user@host[:path]>] [--voice] [--mic] [--wire] [--no-sessions]\n       entity say \"<text>\" | tail | connect [<name>… | --all] [--watch] | import <path> [--as kind] [--land] | sessions [list|search|show|tail|continue] … | setup telegram|whatsapp   [--data <dir>]";
 
 fn env_or(key: &str, default: &str) -> String { std::env::var(key).unwrap_or_else(|_| default.into()) }
 
@@ -65,6 +65,14 @@ async fn main() -> anyhow::Result<()> {
             inbox_push(&data, &Event::new(&node(), "you", "you.said", serde_json::json!({"text": text})))
         }
         Some("tail") => tail(&data).await,
+        // connectors live in their own binary (parts share only proto); pass straight through
+        Some(c @ ("connect" | "import")) => {
+            let mut rest: Vec<String> = args[1..].to_vec();
+            if c == "import" { rest.insert(0, "import".into()); }
+            let st = std::process::Command::new(entity_mind::body::sibling("ENTITY_CONNECT_BIN", "entity-connect"))
+                .args(&rest).env("ENTITY_DATA", &data).status()?;
+            std::process::exit(st.code().unwrap_or(1))
+        }
         _ => { eprintln!("{USAGE}"); std::process::exit(2) }
     }
 }

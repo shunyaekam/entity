@@ -28,6 +28,7 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 | `session.seen` | sessions body part: a coding-agent session that is new or changed status (body: `session` = a Session, `thing` = its Thing); on a node's first pass only live ones |
 | `session.continue` | anyone (shell, CLI, a phone node over the wire): a request to continue a session (`session`, `engine` comma list, `text`, `node`, `native`); the node that has the session runs it, no model call |
 | `session.handoff`, `session.continued` | the handoff: each engine tried (`from`, `engine`, `agent`, `hop`, `native`), then the result (`ok`, `session`, `text` or `error`, `limited`) |
+| `import.done`, `connector.health` | connectors (`import.done {source, connector, count, changed, span, ms, streams}` when new records landed; `connector.health {connector, state, was, error}` on a state change). Records themselves are plain files, not events: [data.md §7](data.md) |
 - The event log is append-only. Each node writes only its own log file, and the wire merges the logs.
 
 ## 2. Thing: one row of the index (the map of all files)

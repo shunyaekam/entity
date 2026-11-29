@@ -89,7 +89,7 @@ Highest value per hour of work first. "Value" means how much of the owner's mind
 | 6 | **Social** (Instagram, Facebook, X, Reddit, LinkedIn, TikTok, Snapchat) | what the owner published and saw | periodic export; most have no personal API |
 | 7 | Money, health, trips, listening (bank CSV, Health XML, Uber, Spotify) | structured, cheap to parse | monthly CSV; device exports |
 
-Each importer is a small reader in `crates/store` (or a plug) with a fixture test made of **fake** data.
+Each importer is a small reader with a fixture test made of **fake** data. Since 2026-11-29 they live in `crates/connectors` (§7); status per row: 1 Photos — Takeout sidecars + iCloud "Photo Details" CSV parsed, originals still indexed by the store as they are; 2 Notes — iCloud Notes export + Keep done, live Mac Notes not yet; 3 Mail — Takeout mbox done (headers + first 2,000 chars), IMAP not yet; 4 Chats — ChatGPT, Claude.ai, Gemini (Takeout), Claude Code, Codex, Gemini CLI, Cursor, WhatsApp exports, Google Chat done; iMessage/Telegram exports not yet; 5 Rest of Takeout — done (YouTube, Chrome, My Activity, Calendar, Contacts, Maps saved, Timeline); 6 Social — not yet; 7 Health XML done, the rest not yet.
 
 ## 6. Where life data lives online, and how to get it out
 
@@ -155,3 +155,32 @@ Wait times are what the services state or users report (Nov 2026); they change. 
 | Password manager (Apple Passwords, 1Password, Bitwarden…) | app → *Export* (CSV) | immediate | **handle with care**: store only an encrypted export (age) on the host and the backup disk; never index content, never put it in a transcript |
 
 Also easy to forget: phone carrier (call/SMS logs, bills), school and work accounts (Classroom, Slack), old phones and old laptops, external drives, game saves, and messages in apps that have no export (screenshots are the last resort).
+
+## 7. Connectors: the repository of self (built v1, 2026-11-29)
+
+`crates/connectors` (binary `entity-connect`; `entity connect …` and `entity import …` pass through). Research and the comparison with Lifestream and ~55 peers: [research/connectors.md](research/connectors.md).
+
+Two layers, so "kept as received" (rule 2) still holds:
+
+| Layer | Where | What | Rebuildable? |
+|---|---|---|---|
+| **Received bytes** | where they already are (an export already on the disk is read in place: no replica), or `in/<origin>/<date> <what>/` with `entity import --land`, or `in/<origin>/live/<feed>/` for append-only logs a connector mirrors (agent sessions) | exactly as received; zips never extracted | no: this is the evidence |
+| **Records** (the repository of self) | `<data>/self/<origin>/<stream>/…` (`ENTITY_SELF`) | plain files an agent can grep: **docs** (one Markdown file per conversation / note / chat-month: a one-line JSON front matter, then the text) at `<stream>/<YYYY>/<date> <title> ~<id>.md`, and **streams** (one JSON line per visit / watch / search / mail / event / contact / place / photo) at `<stream>/<YYYY-MM>.jsonl` | yes: delete it and re-run |
+
+A record is `{id, kind, time, updated, title, text, people, url, source, extra}`; `id` is stable from the source, `source` points at the received bytes (`path`, `zip#member`, `mbox#offset`).
+
+**One pass** of a connector: discover inputs → skip those whose size+mtime did not move (checkpoint `<data>/connectors/<name>/state.json`; Chrome also keeps a cursor on visit time) → parse → write records (a file is rewritten only when its bytes change; a retitled doc moves, never duplicates; month files merge by id) → sync the disk once → save the checkpoint → `health.json` → events. Re-running anything is always safe.
+
+**Health** per connector: `ok`, `failing` (transient, retried with jittered exponential backoff), `broken` (5 failures in a row), `auth_needed` (a wrapped tool asked for a login), `rate_limited`, `schema_drift`. One unreadable or changed-format file is counted (`(format changed) …`, `(unreadable) …`) and retried next pass; it does not fail the pass. Events into `<data>/inbox.jsonl`: `import.done {source, connector, count, changed, span, ms, streams}` when something new landed, `connector.health {connector, state, was, error}` on a state change (it wakes the mind only for `auth_needed`, `broken`, `schema_drift`).
+
+| Kind | Reads | Streams written |
+|---|---|---|
+| `takeout` | one Google account's Takeout, folder or zips (split parts too) | mail, calendar, contacts, chrome-visits/-bookmarks/-reading-list, keep, activity-<product> (My Activity, HTML or JSON), gemini (Gemini Apps, one doc per day), youtube-watch/-search/-<csv>, saved-<list>, places-saved, places (Timeline: semantic history and on-device export), photos (sidecars), google-chat, gemini-workspace |
+| `apple` | privacy.apple.com export, iCloud Notes/Contacts exports, Health `export.xml` | notes, contacts (nested zips too), calendar, photos (Photo Details CSV), health |
+| `chatgpt`, `claude-ai` | export zip or `conversations.json` | chatgpt / claude-ai (ChatGPT: only the branch last shown) |
+| `claude-code`, `codex`, `gemini-cli`, `cursor` | live session logs (`.jsonl`, `.jsonl.zst`, Cursor `state.vscdb` from a copy); `mirror` copies append-only logs byte-exact into `in/<origin>/live/<agent>/` | one doc per session file (text turns + one line per tool call; tool output left in the raw log) |
+| `chrome` | live profiles: `History` (from a copy) and `Bookmarks` | chrome-visits, chrome-bookmarks |
+| `whatsapp` | "Export chat" `.txt`/`.zip`, iOS and Android formats | whatsapp (one doc per chat per month) |
+| `exec` | any tool as a subprocess writing into `in/<origin>/live/<name>/` (icloudpd, mbsync, imessage-exporter…), timeout, clean env, stderr → health | `<name>-files` |
+
+Live kinds run every 60 s with `entity connect --all --watch` (exports every 6 h); `<data>/connectors.json` lists instances (`entity connect add <name> <kind> [path…]`), else this machine's default agent-log and Chrome paths are used.

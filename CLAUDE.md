@@ -24,7 +24,7 @@ Rust workspace + Tauri v2 shell + Swift voice face (Python prototype as fallback
 | [docs/contracts.md](docs/contracts.md) | the shared shapes (Event, Thing, TranscriptLine, Job, Scene, Depth) |
 | [docs/interaction.md](docs/interaction.md) | the hand: the fixed gesture grammar (tap, hold, drag, throw, flick-away, stack, pull-apart, spread, pinch, undo), same-frame and no model |
 | [docs/compute.md](docs/compute.md), [docs/face.md](docs/face.md) | deep designs of distributed compute and the voice |
-| [docs/data.md](docs/data.md) | life data: imports vs senses, where received bytes land, importer order, every online source and how to export it |
+| [docs/data.md](docs/data.md) | life data: imports vs senses, where received bytes land, importer order, every online source and how to export it, **§7 connectors** (`entity connect`, `entity import`, records in `<data>/self/`) |
 | `CLAUDE.local.md` | **local only, gitignored**: hardware, the owner's data, migration plans, pending items, rules they set |
 
 ## Design principles (the short version)

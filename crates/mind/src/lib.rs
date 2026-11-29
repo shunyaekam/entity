@@ -55,6 +55,8 @@ pub fn wakes(ev: &Event) -> bool {
     if ev.source == "mind" || ev.kind == "agent.spawned" || ev.kind.ends_with(".tick") || ev.kind.ends_with(".set") { return false; }
     if let Some(w) = wake::hands_rule(ev) { return w; }
     if let Some(w) = wake::sessions_rule(ev) { return w; }
+    // a connector's health matters to the owner only when they must act (log in) or it broke
+    if ev.kind == "connector.health" { return matches!(ev.body["state"].as_str(), Some("auth_needed" | "broken" | "schema_drift")); }
     // a quiet gesture (drag, throw, pinch, undo…) is logged and shown, but is not worth a model call
     if ev.kind == "you.touched" && ev.body["quiet"] == true { return false; }
     !(ev.kind == "you.said" && ev.body["text"].as_str().is_none_or(|t| t.trim().is_empty()))

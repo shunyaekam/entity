@@ -21,6 +21,7 @@ Phases: 0 safety (exports + backup) · 1 core loop · 2 agents · 3 wire + inter
 ### 7.2 Next round
 
 **First (re-prioritised 2026-11-29): do the owner's daily work through entity.** Today that work is deep bouts in many Claude Code / Codex chats shuffled in a cramped VS Code UI, plus ads/creative work and research. Ahead of messaging senses:
+0. **Connectors** (v1 built 2026-11-29, branch `part/connectors`, data.md §7). Next: run `entity connect --all --watch` as a backdesk unit; a **Mac relay** (agent logs, Chrome, `chat.db`, Notes, WhatsApp desktop) pushing into `in/mac/live/`; wrap mbsync (IMAP) and icloudpd via `exec`; live Notes parser (NoteStore protobuf); Telegram export + tdl; Spotify recently-played and X owned reads; Takeout Photos incremental schedule. Order and reasons: research/connectors.md §6.3.
 1. **Agent sessions as things**: v1 built 2026-11-29 (`part/sessions`, architecture §4.8). Next: deploy to backdesk's service; SQLite FTS5 index for search; $ cost from ccusage's price tables; a merged-topic view in the shell (workbench); the phone node (iPad/iPhone drive sessions on backdesk over the wire: inbox, approve, steer, continue, push); ACP for live control of agents that speak it; read Antigravity step blobs and the Cursor CLI store.
 2. **Browser surface** (system WebKit/Chromium in the shell; the entity can drive it).
 3. **Workbench shell**: mockup 8 into `apps/shell` once the owner approves it.

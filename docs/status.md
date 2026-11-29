@@ -31,7 +31,7 @@ _Last updated: 2026-11-29, main = `9a75a8c`, 71 tests passing._
 | backup | **not built** (deferred by user) | — |
 
 ## Known bugs / rough edges (as of `9a75a8c`)
-- **Mind's `claude` inherits the user's personal Claude config/memory**: a real-looking personal email address appeared in a worker brief during the bridge test (only in a /tmp data dir, not git). Fix planned: run the mind's `claude` with an isolated config so it only knows what entity gives it. **Not fixed yet.**
+- (Low priority, owner does not mind) **Mind's `claude` inherits the user's personal Claude config/memory**: a real-looking personal email address appeared in a worker brief during the bridge test (only in a /tmp data dir, not git). Fix planned: run the mind's `claude` with an isolated config so it only knows what entity gives it. **Not fixed yet.**
 - Depth span drops sparse early years (SPAN_MIN = 3 dated things/year) → loosen.
 - Depth "today" repetitive when the newest data is old (all "Photo · 3 months ago").
 - Briefly after spawns, the auto node updates still show the old choices until the next scene.

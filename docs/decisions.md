@@ -83,3 +83,11 @@ Every design decision, in order, with the reason and what was rejected. **Add ne
 ### 2026-11-29
 | 00:01 | "Where do I run it" → run on the Mac for now (shell needs a screen; `claude` only installed on the Mac). Long-term: mind moves to backdesk 24/7 once `claude` is installed there and the Ethernet link exists. |
 | 00:02 | User: cargo doesn't work in zsh (PATH line only in `~/.profile`, which zsh doesn't read; the assistant was not permitted to edit shell config — user must run `echo '. "$HOME/.cargo/env"' >> ~/.zprofile && exec zsh -l`). User asked for **coherent documentation of the entire context** for continuity across chats → this digest. Planned layout: `CLAUDE.md` (public entry point + rule "any chat that changes a decision or finishes a part updates docs/status.md and docs/decisions.md"), `docs/vision.md`, `docs/architecture.md`, `docs/decisions.md`, `docs/status.md`, `docs/roadmap.md`, and gitignored `CLAUDE.local.md` for personal context. |
+
+### 2026-11-29 (after first run)
+| Decision / event | Why / rejected |
+|---|---|
+| Owner ran the real system (mind + shell) on the Mac. Reaction: "the UI is surreal. I'm liking it." | — |
+| **Next design principle: primate-innate interface.** Needs to be more physically intuitive, and structures must actually look like what they are. Ask: how would a monkey's mind innately perceive and handle things, visually, spatially and by sound? | Current scene shapes are generic boxes and labels, not true forms. |
+| Mind's `claude` leaking the owner's personal email: **deprioritized**. "I don't care about my email being leaked." | Isolating the mind's claude config is no longer a priority. |
+| Progress report drawn as the loop diagram, with each part shaded by how much is built: local file `~/Documents/entity-progress.html`. | — |

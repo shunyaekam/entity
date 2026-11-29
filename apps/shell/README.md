@@ -1,7 +1,7 @@
 # shell
 
 The one app that runs on every device. It shows a blank screen with a breathing point, and draws whatever the core sends it.
-It is a Tauri v2 window around plain HTML/JS (`src/index.html` + `src/app.js` + `src/forms.js`, about 85 KB, no framework, no build step).
+It is a Tauri v2 window around plain HTML/JS (`src/index.html` + `src/app.js` + `src/forms.js`, about 95 KB, no framework, no build step).
 
 ![something needs you](docs/1-something-needs-you.png)
 

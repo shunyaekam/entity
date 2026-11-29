@@ -39,7 +39,7 @@ Dependency order sketched: Kernel → Engines → Mind → Hands; Wire → Sync 
 | senses | **built**: Telegram (+ `entity setup telegram`, allow list required), iMessage (opt-in), mail (IMAP IDLE), WhatsApp sidecar (Go, whatsmeow; built, never paired). Started and restarted by `entity run`. Mock-tested; Telegram flow also run with a real `claude -p` mind against a mock Bot API | `crates/senses`, `senses/whatsapp` |
 | hands | **partial**: shell, message.out (Telegram/iMessage/WhatsApp via sidecar), open; the mind runs them with `{"hand":…}`, outward ones only on the owner's choice. No browser/GUI/Android hands | `crates/hands` |
 | presence | **partial**: ntfy push only (`entity run` pushes when a thing starts needing you, if `secrets/ntfy` exists). No Live Activities/CallKit/FCM | `crates/presence` |
-| face | **prototype** (Python, Mac): Silero + Parakeet + Kokoro | `face/`, `docs/face.md` |
+| face | **built v1.5** (native Swift + FluidAudio on the ANE, Mac; default) + **v1 prototype** (Python, fallback) | `apps/face-swift/`, `face/`, `docs/face.md` |
 | sync (CRDT) | **not built** — de facto "one writer per append-only file" + gossip log replication | — |
 | sleep / consolidation / you.md generation / time pyramid | **not built** (mind reads `you.md` if present) | — |
 | guard (snapshots, age secrets, standing rules) | **not built** (secrets are plain files in `<data>/secrets/`) | — |
@@ -51,7 +51,7 @@ Dependency order sketched: Kernel → Engines → Mind → Hands; Wire → Sync 
 
 ### 3.3 How the system fits together today
 ```
- face (Python, Mac) ──you.said──► <data>/inbox.jsonl ◄── entity say / entity-senses / entity-hands (hand.done, message.out)
+ face (Mac) ──you.said──► <data>/inbox.jsonl ◄── entity say / entity-senses / entity-hands (hand.done, message.out)
                                          │ (kernel watches every 250 ms; file renamed before reading → no double reads)
                                          ▼
  kernel: events/<node>.jsonl (append-only, logged before broadcast on tokio bus), timers, agent tree (agents/tree.json)
@@ -68,7 +68,7 @@ Dependency order sketched: Kernel → Engines → Mind → Hands; Wire → Sync 
 `entity run` also starts **the body** (`crates/mind/src/body/`), each part behind a flag:
 ```
  store index (local file, or ssh copy of backdesk's) ──every 5 min / 10 s after file.* ──► depth.set ──► {"depth"} to shell
- face (child: uv run face [--no-mic]) ──stdout you.said──► kernel        kernel ──mind.said──► face stdin {"say"}
+ face (child: entity-face [--no-mic], else uv run face) ──stdout you.said──► kernel     kernel ──mind.said──► face stdin {"say"}
  entity-wire serve (child) ◄──► paired nodes: events/<node>.jsonl gossip; other nodes' new lines ──► bus (not re-logged)
 ```
 Compute is still a separate binary, not called from the mind.
@@ -92,7 +92,7 @@ Compute is still a separate binary, not called from the mind.
 - **One command for everything on the Mac:** `cargo build --release && ENTITY_DEPTH_FROM=ssh:user01@backdesk target/release/entity run --voice --wire`, then the shell (`cd apps/shell && npm run dev`). Ctrl-C/SIGTERM stops the children too.
 - The body (`crates/mind/src/body/`), started by `entity run`:
   - **depth** (on unless `--no-depth`/`ENTITY_DEPTH_FROM=off`): reads the index read-only with `entity_store::depth::from_file` (a missing index is skipped, never created) on start, every `ENTITY_DEPTH_EVERY` s (default 300) and 10 s after `file.new/changed/gone`; emits `depth.set` (body = the Depth) only when it changed. Source: `--depth-from`/`ENTITY_DEPTH_FROM` = a path, or `ssh:user@host[:path]` (default path `~/.entity/index.sqlite`): `stat` over ssh, and only when size/mtime changed, `ssh -C … cat` into `<data>/depth/<host>.sqlite` (+ `.stamp`, so restarts don't re-copy). Measured: 34 MB index from backdesk in 26 s over Wi-Fi, then 0.4 s per check. Default without either: `ENTITY_DB` or `~/.entity/index.sqlite`.
-  - **voice** (`--voice`/`ENTITY_VOICE=1`; `--mic`/`ENTITY_MIC=1` adds the ear): child `uv run --project face face --node <node> [--no-mic]` (`ENTITY_FACE_DIR`, `ENTITY_UV`). Its stdout `you.said` lines are emitted as events; each `mind.said` goes to its stdin as `{"say":…}`. Without uv or the face dir: logged, everything else runs. Restarted if it dies after ≥30 s; the face exits when its stdin closes.
+  - **voice** (`--voice`/`ENTITY_VOICE=1`; `--mic`/`ENTITY_MIC=1` adds the ear): child `entity-face --node <node> [--no-mic]` (the native face: `ENTITY_FACE_BIN`, next to `entity`, or `~/.cache/entity-face-swift/build/release/entity-face`; macOS only), else `uv run --project face face --node <node> [--no-mic]` (`ENTITY_FACE_DIR`, `ENTITY_UV`; `ENTITY_FACE=python` forces it). A native face that dies at start-up falls back to the Python one. Its stdout `you.said` lines are emitted as events; each `mind.said` goes to its stdin as `{"say":…}`. Without uv or the face dir: logged, everything else runs. Restarted if it dies after ≥30 s; the face exits when its stdin closes.
   - **wire** (`--wire`/`ENTITY_WIRE=1`): child `entity-wire --data <data> serve` (next to the `entity` binary, or `ENTITY_WIRE_BIN`), or the one already serving that data dir (its `ctl.sock` answers). Sets `wire/config.json` `name` to the node name when missing (else the kernel's log would not be the one gossiped). New lines in other nodes' logs (`events/<other>.jsonl`, after start) go on the bus via `Kernel::publish`: they reach the shell and wake the mind. Run the mind on one node only (two minds would both answer); on backdesk run `entity-wire --data ~/.entity serve` alone.
 - `run` also supervises the senses and the ntfy push (`crates/mind/src/supervise.rs`).
   - Run from source: `cargo run -p entity-mind --bin entity -- run` (or `cargo build --release`).
@@ -148,7 +148,8 @@ Compute is still a separate binary, not called from the mind.
 - `entity-notify` is also run by `entity run` (level needs-you, title = thing label, message = caption) when a scene thing turns `needs`, only if `secrets/ntfy` exists.
 - Tested against mock servers / fake data: `crates/mind/tests/telegram_flow.rs` runs the real `entity run` binary with a mock Bot API (scripted `cmd:` mind; `ENTITY_FLOW_MODEL=sonnet` for a real `claude -p` mind, passed 2026-11-29 in ~12 s). Nothing real sent or read.
 
-### 4.7 Face — `face/`, `docs/face.md`
+### 4.7 Face — `apps/face-swift/` (v1.5, default) and `face/` (v1), `docs/face.md`
+- **v1.5 native** (2026-11-29): one Swift binary `entity-face` on FluidAudio 0.18.4 (CoreML/ANE): `AVAudioEngine` voice-processing I/O (echo cancel) → Silero VAD 32 ms → Smart Turn v3.2 → Parakeet TDT v3 int8 → `you.said`; say lines → Kokoro 82M ANE v3 → speakers; barge-in and `{"hush":true}` stop speech; optional Apple Foundation Models talker ack. Same JSONL contract. Build: `cd apps/face-swift && swift build -c release --scratch-path ~/.cache/entity-face-swift/build`; models: `entity-face --fetch` (0.86 GB into `~/.cache/entity-face`); test: `test/roundtrip.sh`. Measured: end of speech → text ~215 ms, first audio 46–72 ms, barge-in 94 ms, peak ~0.3 GB. Details and limits: face.md §0.
 - Stack v1: **Silero VAD v6 → Parakeet TDT 0.6B v3 (parakeet-mlx) → Kokoro-82M int8 (kokoro-onnx)**; Python 3.12 + uv (`uv.lock`), no torch; licenses MIT / CC-BY-4.0 / Apache-2.0 only.
 - Run: `cd face; uv sync; uv run python -m face.models; ./make_test_wavs.sh; uv run face --test-wav testdata/long.wav --out-wav /tmp/face.wav --metrics`; live: `uv run face --inbox <events.jsonl> --say <say.jsonl>` (stdout/stdin without flags). Flags `--stt stream`, `--end-ms`, `--ack-after`, `--voice`, `--node`, `--barge-on 0.7`.
 - Output `you.said` events (`body {text, audio_ms, latency_ms, barge_in?}`) that parse with entity-proto; input `mind.said`, `{"say"}`, `{"text"}` or plain text.

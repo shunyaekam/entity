@@ -19,9 +19,54 @@ The design is **fast face, slow mind**. The face does only what must happen in u
 
 The thinking happens in the mind.
 
+**Two faces, one contract.** The native face (v1.5, `apps/face-swift`, binary `entity-face`, built 2026-11-29) is the default on macOS whenever it is built; the Python face (v1, `face/`) is the fallback. Both read say lines on stdin and write `you.said` events on stdout. See §0 for v1.5, §1 for v1.
+
 Researched 2026-11-28. Marks used below:
 - **[p]**: checked in a primary source (repo, model card or paper).
 - **[s]**: secondary source or vendor claim only.
+
+## 0. v1.5: the native face (Swift + FluidAudio, built 2026-11-29)
+
+```
+ mic ─► VoiceProcessingIO (echo cancel) ─► Silero VAD (32 ms) ─► Smart Turn v3.2 ─► Parakeet TDT v3 (ANE) ─► you.said
+                         ▲                         │ speech while talking (VAD ≥ 0.7, 96 ms)
+                         │                         ▼
+ speakers ◄──────────────┴──── stop ◄──── barge-in, or {"hush":true} on stdin
+ speakers ◄── Kokoro 82M ANE v3, one sentence at a time ◄── say lines ◄── or the talker's ack / "One sec."
+```
+
+| Stage | What | Where it runs |
+|---|---|---|
+| Audio I/O | one `AVAudioEngine`; with the mic on, `setVoiceProcessingEnabled(true)` on the input, so the speakers' own sound is cancelled from the mic; other apps are not ducked | CoreAudio |
+| VAD | Silero v6 CoreML, 512-sample frames (`silero-vad-unified-v6.0.0`, called directly: FluidAudio's `VadManager` only does 256 ms hops) | CPU, 0.3 ms per frame |
+| Turn end | after 160 ms of silence, Smart Turn v3.2 (CoreML, BSD-2, `aufklarer/Smart-Turn-v3.2-CoreML`) reads the last 8 s of the turn; P > 0.5 ends it, else it asks again every 128 ms; 1000 ms of silence ends it regardless. `--no-smart-turn` = v1's fixed 320 ms | ANE, ~3–4 ms |
+| STT | Parakeet TDT 0.6B v3, int8 encoder, FluidAudio `AsrManager`, once per turn; a tiny warm-up run starts when the user starts talking | ANE |
+| TTS | Kokoro 82M ANE v3 (`KokoroAneManager`, voice `af_heart`), first sentence alone; while a reply is due (≤30 s after a turn) a 2 s keep-warm synth stops the ANE path going cold | ANE + GPU tail (`--tts-cpu` for the CPU tail) |
+| Talker | Apple Foundation Models (on-device ~3B), if Apple Intelligence is on: writes a 2–6 word present-tense ack ("Checking the clock.") for each turn; spoken after `--ack-after` (1.2 s) only if the mind is still silent and the ack is ready, else the pre-made "One sec." Off with `--no-talker`; absent below macOS 26 | ANE/GPU |
+
+**Measured 2026-11-29** on the M4 Pro (macOS 26.6), synthetic `say -o` speech fed in real time in 32 ms blocks, speech written to a WAV played in simulated real time (`apps/face-swift/test/roundtrip.sh` and `--metrics`):
+
+| Metric | v1.5 | v1 (Python) |
+|---|---|---|
+| End of speech → `you.said` (Smart Turn) | **206–247 ms**, median ~215 (first turn after start up to 509 ms) | 426–519 ms |
+| End of speech → `you.said` (`--no-smart-turn`, 320 ms) | 368–405 ms | 426–519 ms |
+| Parakeet compute per turn | **44–92 ms** (up to ~280 ms when the talker or TTS runs at the same moment) | 64–134 ms |
+| Smart Turn per check | 3–4 ms | – |
+| `mind.said` → first audio | **46–72 ms** warm; 0.5–1.0 s if the ANE went cold (≥6–10 s idle), which the keep-warm prevents; 180–480 ms when the talker is generating at the same moment | 113–190 ms |
+| Barge-in: speech starts → playback stopped | **94 ms** (3 VAD frames of speech) | 96 ms |
+| `{"hush":true}` → playback stopped | <1 ms in the process (plus the device's output buffer) | – |
+| Talker ack (Foundation Models) | 270–1100 ms, one cold outlier 2.6 s; ~1 in 6 rejected by the filter → "One sec." | – |
+| Peak memory (phys footprint) | **300–360 MB** | 2.9 GB |
+| Models on disk | 0.86 GB in `~/.cache/entity-face` (Parakeet 469 MB, Kokoro 387 MB, Smart Turn 16 MB, Silero 1 MB) | 2.6 GB |
+| Start-up (models cached) | 1.5–4.7 s | 1.3–2.0 s |
+
+Round trip checked by the test: audio → `you.said` → stub mind → `mind.said` → speech WAV → transcribed back by the same face: "Okay. I heard, what time is it? Okay. I heard, can you move the photos from last summer into the shared album?"
+
+Known limits:
+- **Echo cancellation is built but not yet verified live**: the tests never open the mic or the speakers (no recording of the owner). First live run: `entity run --mic` on speakers, talk over a long answer.
+- **Smart Turn splits turns at a comma pause that sounds finished**: "Remind me tomorrow morning to call the plumber, / and also check…" and "Wait. / Stop, actually, never mind." became two `you.said` each (the fixed 320 ms window kept them whole). The mind gets both lines; if it hurts, raise `--turn-check-ms` or use `--no-smart-turn`.
+- The talker shares the Neural Engine: while it writes, Parakeet and Kokoro slow down (see above). Its text is never a fact or a promise (prompt + filter), and it is not reported to the mind yet (`face.said` is a planned contract line).
+- `you.said` on a barge-in carries `heard`: the sentences of the interrupted reply that had fully played.
 
 ## 1. Measured on this Mac (M4 Pro, 24 GB), v1 prototype
 
@@ -153,7 +198,7 @@ Full-duplex models are fast and natural, but they think poorly and are hard to s
 
 Licenses: MIT, CC-BY-4.0 and Apache-2.0 only. Measured: about 450 ms to text, about 120 ms to first audio, 96 ms barge-in, 2.9 GB peak.
 
-**v1.5 (a native face, same models)**
+**v1.5 (a native face, same models)**: built 2026-11-29, see §0.
 - Rewrite the face as a Swift helper on FluidAudio: CoreML/ANE Parakeet, Silero and Kokoro, plus `VoiceProcessingIO` echo cancellation, so barge-in works on speakers.
 - Add Smart Turn v3 so turns can end at about 150 ms.
 - Keep exactly the same stdin/stdout JSONL contract, so the rest of entity does not notice.
@@ -164,7 +209,25 @@ Licenses: MIT, CC-BY-4.0 and Apache-2.0 only. Measured: about 450 ms to text, ab
 - **Step 2, a full-duplex model as the face.** Run a Moshi-class model (Moshi int4 via MLX now; PersonaPlex or NemotronLabs VoiceChat once their MLX ports are proven) with a role prompt. It handles backchannels, interruptions and small talk at about 200 ms. It hands anything substantive to the mind through a tool call such as `ask_mind(text)`, which becomes `you.said`. The mind's `say` text is injected for the model to voice.
 - **Gate before switching:** Moshi int4 must hold up for real-time performance and stay under 8 GB on the M4 Pro, alongside the mind's other work.
 
-## 8. Running the prototype
+## 8. Running it
+
+**Native face (v1.5)**, macOS 15+ (talker: macOS 26 + Apple Intelligence):
+
+```sh
+cd apps/face-swift
+swift build -c release --scratch-path ~/.cache/entity-face-swift/build   # build dir outside iCloud; entity run looks here
+F=~/.cache/entity-face-swift/build/release/entity-face
+$F --fetch                       # models into ~/.cache/entity-face (0.86 GB, once)
+test/roundtrip.sh                # audio → you.said → stub mind → mind.said → WAV, barge-in, hush; prints latencies
+$F --test-wav testdata/long.wav --out-wav /tmp/face.wav --metrics </dev/null
+$F --no-mic                      # mouth only
+$F                               # live: mic with echo cancellation (asks for mic permission once)
+$F --transcribe some.wav         # what Parakeet hears in a file
+```
+
+Flags: `--node`, `--voice af_heart`, `--ack-after 1.2` (0 = off), `--ack`, `--no-talker`, `--no-smart-turn`, `--turn-check-ms 160`, `--end-ms 1000`, `--barge-on 0.7`, `--tts-cpu`; test only: `--test-wav` (repeat), `--gap 2.5`, `--out-wav`, `--say-first`, `--fast`, `--metrics`. `entity run --voice` picks it automatically (or `ENTITY_FACE_BIN=<path>`; `ENTITY_FACE=python` forces v1); if it dies at start-up, `entity run` falls back to the Python face.
+
+**Python face (v1)**:
 
 ```sh
 cd face
@@ -189,7 +252,8 @@ entity run --mic            # also listens
 ```
 
 - **Output:** one `proto::Event` per line: `{"kind":"you.said","source":"face","body":{"text":…,"audio_ms":…,"latency_ms":…,"barge_in":true?}}`. These lines parse with `entity-proto`.
-- **Input:** a `mind.said` Event, `{"say":…}`, `{"text":…}`, or plain text.
+- **Input:** a `mind.said` Event, `{"say":…}`, `{"text":…}`, or plain text. The native face also takes `{"hush":true}` (or a `face.hush` Event): stop speaking now.
+- **Native face only:** a barge-in `you.said` also has `body.heard`, the sentences of the interrupted reply that fully played.
 - **Other flags:** `--stt stream`, `--end-ms`, `--ack-after` (0 = off), `--voice`, `--node`.
 
 ## Sources

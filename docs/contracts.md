@@ -16,8 +16,9 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 
 | Kind | From |
 |---|---|
-| `you.said`, `you.chose`, `you.touched` | the user (shell, CLI, voice); `you.touched` carries `thing`, `label` and, from a gesture, `gesture`, the hand `patch` already applied on screen, and `quiet` (true = logged, no model call). See [interaction.md](interaction.md) |
+| `you.said`, `you.chose`, `you.touched` | the user (shell, CLI, voice); from the face `you.said` carries `text`, `audio_ms`, `latency_ms`, and on a barge-in `barge_in: true` + `heard` (the sentences of the interrupted reply that fully played, native face); `you.touched` carries `thing`, `label` and, from a gesture, `gesture`, the hand `patch` already applied on screen, and `quiet` (true = logged, no model call). See [interaction.md](interaction.md) |
 | `mind.said`, `scene.set`, `scene.patch`, `mind.failed` | mind (`scene.set` carries a whole Scene, `scene.patch` a ScenePatch) |
+| `face.hush` | anyone who wants the face to stop speaking now (the face also takes `{"hush":true}` on stdin); not emitted by the core yet |
 | `depth.set` | whoever knows the depth view (carries a Depth) |
 | `agent.spawned`, `agent.done` | kernel (`agent.done` carries `ok` and `limited`) |
 | `file.new`, `file.changed`, `file.gone`, `file.written` | store, mind |

@@ -6,7 +6,7 @@
 //!   other nodes' new events are put on the bus (they wake the mind and reach the shell).
 //!
 //! Flags win over env: ENTITY_DEPTH_FROM, ENTITY_DEPTH_EVERY, ENTITY_VOICE, ENTITY_MIC,
-//! ENTITY_FACE_DIR, ENTITY_WIRE, ENTITY_WIRE_BIN.
+//! ENTITY_FACE_DIR, ENTITY_FACE (=python), ENTITY_FACE_BIN, ENTITY_WIRE, ENTITY_WIRE_BIN.
 use entity_kernel::Kernel;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -89,7 +89,7 @@ impl Opts {
             tokio::spawn(depth::run(k.clone(), from, self.depth_every));
         }
         if self.voice {
-            eprintln!("entity: voice on ({}), face in {}", if self.mic { "mic + speaker" } else { "speaker only; --mic to listen" }, self.face_dir.display());
+            eprintln!("entity: voice on ({}), python fallback in {}", if self.mic { "mic + speaker" } else { "speaker only; --mic to listen" }, self.face_dir.display());
             tokio::spawn(voice::run(k.clone(), self.face_dir.clone(), self.mic));
         }
         if self.wire {

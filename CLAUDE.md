@@ -9,7 +9,7 @@ A JARVIS-like personal operating system meant to **replace the owner's computer*
 - The interface is **a tool you work through, JARVIS-style** (owner, 2026-11-29: "high throughput low text software that he uses as a tool to enhance"): the real work at full fidelity in the middle, point + speak, agents as hands on the object, compare variants, instruments on the object, one phrase → many parallel jobs. Mockup 8 (workbench) is the direction under evaluation; the earlier calm "blank screen + one caption" direction (6/7) was rejected.
 - **Next priority: do the owner's daily work through entity** (agent sessions, browser, workbench). See docs/roadmap.md §7.2.
 
-Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-2.0, at github.com/shunyaekam/entity.
+Rust workspace + Tauri v2 shell + Swift voice face (Python prototype as fallback). Public, MIT OR Apache-2.0, at github.com/shunyaekam/entity.
 
 ## Read these for context
 
@@ -64,12 +64,13 @@ cargo build --release                                 # every binary into target
 # everything on the Mac, one command (the body):
 ENTITY_DEPTH_FROM=ssh:user01@backdesk target/release/entity run --voice --wire
 cd apps/shell && npm install && npm run dev           # the shell window (2nd terminal)
+(cd apps/face-swift && swift build -c release --scratch-path ~/.cache/entity-face-swift/build)  # the native face, once
 
 cargo run -p entity-mind --bin entity -- run          # just the core loop + bridge on ws://127.0.0.1:7878
 node apps/shell/dev/replay.mjs --auto --loop          # demo without the real core
 ```
 
-`entity run` = mind + shell bridge + **live depth** (from the store index: `ENTITY_DB` or `~/.entity/index.sqlite`, or `--depth-from ssh:user@host` which copies the far index over ssh when it changes; `--no-depth` turns it off). Each other part is behind a flag: `--voice` starts the face (speaks every `mind.said`; needs `uv`), `--mic` also listens (headphones: no echo cancel yet), `--wire` starts `entity-wire serve` so event logs sync with paired nodes (pair once: `target/release/entity-wire pair` here, `entity-wire accept <ticket>` on the other node). Details: [docs/architecture.md](docs/architecture.md) §4.1.
+`entity run` = mind + shell bridge + **live depth** (from the store index: `ENTITY_DB` or `~/.entity/index.sqlite`, or `--depth-from ssh:user@host` which copies the far index over ssh when it changes; `--no-depth` turns it off). Each other part is behind a flag: `--voice` starts the face (speaks every `mind.said`; the native Swift face `apps/face-swift` when built, else the Python one via `uv`), `--mic` also listens (native face: echo-cancelled, speakers OK; Python face: headphones), `--wire` starts `entity-wire serve` so event logs sync with paired nodes (pair once: `target/release/entity-wire pair` here, `entity-wire accept <ticket>` on the other node). Details: [docs/architecture.md](docs/architecture.md) §4.1.
 
 On the owner's Mac, `~/.cargo/config.toml` sets `build.target-dir = ~/.cache/cargo-target` so builds stay out of iCloud-synced `~/Documents`; there, read `target/` as `~/.cache/cargo-target/`.
 

@@ -4,11 +4,11 @@ import AVFoundation
 import FluidAudio
 import Foundation
 
-let TTS_SR = 24000
+public let TTS_SR = 24000
 
 /// Where speech goes. Both sinks play at real-time rate, so a barge-in cuts a file exactly where it
 /// would cut the speakers.
-protocol Sink: AnyObject {
+public protocol Sink: AnyObject {
     func put(_ audio: [Float])
     func clear()
     var busy: Bool { get }
@@ -16,15 +16,20 @@ protocol Sink: AnyObject {
     var played: Int { get }
 }
 
+/// Abstraction over speech synthesis so Speaker can be unit-tested without loading Kokoro CoreML weights.
+public protocol SpeechSynthesizer: AnyObject {
+    func synth(_ text: String) async throws -> [Float]
+}
+
 /// A virtual speaker: consumes audio in real time and records what was "played" to a WAV.
-final class FileSink: Sink {
+public final class FileSink: Sink {
     private let lock = NSLock()
     private var chunks: [[Float]] = [], pos = 0
     private var written: [Float] = []
     private var playedN = 0
-    let url: URL
+    public let url: URL
 
-    init(_ url: URL) {
+    public init(_ url: URL) {
         self.url = url
         Thread.detachNewThread { [weak self] in
             let n = TTS_SR / 50  // 20 ms
@@ -50,18 +55,18 @@ final class FileSink: Sink {
         }
     }
 
-    func put(_ audio: [Float]) { lock.lock(); chunks.append(audio); lock.unlock() }
-    func clear() { lock.lock(); chunks = []; pos = 0; lock.unlock() }
-    var busy: Bool { lock.lock(); defer { lock.unlock() }; return !chunks.isEmpty }
-    var played: Int { lock.lock(); defer { lock.unlock() }; return playedN }
+    public func put(_ audio: [Float]) { lock.lock(); chunks.append(audio); lock.unlock() }
+    public func clear() { lock.lock(); chunks = []; pos = 0; lock.unlock() }
+    public var busy: Bool { lock.lock(); defer { lock.unlock() }; return !chunks.isEmpty }
+    public var played: Int { lock.lock(); defer { lock.unlock() }; return playedN }
 
-    func save() throws {
+    public func save() throws {
         lock.lock(); let w = written; lock.unlock()
         try writeWav(w, rate: TTS_SR, to: url)
     }
 }
 
-func writeWav(_ samples: [Float], rate: Int, to url: URL) throws {
+public func writeWav(_ samples: [Float], rate: Int, to url: URL) throws {
     let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
     let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1,
                                    AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]
@@ -74,13 +79,13 @@ func writeWav(_ samples: [Float], rate: Int, to url: URL) throws {
     try f.write(from: buf)
 }
 
-final class Tts {
-    let k: KokoroAneManager
-    let voice: String
+public final class Tts: SpeechSynthesizer {
+    public let k: KokoroAneManager
+    public let voice: String
 
-    init(_ k: KokoroAneManager, voice: String) { self.k = k; self.voice = voice }
+    public init(_ k: KokoroAneManager, voice: String) { self.k = k; self.voice = voice }
 
-    static func load(voice: String, gpuTail: Bool = true) async throws -> Tts {
+    public static func load(voice: String, gpuTail: Bool = true) async throws -> Tts {
         let k = KokoroAneManager(defaultVoice: voice, directory: Models.fluid, computeUnits: gpuTail ? .aneTailGpu : .aneTailCpu, version: .v3)
         try await k.initialize(preloadVoices: [voice])
         let t = Tts(k, voice: voice)
@@ -88,47 +93,47 @@ final class Tts {
         return t
     }
 
-    func synth(_ text: String) async throws -> [Float] {
+    public func synth(_ text: String) async throws -> [Float] {
         try await k.synthesizeDetailed(text: text, voice: voice).samples
     }
 }
 
-final class Speaker {
-    private let tts: Tts
-    let sink: Sink
+public final class Speaker {
+    private let tts: SpeechSynthesizer
+    public let sink: Sink
     private let lock = NSLock()
     private var gen = 0, pending = 0, synthesizing = false
     private var marks: [(end: Int, text: String)] = []  // sentences put to the sink, by end sample
     private var cont: AsyncStream<(String, Double, Int)>.Continuation!
-    private(set) var ttfa: [Double] = []
+    public private(set) var ttfa: [Double] = []
     private var cache: [String: [Float]] = [:]
-    var onFirstAudio: ((String, Double) -> Void)?
+    public var onFirstAudio: ((String, Double) -> Void)?
     private var putTotal = 0
 
-    init(_ tts: Tts, _ sink: Sink) {
+    public init(_ tts: SpeechSynthesizer, _ sink: Sink) {
         self.tts = tts; self.sink = sink
         let s = AsyncStream<(String, Double, Int)> { cont = $0 }
         Task.detached { [self] in for await item in s { await speak(item) } }
     }
 
     /// Synthesize short fixed phrases ("One sec.") once, so they play instantly.
-    func prepare(_ phrases: [String]) async {
+    public func prepare(_ phrases: [String]) async {
         for p in phrases { cache[p] = try? await tts.synth(p) }
     }
 
-    func say(_ text: String) {
+    public func say(_ text: String) {
         lock.lock(); pending += 1; let g = gen; lock.unlock()
         cont.yield((text, now(), g))
     }
 
-    var speaking: Bool {
+    public var speaking: Bool {
         lock.lock(); defer { lock.unlock() }
         return synthesizing || pending > 0 || sink.busy
     }
 
     /// Barge-in or hush. Returns whether it was speaking, and the sentences already fully played.
     @discardableResult
-    func stop() -> (was: Bool, heard: String) {
+    public func stop() -> (was: Bool, heard: String) {
         let was = speaking
         lock.lock()
         gen += 1

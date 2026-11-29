@@ -267,3 +267,31 @@ fn connector_health_wakes_only_when_the_owner_must_act() {
     assert!(crate::wakes(&h("auth_needed")) && crate::wakes(&h("broken")));
     assert!(crate::wakes(&Event::new("n", "connectors", "import.done", serde_json::json!({"count": 3}))));
 }
+
+#[test]
+fn bridge_handles_remote_node_continue_and_voice_metadata() {
+    let d = tempfile::tempdir().unwrap();
+    let k = Kernel::open(d.path(), "backdesk").unwrap();
+    let mind = idle_mind(&k);
+    // continue → session.continue (quiet for mind, handled by sessions body part)
+    let ev = bridge::inbound_for(&mind, &json!({"continue": {"session": "claude:abc", "engine": "codex,agy", "text": "keep going", "node": "backdesk", "native": true}}), Some("ipad-pro")).unwrap();
+    assert_eq!(ev.kind, "session.continue");
+    assert_eq!(ev.source, "node.ipad-pro");
+    assert_eq!(ev.body["session"], "claude:abc");
+    assert_eq!(ev.body["engine"], "codex,agy");
+    assert_eq!(ev.body["native"], true);
+    assert!(!wakes(&ev));
+    // rich voice said with barge-in + heard
+    let ev = bridge::inbound_for(&mind, &json!({"said": {"text": "stop that", "audio_ms": 640, "latency_ms": 190, "barge_in": true, "heard": "Building the server."}}), Some("iphone")).unwrap();
+    assert_eq!(ev.kind, "you.said");
+    assert_eq!(ev.source, "node.iphone");
+    assert_eq!(ev.body["barge_in"], true);
+    assert_eq!(ev.body["heard"], "Building the server.");
+    assert!(wakes(&ev));
+    // hush → face.hush
+    let ev = bridge::inbound_for(&mind, &json!({"hush": true}), Some("iphone")).unwrap();
+    assert_eq!(ev.kind, "face.hush");
+    // bad node name falls back to "shell"
+    let ev = bridge::inbound_for(&mind, &json!({"said": "hi"}), Some("../bad")).unwrap();
+    assert_eq!(ev.source, "shell");
+}

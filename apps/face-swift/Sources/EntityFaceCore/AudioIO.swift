@@ -1,9 +1,10 @@
 // Speakers and mic through one AVAudioEngine. With the mic on, Apple's voice-processing I/O is
 // enabled: echo cancellation against what this engine plays, so barge-in works on speakers.
+// Supports both macOS and iOS (configures AVAudioSession on iOS).
 import AVFoundation
 import Foundation
 
-final class AudioIO: Sink {
+public final class AudioIO: Sink {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let fmt24 = AVAudioFormat(standardFormatWithSampleRate: Double(TTS_SR), channels: 1)!
@@ -12,11 +13,25 @@ final class AudioIO: Sink {
     private var gen = 0, queued = 0, playedN = 0
     private var acc: [Float] = []
     private var cont: AsyncStream<[Float]>.Continuation?
+    private let hasMic: Bool
+    /// Optional RMS level callback (0...1) per mic block for waveform meters.
+    public var onLevel: ((Float) -> Void)?
     /// 32 ms blocks of 16 kHz mono mic audio (echo-cancelled). Empty stream without the mic.
-    private(set) var blocks: AsyncStream<[Float]>!
+    public private(set) var blocks: AsyncStream<[Float]>!
 
-    init(mic: Bool) throws {
+    public init(mic: Bool) throws {
+        self.hasMic = mic
         blocks = AsyncStream { cont = $0 }
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        if mic {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
+        } else {
+            try session.setCategory(.playback, mode: .voicePrompt, options: [.mixWithOthers])
+        }
+        try session.setPreferredIOBufferDuration(0.01)
+        try session.setActive(true)
+        #endif
         if mic {
             let input = engine.inputNode
             try input.setVoiceProcessingEnabled(true)
@@ -42,10 +57,18 @@ final class AudioIO: Sink {
                     if fed { status.pointee = .noDataNow; return nil }
                     fed = true; status.pointee = .haveData; return m
                 }
-                self.acc += UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength))
+                let ptr = UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength))
+                self.acc += ptr
                 while self.acc.count >= BLOCK {
-                    self.cont?.yield(Array(self.acc[0..<BLOCK]))
+                    let block = Array(self.acc[0..<BLOCK])
                     self.acc.removeFirst(BLOCK)
+                    if let onLevel = self.onLevel {
+                        var sum: Float = 0
+                        for x in block { sum += x * x }
+                        let rms = sqrtf(sum / Float(BLOCK))
+                        onLevel(min(1, rms * 6))
+                    }
+                    self.cont?.yield(block)
                 }
             }
         }
@@ -54,7 +77,16 @@ final class AudioIO: Sink {
         player.play()
     }
 
-    func put(_ audio: [Float]) {
+    public func stop() {
+        clear()
+        if hasMic {
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        engine.stop()
+        cont?.finish()
+    }
+
+    public func put(_ audio: [Float]) {
         let b = AVAudioPCMBuffer(pcmFormat: fmt24, frameCapacity: AVAudioFrameCount(audio.count))!
         b.frameLength = AVAudioFrameCount(audio.count)
         audio.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: audio.count) }
@@ -67,12 +99,14 @@ final class AudioIO: Sink {
         }
     }
 
-    func clear() {
+    public func clear() {
         lock.lock(); gen += 1; queued = 0; lock.unlock()
         player.stop()  // drops every scheduled buffer now
-        player.play()
+        if engine.isRunning {
+            player.play()
+        }
     }
 
-    var busy: Bool { lock.lock(); defer { lock.unlock() }; return queued > 0 }
-    var played: Int { lock.lock(); defer { lock.unlock() }; return playedN }
+    public var busy: Bool { lock.lock(); defer { lock.unlock() }; return queued > 0 }
+    public var played: Int { lock.lock(); defer { lock.unlock() }; return playedN }
 }

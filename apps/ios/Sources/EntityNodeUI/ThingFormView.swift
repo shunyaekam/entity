@@ -1,0 +1,391 @@
+import EntityNodeKit
+import SwiftUI
+import WebKit
+
+/// Renders a `SceneThing` in its true visual form (`apps/shell/README.md`, `apps/shell/src/forms.js`):
+/// server/node, person, message, code/terminal, web, calendar, note/doc, photo, plan, variant, view (sandboxed WKWebView).
+public struct ThingFormView: View {
+    public let thing: SceneThing
+    public let isFocused: Bool
+    public let isDimmed: Bool
+    public let stackCount: Int
+
+    public init(thing: SceneThing, isFocused: Bool = false, isDimmed: Bool = false, stackCount: Int = 0) {
+        self.thing = thing
+        self.isFocused = isFocused
+        self.isDimmed = isDimmed
+        self.stackCount = stackCount
+    }
+
+    private var accent: Color { EntityTheme.color(for: thing.state) }
+    private var isOpen: Bool { thing.open == true }
+    private var isPutAway: Bool { (thing.z ?? 0) <= TouchKernel.farZ }
+
+    public var body: some View {
+        let baseScale = pow(2.0, 0.22 * (thing.z ?? 0)) * (isFocused ? 1.08 : (isDimmed ? 0.90 : 1.0))
+        let baseOpacity: Double = {
+            let z = thing.z ?? 0
+            let zAlpha = z < 0 ? max(0.24, 1.0 + 0.24 * z) : 1.0
+            return zAlpha * (isDimmed ? 0.42 : 1.0)
+        }()
+
+        ZStack(alignment: .topTrailing) {
+            contentForKind
+                .frame(width: cardWidth)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(EntityTheme.surface.opacity(isFocused ? 0.98 : 0.92))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            isFocused ? accent : (thing.state == .needs ? EntityTheme.amber : (thing.state == .working ? EntityTheme.cyan.opacity(0.75) : EntityTheme.hairline)),
+                            lineWidth: (isFocused || thing.state == .needs) ? 1.5 : 1
+                        )
+                )
+                .shadow(color: thing.state == .needs ? EntityTheme.amber.opacity(0.25) : (thing.state == .working ? EntityTheme.cyan.opacity(0.18) : .black.opacity(0.45)), radius: isFocused ? 16 : 8, y: 4)
+
+            if stackCount > 0 {
+                Text("+\(stackCount)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(EntityTheme.bg)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(EntityTheme.cyan))
+                    .offset(x: 6, y: -6)
+            }
+        }
+        .scaleEffect(baseScale)
+        .opacity(baseOpacity)
+        .animation(.spring(response: 0.22, dampingFraction: 0.84), value: thing.open)
+        .animation(.spring(response: 0.22, dampingFraction: 0.84), value: thing.z)
+        .animation(.spring(response: 0.22, dampingFraction: 0.84), value: isFocused)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(thing.label), \(thing.kind), \(thing.state.rawValue)")
+    }
+
+    private var cardWidth: CGFloat {
+        if thing.kind == "view" {
+            if let sz = thing.size, sz.count == 2 {
+                return CGFloat(min(320, max(190, sz[0])))
+            }
+            return isOpen ? 268 : 210
+        }
+        if isPutAway { return 120 }
+        return isOpen ? 228 : 172
+    }
+
+    @ViewBuilder
+    private var contentForKind: some View {
+        switch thing.kind.lowercased() {
+        case "person", "face":
+            personCard
+        case "message", "mail", "chat":
+            messageCard
+        case "code", "terminal":
+            codeCard
+        case "view":
+            sandboxedViewCard
+        case "variant":
+            variantCard
+        case "plan":
+            planCard
+        default:
+            genericNodeCard
+        }
+    }
+
+    private var headerStrip: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(accent)
+                .frame(width: 7, height: 7)
+            Image(systemName: sfSymbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(accent)
+            Text(thing.label)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(EntityTheme.ink)
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            stateGlyph
+        }
+    }
+
+    @ViewBuilder
+    private var stateGlyph: some View {
+        switch thing.state {
+        case .working:
+            Text("RUN")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundStyle(EntityTheme.cyan)
+        case .needs:
+            Text("NEEDS")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundStyle(EntityTheme.bg)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(Capsule().fill(EntityTheme.amber))
+        case .done:
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(EntityTheme.emerald)
+        case .idle:
+            EmptyView()
+        }
+    }
+
+    private var genericNodeCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerStrip
+            if thing.icon == "server" || thing.label.lowercased().contains("server") {
+                // Physical server LED bank
+                HStack(spacing: 4) {
+                    ForEach(0..<4, id: \.self) { i in
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(i == 0 ? accent : (thing.state == .working && i < 3 ? EntityTheme.cyan.opacity(0.6) : EntityTheme.hairline))
+                            .frame(width: i == 0 ? 18 : 8, height: 3)
+                    }
+                    Spacer()
+                    Text(thing.kind.uppercased())
+                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(EntityTheme.inkDim)
+                }
+            }
+            if let sub = thing.sub, !sub.isEmpty {
+                Text(sub)
+                    .font(.system(size: 11))
+                    .foregroundStyle(EntityTheme.inkMuted)
+                    .lineLimit(isOpen ? 4 : 1)
+            }
+            if isOpen, let body = thing.body, !body.isEmpty {
+                Divider().overlay(EntityTheme.hairline)
+                Text(body)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(EntityTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+    }
+
+    private var personCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(accent.opacity(0.18))
+                        .frame(width: 28, height: 28)
+                    Text(initials(for: thing.label))
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(accent)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(thing.label)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(EntityTheme.ink)
+                        .lineLimit(1)
+                    if let sub = thing.sub {
+                        Text(sub)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(EntityTheme.inkMuted)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 2)
+                stateGlyph
+            }
+            if isOpen || thing.state == .needs, let body = thing.body, !body.isEmpty {
+                Text("“\(body)”")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(EntityTheme.ink)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(EntityTheme.elevated))
+            }
+        }
+        .padding(10)
+    }
+
+    private var messageCard: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            headerStrip
+            let text = thing.body ?? thing.sub ?? thing.label
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(EntityTheme.ink)
+                .lineLimit(isOpen ? 8 : 2)
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(EntityTheme.elevated))
+        }
+        .padding(10)
+    }
+
+    private var codeCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerStrip
+            if let text = thing.body ?? thing.sub, !text.isEmpty {
+                Text(text)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(EntityTheme.cyan.opacity(0.9))
+                    .lineLimit(isOpen ? 8 : 2)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.55)))
+            }
+        }
+        .padding(10)
+    }
+
+    private var variantCard: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "square.split.2x1")
+                    .font(.system(size: 11))
+                    .foregroundStyle(accent)
+                Text(thing.label)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(EntityTheme.ink)
+                    .lineLimit(1)
+                Spacer()
+                stateGlyph
+            }
+            if let sub = thing.sub {
+                Text(sub)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(EntityTheme.inkMuted)
+                    .lineLimit(isOpen ? 4 : 2)
+            }
+        }
+        .padding(10)
+    }
+
+    private var planCard: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "ruler")
+                    .font(.system(size: 11))
+                    .foregroundStyle(EntityTheme.cyan)
+                Text(thing.label)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(EntityTheme.ink)
+                    .lineLimit(1)
+                Spacer()
+                stateGlyph
+            }
+            if let sub = thing.sub {
+                Text(sub)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(EntityTheme.inkMuted)
+                    .lineLimit(isOpen ? 6 : 2)
+            }
+        }
+        .padding(10)
+    }
+
+    /// Model-written HTML/SVG `view` rendered in a sandboxed WKWebView (CSP `default-src 'none'`, no network)
+    /// inside an 8pt grip frame so every gesture still works cleanly on the frame (`docs/interaction.md`).
+    private var sandboxedViewCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerStrip
+            let h: CGFloat = {
+                if let sz = thing.size, sz.count == 2 { return CGFloat(min(240, max(110, sz[1]))) }
+                return isOpen ? 180 : 120
+            }()
+            if let html = thing.body, !html.isEmpty {
+                SandboxedHTMLView(html: html)
+                    .frame(height: h)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(EntityTheme.hairline, lineWidth: 1))
+            }
+        }
+        .padding(8) // 8pt frame grip around the sandboxed view
+    }
+
+    private var sfSymbol: String {
+        switch (thing.icon ?? thing.kind).lowercased() {
+        case "server": return "server.rack"
+        case "calendar", "event": return "calendar"
+        case "video", "zoom", "meeting": return "video"
+        case "link", "web", "page": return "globe"
+        case "message", "mail", "chat": return "bubble.left.fill"
+        case "code", "terminal": return "terminal"
+        case "cloud": return "cloud"
+        case "photo", "image": return "photo"
+        case "note", "doc", "file", "pdf": return "doc.text"
+        case "clock": return "clock"
+        case "person", "face": return "person.fill"
+        case "view": return "sparkles.rectangle.stack"
+        default: return "cpu"
+        }
+    }
+
+    private func initials(for name: String) -> String {
+        let parts = name.split(separator: " ").prefix(2)
+        let s = parts.compactMap { $0.first.map(String.init) }.joined()
+        return s.isEmpty ? "?" : s.uppercased()
+    }
+}
+
+/// Sandboxed HTML renderer for `kind: "view"` things: strict CSP blocks all network & remote resources.
+private struct SandboxedHTMLView: View {
+    let html: String
+
+    private var wrappedHTML: String {
+        """
+        <!doctype html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
+        <style>html,body{margin:0;padding:6px;background:#090B0E;color:#E5EDF7;font-family:-apple-system,sans-serif;overflow:hidden;}</style>
+        </head><body>\(html)</body></html>
+        """
+    }
+
+    var body: some View {
+        #if os(iOS)
+        IOSWebView(html: wrappedHTML)
+        #else
+        // In macOS snapshot harness (headless), display a clean vector/markup summary frame.
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 10))
+                    .foregroundStyle(EntityTheme.cyan)
+                Text("SANDBOXED VIEW · NO NETWORK")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(EntityTheme.inkMuted)
+            }
+            Text(html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines))
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(EntityTheme.ink)
+                .lineLimit(5)
+            Spacer(minLength: 0)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.black.opacity(0.6))
+        #endif
+    }
+}
+
+#if os(iOS)
+private struct IOSWebView: UIViewRepresentable {
+    let html: String
+
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
+        wv.scrollView.isScrollEnabled = false
+        wv.loadHTMLString(html, baseURL: nil)
+        return wv
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        uiView.loadHTMLString(html, baseURL: nil)
+    }
+}
+#endif

@@ -2,7 +2,22 @@
 use crate::{classify, clip, run_cli, Engine, EngineError, Out, Run, Task};
 use entity_proto::LineType;
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn strip_claude_env(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("CLAUDE") { cmd.env_remove(k); }
+    }
+}
+
+fn strip_claude_env_async(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("CLAUDE") { cmd.env_remove(k); }
+    }
+}
 
 pub struct ClaudeCli { pub model: Option<String> }
 
@@ -12,6 +27,7 @@ impl Engine for ClaudeCli {
     fn run(&self, task: Task) -> Run {
         let (system, user) = task.prompt();
         let mut cmd = Command::new(std::env::var("ENTITY_CLAUDE").unwrap_or("claude".into()));
+        strip_claude_env_async(&mut cmd);
         cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"]);
         if let Some(m) = &self.model { cmd.args(["--model", m]); }
         if let Some(s) = &task.resume {
@@ -36,12 +52,40 @@ impl Engine for ClaudeCli {
 }
 
 /// `claude auth status` exits 0 only when logged in (subscription or token).
+/// Strips inherited `CLAUDE*` env vars (so running inside a Claude Code session does not hang
+/// or collide) and bounds the probe with a timeout.
 pub fn logged_in(bin: &str) -> Result<(), String> {
+    logged_in_timeout(bin, PROBE_TIMEOUT)
+}
+
+pub(crate) fn logged_in_timeout(bin: &str, timeout: Duration) -> Result<(), String> {
     use std::process::{Command, Stdio};
-    match Command::new(bin).args(["auth", "status"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
-        Ok(s) if s.success() => Ok(()),
-        Ok(_) => Err(format!("{bin} is not logged in (run: {bin} auth login)")),
-        Err(e) => Err(format!("{bin} not found: {e}")),
+    let mut cmd = Command::new(bin);
+    cmd.args(["auth", "status"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    strip_claude_env(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Err(format!("{bin} not found: {e}")),
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(_)) => return Err(format!("{bin} is not logged in (run: {bin} auth login)")),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{bin} auth status timed out after {:.1}s", timeout.as_secs_f64()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{bin} auth status failed: {e}"));
+            }
+        }
     }
 }
 
@@ -96,6 +140,38 @@ mod tests {
         assert!(logged_in("true").is_ok());
         assert!(logged_in("false").unwrap_err().contains("not logged in"));
         assert!(logged_in("/no/such/claude").unwrap_err().contains("not found"));
+    }
+
+    #[cfg(unix)]
+    fn temp_script(tag: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("entity-claude-{tag}-{}.sh", std::process::id()));
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logged_in_strips_claude_env_and_times_out() {
+        let env_check = temp_script("env", r#"if env | grep -q '^CLAUDE'; then exit 1; fi; exit 0"#);
+        let hang = temp_script("hang", "sleep 10");
+        let prev_code = std::env::var_os("CLAUDECODE");
+        let prev_ep = std::env::var_os("CLAUDE_CODE_ENTRYPOINT");
+        std::env::set_var("CLAUDECODE", "1");
+        std::env::set_var("CLAUDE_CODE_ENTRYPOINT", "cli");
+        let env_res = logged_in_timeout(env_check.to_str().unwrap(), Duration::from_secs(5));
+        match prev_code { Some(v) => std::env::set_var("CLAUDECODE", v), None => std::env::remove_var("CLAUDECODE") }
+        match prev_ep { Some(v) => std::env::set_var("CLAUDE_CODE_ENTRYPOINT", v), None => std::env::remove_var("CLAUDE_CODE_ENTRYPOINT") }
+        let _ = std::fs::remove_file(&env_check);
+        assert!(env_res.is_ok(), "CLAUDE* env vars leaked into probe: {env_res:?}");
+
+        let t0 = Instant::now();
+        let hang_res = logged_in_timeout(hang.to_str().unwrap(), Duration::from_millis(150));
+        let elapsed = t0.elapsed();
+        let _ = std::fs::remove_file(&hang);
+        assert!(hang_res.unwrap_err().contains("timed out"));
+        assert!(elapsed < Duration::from_secs(3), "probe did not time out promptly: {elapsed:?}");
     }
 
     #[test]

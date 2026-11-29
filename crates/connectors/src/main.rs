@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
   entity connect                          list connectors (connectors.json, or this machine's defaults) and their health
-  entity connect <name>… | --all [--watch]  run once (or keep running: live kinds every 60 s, exports every 6 h)
+  entity connect <name>… | --all | --live [--watch] [--no-mirror] [--origin <o>]
+      run once (or keep running: live kinds every 60 s, exports every 6 h); --live runs only live local connectors
   entity connect --kinds                  the kinds this build knows
   entity connect add <name> <kind> [path…] [--origin o] [--every s]   save an instance to connectors.json
   entity import <path> [--as <kind>] [--origin o] [--name n] [--land]
@@ -103,13 +104,16 @@ fn main() -> Result<()> {
         Some(_) => {
             let watch = flag(&mut args, "--watch");
             let all = flag(&mut args, "--all");
+            let live = flag(&mut args, "--live");
+            let no_mirror = flag(&mut args, "--no-mirror");
+            let origin = take(&mut args, "--origin");
             let known = specs(&cx)?;
-            let chosen: Vec<Spec> = if all { known } else {
-                args.iter().map(|n| known.iter().find(|s| &s.name == n).cloned()
-                    .or_else(|| conn::KINDS.iter().any(|(k, _)| k == n).then(|| Spec::new(n, n, &[], None)))
-                    .ok_or_else(|| anyhow::anyhow!("no connector named {n:?} (see `entity connect`)"))).collect::<Result<_>>()?
-            };
-            let built: Vec<(Spec, Box<dyn entity_connectors::Connector>)> = chosen.into_iter().map(|s| { let c = conn::build(&s, &cx.node)?; Ok((s, c)) }).collect::<Result<_>>()?;
+            let mut chosen = select_specs(known, &args, all, live, no_mirror, origin)?;
+            if chosen.is_empty() {
+                if live { eprintln!("entity-connect: no live connectors found on this machine"); return Ok(()); }
+                bail!("{USAGE}");
+            }
+            let built: Vec<(Spec, Box<dyn entity_connectors::Connector>)> = chosen.drain(..).map(|s| { let c = conn::build(&s, &cx.node)?; Ok((s, c)) }).collect::<Result<_>>()?;
             if !watch {
                 let mut bad = false;
                 for (_, c) in &built { let r = run_once(&cx, c.as_ref(), Backoff::default()); print(&r); bad |= r.health.state != "ok"; }
@@ -132,4 +136,39 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn select_specs(known: Vec<Spec>, names: &[String], all: bool, live: bool, no_mirror: bool, origin: Option<String>) -> Result<Vec<Spec>> {
+    let mut chosen: Vec<Spec> = if live {
+        let from_known: Vec<Spec> = known.into_iter().filter(|s| s.live()).collect();
+        if from_known.is_empty() { conn::defaults() } else { from_known }
+    } else if all {
+        known
+    } else {
+        names.iter().map(|n| known.iter().find(|s| &s.name == n).cloned()
+            .or_else(|| conn::KINDS.iter().any(|(k, _)| k == n).then(|| Spec::new(n, n, &[], None)))
+            .ok_or_else(|| anyhow::anyhow!("no connector named {n:?} (see `entity connect`)"))).collect::<Result<_>>()?
+    };
+    for s in &mut chosen {
+        if no_mirror { s.mirror = Some(false); }
+        if let Some(o) = &origin { s.origin = Some(o.clone()); }
+    }
+    Ok(chosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_filters_and_applies_overrides() {
+        let known = vec![
+            Spec::new("takeout-1", "takeout", &[], None),
+            Spec::new("claude-code", "claude-code", &[], None),
+            Spec::new("chrome", "chrome", &[], None),
+        ];
+        let got = select_specs(known, &[], false, true, true, Some("mac".into())).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|s| s.live() && s.mirror == Some(false) && s.origin.as_deref() == Some("mac")));
+    }
 }

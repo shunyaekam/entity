@@ -10,12 +10,13 @@ StartLimitIntervalSec=0
 [Service]
 Environment=ENTITY_DATA=%h/.entity
 Environment=ENTITY_CLAUDE=%h/.local/bin/claude
-Environment=PATH=%h/.local/bin:%h/entity-dev/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=%h/.nvm/versions/node/v26.7.0/bin:%h/.local/bin:%h/entity-dev/bin:/usr/local/bin:/usr/bin:/bin
 # Bridge stays on 127.0.0.1:7878 (reach it with an ssh tunnel). Depth from ~/.entity/index.sqlite.
+# Agent sessions watcher is on by default (codex/gemini on PATH via nvm node v26.7.0).
 # Senses off until the owner switches one on; --wire so paired nodes sync event logs.
 # --no-mind: one mind per body, and it is on the Mac. To move the mind here later: log in
-# (`~/.local/bin/claude auth login`), drop --no-mind, stop `entity run` on the Mac, then
-# `systemctl --user daemon-reload && systemctl --user restart entity`.
+# (`~/.local/bin/claude auth login` or set ENTITY_MIND_MODEL=codex), drop --no-mind, stop
+# `entity run` on the Mac, then `systemctl --user daemon-reload && systemctl --user restart entity`.
 ExecStart=%h/entity-dev/bin/entity run --no-senses --no-mind --wire
 Restart=on-failure
 RestartSec=10

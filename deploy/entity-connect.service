@@ -1,0 +1,16 @@
+# entity connectors on backdesk: incremental pass over all configured connectors.
+# Triggered every 15 minutes by entity-connect.timer at low CPU and I/O priority.
+# Install: deploy/backdesk.sh
+# Logs: journalctl --user -u entity-connect -f
+[Unit]
+Description=entity connectors (incremental pass)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=ENTITY_DATA=%h/.entity
+Environment=ENTITY_IN=%h/.entity/in
+Environment=PATH=%h/.nvm/versions/node/v26.7.0/bin:%h/.local/bin:%h/entity-dev/bin:/usr/local/bin:/usr/bin:/bin
+Nice=15
+IOSchedulingClass=idle
+ExecStart=%h/entity-dev/bin/entity connect --all

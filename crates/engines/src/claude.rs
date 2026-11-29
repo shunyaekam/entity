@@ -28,6 +28,18 @@ impl Engine for ClaudeCli {
         let parse_name = name.clone();
         run_cli(name, cmd, Some(user), task, move |l| parse(&parse_name, l))
     }
+
+    fn ready(&self) -> Result<(), String> { logged_in(&std::env::var("ENTITY_CLAUDE").unwrap_or("claude".into())) }
+}
+
+/// `claude auth status` exits 0 only when logged in (subscription or token).
+pub fn logged_in(bin: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    match Command::new(bin).args(["auth", "status"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(_) => Err(format!("{bin} is not logged in (run: {bin} auth login)")),
+        Err(e) => Err(format!("{bin} not found: {e}")),
+    }
 }
 
 fn clip(v: &Value, n: usize) -> Value {
@@ -81,6 +93,13 @@ mod tests {
             Out::Session(s) => format!("session:{s}"),
             Out::Err(e) => format!("err:{e}"),
         }).collect()
+    }
+
+    #[test]
+    fn logged_in_is_the_exit_code() {
+        assert!(logged_in("true").is_ok());
+        assert!(logged_in("false").unwrap_err().contains("not logged in"));
+        assert!(logged_in("/no/such/claude").unwrap_err().contains("not found"));
     }
 
     #[test]

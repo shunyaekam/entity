@@ -90,6 +90,8 @@ pub trait Engine: Send + Sync {
     /// Short name written into transcripts, e.g. "claude:haiku".
     fn name(&self) -> String;
     fn run(&self, task: Task) -> Run;
+    /// Can this engine think now (installed, logged in)? `Err` says why not. Default: yes.
+    fn ready(&self) -> Result<(), String> { Ok(()) }
 }
 
 /// Pick an engine by model name: "codex[:m]", "gemini[:m]", "claude", a claude model ("haiku", "sonnet", "opus"),

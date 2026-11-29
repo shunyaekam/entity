@@ -21,7 +21,7 @@ _Last updated: 2026-11-29 (face v1.5 native, branch `part/face-swift`), 105 Rust
 | senses | **built**: Telegram (+ `entity setup telegram`, allow list required), iMessage (opt-in), mail (IMAP IDLE), WhatsApp sidecar (Go, whatsmeow; built, never paired). Started and restarted by `entity run`. Mock-tested; Telegram flow also run with a real `claude -p` mind against a mock Bot API | `crates/senses`, `senses/whatsapp` |
 | hands | **partial**: shell, message.out (Telegram/iMessage/WhatsApp via sidecar), open; the mind runs them with `{"hand":…}`, outward ones only on the owner's choice. No browser/GUI/Android hands | `crates/hands` |
 | presence | **partial**: ntfy push only (`entity run` pushes when a thing starts needing you, if `secrets/ntfy` exists). No Live Activities/CallKit/FCM | `crates/presence` |
-| face | **built v1.5** (native, Mac, branch `part/face-swift`): Swift + FluidAudio on the ANE, echo-cancelled mic, Smart Turn v3.2, Parakeet v3, Kokoro ANE v3, barge-in + `{"hush"}`, Foundation Models talker ack; default face of `entity run --voice` when built. **v1 prototype** (Python: Silero + Parakeet + Kokoro) kept as fallback | `apps/face-swift/`, `face/`, `docs/face.md` |
+| face | **built v1.5** (native, Mac, merged 2026-11-29): Swift + FluidAudio on the ANE, echo-cancelled mic, Smart Turn v3.2, Parakeet v3, Kokoro ANE v3, barge-in + `{"hush"}`, Foundation Models talker ack; default face of `entity run --voice` when built. **v1 prototype** (Python: Silero + Parakeet + Kokoro) kept as fallback | `apps/face-swift/`, `face/`, `docs/face.md` |
 | sync (CRDT) | **not built** — de facto "one writer per append-only file" + gossip log replication | — |
 | sleep / consolidation / you.md generation / time pyramid | **not built** (mind reads `you.md` if present) | — |
 | guard (snapshots, age secrets, standing rules) | **not built** (secrets are plain files in `<data>/secrets/`) | — |
@@ -31,7 +31,6 @@ _Last updated: 2026-11-29 (face v1.5 native, branch `part/face-swift`), 105 Rust
 | browser surface / Chrome extension | **not built** | — |
 | backup | **manual, running** (2026-11-29): delta mirror of backdesk home onto drive A (done, verified); drive B = living additive backup (`~/.entity/backup/backup-b.sh`). No automated snapshots (restic) yet | backdesk `~/.entity/backup/` (not in repo) |
 | scene model (distilled small model for scenes) | **WIP** on branch `part/scene-model`: dataset generator (76 examples), `scene-check`, draft server, `entity run --draft`; training waits on the owner's Colab sign-in | branch only |
-| face v1.5 (Swift, FluidAudio) | **WIP** on branch `part/face-swift`; `entity run` prefers the native face | branch only |
 | agent sessions as things (Claude Code/Codex/Gemini log import, live sync) | **not built** — top of the next round | — |
 | **backdesk 24/7 run** | **running** (2026-11-29): user unit `entity` (`entity run --no-senses --wire`, linger, restart on failure, journal); bridge on 127.0.0.1:7878, reached from the Mac by ssh tunnel; depth from the local index; wire serving (not paired yet). `claude` 2.1.332 installed natively, **not logged in**: the mind waits (`Engine::ready`) until the owner runs `claude auth login` there | `deploy/`, architecture §4.1 |
 

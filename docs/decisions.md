@@ -170,3 +170,11 @@ Every design decision, in order, with the reason and what was rejected. **Add ne
 | **`--no-mind` flag (`ENTITY_MIND=off`)** instead of leaving backdesk's mind waiting for a login. | A node that will not think should say so, not poll `claude auth status` forever and log `mind.failed`. One-step switch later: log in on backdesk, drop `--no-mind` there, add it on the Mac. |
 | **The mind catches up:** the wire relay keeps where it stopped reading each other node's log (`<data>/wire/relayed.json`) and relays what synced in while it was off; a log new to the node still has its history skipped. The mind subscribes to the bus before the body starts. | Events produced on backdesk while the Mac sleeps must be handled when it wakes, not dropped (the old relay skipped everything present at start). Rejected: a separate "handled" marker per event (the byte offset per log is enough and is one small file). |
 | Optional launchd agent on the Mac (`deploy/mac-agent.sh enable`), **off by default**. | Convenience; the owner decides whether the mind starts at login. |
+
+## 2026-11-29 (evening): stop mockups, v1 = live on it
+
+| Decision | Why |
+|---|---|
+| No more UI mockups/demos; the interface is one swappable component, built for real inside the app later | Owner: mockups felt like "building a toy", overheated the Mac, took too long; only the "surfacing" moment of mockup 7 (Ravi) landed. Future review surfaces are 3D/diagram/project views of the real thing, not chat |
+| v1 order: connectors + repository of self → agent sessions as things → engines (Codex/Gemini live, limit handoff) → phone node → voice end-to-end → compute in real use → guard | Owner wants to onboard ASAP onto industrial-grade software; each component starts with a pareto-frontier research pass over X, Reddit, GitHub, HN |
+| Heavy jobs (training, builds) never on the laptop; backdesk or Colab | Scene-model training overheated the Mac; paused |

@@ -1,0 +1,631 @@
+{
+ "when": "2026-11-29T06:56:22.719Z",
+ "browser": "Chrome/158.0.8127.88",
+ "viewport": [
+  1280,
+  800
+ ],
+ "gestures": [
+  {
+   "gesture": "tap",
+   "id": "ravi",
+   "input_to_applied_ms": 0.8,
+   "input_to_drawn_ms": 4.1,
+   "frames": 1
+  },
+  {
+   "gesture": "hold",
+   "id": "notes",
+   "input_to_applied_ms": 0.2,
+   "input_to_drawn_ms": 1,
+   "frames": 1
+  },
+  {
+   "gesture": "hold",
+   "id": "notes",
+   "input_to_applied_ms": 0.2,
+   "input_to_drawn_ms": 0.6,
+   "frames": 1
+  },
+  {
+   "gesture": "drag",
+   "id": "ridge",
+   "input_to_applied_ms": 0.4,
+   "input_to_drawn_ms": 5.9,
+   "frames": 1
+  },
+  {
+   "gesture": "throw",
+   "id": "notes",
+   "input_to_applied_ms": 0.5,
+   "input_to_drawn_ms": 7.1,
+   "frames": 1
+  },
+  {
+   "gesture": "stack",
+   "id": "bill",
+   "input_to_applied_ms": 0.4,
+   "input_to_drawn_ms": 7,
+   "frames": 1
+  },
+  {
+   "gesture": "pull-apart",
+   "id": "bill",
+   "input_to_applied_ms": 0.4,
+   "input_to_drawn_ms": 6.5,
+   "frames": 1
+  },
+  {
+   "gesture": "spread",
+   "id": "ridge",
+   "input_to_applied_ms": 0.1,
+   "input_to_drawn_ms": 0.5,
+   "frames": 1
+  },
+  {
+   "gesture": "pinch",
+   "id": "bill",
+   "input_to_applied_ms": 0.4,
+   "input_to_drawn_ms": 0.8,
+   "frames": 1
+  },
+  {
+   "gesture": "flick-away",
+   "id": "bill",
+   "input_to_applied_ms": 0.2,
+   "input_to_drawn_ms": 11.5,
+   "frames": 1
+  },
+  {
+   "gesture": "undo",
+   "id": "bill",
+   "input_to_applied_ms": 0.4,
+   "input_to_drawn_ms": 14.1,
+   "frames": 1
+  },
+  {
+   "gesture": "undo",
+   "id": "bill",
+   "input_to_applied_ms": 0.2,
+   "input_to_drawn_ms": 11,
+   "frames": 1
+  },
+  {
+   "gesture": "undo",
+   "id": "ridge",
+   "input_to_applied_ms": 0.3,
+   "input_to_drawn_ms": 8.5,
+   "frames": 1
+  },
+  {
+   "gesture": "tap",
+   "id": "sleep",
+   "input_to_applied_ms": 0.3,
+   "input_to_drawn_ms": 9,
+   "frames": 1
+  },
+  {
+   "gesture": "drag",
+   "id": "sleep",
+   "input_to_applied_ms": 0.2,
+   "input_to_drawn_ms": 6.2,
+   "frames": 1
+  }
+ ],
+ "drag_moves": {
+  "n": 88,
+  "median_ms": 7.1
+ },
+ "input_to_drawn_ms": {
+  "median": 6.5,
+  "p90": 11.5,
+  "max": 14.1
+ },
+ "all_in_first_frame": true,
+ "rAF_fps": 60.5,
+ "steps": [
+  {
+   "name": "tap",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill"
+    },
+    {
+     "id": "ridge"
+    },
+    {
+     "id": "notes"
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "hold",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill"
+    },
+    {
+     "id": "ridge"
+    },
+    {
+     "id": "notes"
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": "notes"
+    }
+   ]
+  },
+  {
+   "name": "hold again",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill"
+    },
+    {
+     "id": "ridge"
+    },
+    {
+     "id": "notes"
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "drag",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill"
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ]
+    },
+    {
+     "id": "notes"
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "throw",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill"
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ]
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "stack",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "on": "ridge"
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ]
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "pull-apart",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "at": [
+      0.37,
+      0.532
+     ]
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ]
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "spread",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "at": [
+      0.37,
+      0.532
+     ]
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ],
+     "z": 2
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "pinch",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "at": [
+      0.37,
+      0.532
+     ],
+     "z": -2
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ],
+     "z": 2
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "flick-away",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "at": [
+      0.994,
+      0.5
+     ],
+     "z": -3
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ],
+     "z": 2
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "undo",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "at": [
+      0.37,
+      0.532
+     ],
+     "z": -2
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ],
+     "z": 2
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "undo",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "at": [
+      0.37,
+      0.532
+     ]
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ],
+     "z": 2
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "undo",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "at": [
+      0.37,
+      0.532
+     ]
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ]
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep"
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "view tap",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "at": [
+      0.37,
+      0.532
+     ]
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ]
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep",
+     "open": true
+    },
+    {
+     "focus": null
+    }
+   ]
+  },
+  {
+   "name": "view grip",
+   "scene": [
+    {
+     "id": "ravi",
+     "open": true
+    },
+    {
+     "id": "bill",
+     "at": [
+      0.37,
+      0.532
+     ]
+    },
+    {
+     "id": "ridge",
+     "at": [
+      0.203,
+      0.7
+     ]
+    },
+    {
+     "id": "notes",
+     "at": [
+      0.95,
+      0.471
+     ]
+    },
+    {
+     "id": "sleep",
+     "open": true,
+     "at": [
+      0.25,
+      0.53
+     ]
+    },
+    {
+     "focus": null
+    }
+   ]
+  }
+ ]
+}

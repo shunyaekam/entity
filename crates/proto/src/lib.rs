@@ -158,11 +158,24 @@ pub struct SceneThing {
     /// Optional size hint in CSS px, [width, height]. Used by `view` things; the canvas clamps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<(u32, u32)>,
+    /// Hand fields (docs/interaction.md): how the owner's hand left the thing. Presentational only.
+    /// `open`: its own content is showing (peek).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<bool>,
+    /// Where it was put, as fractions of the screen [x, y] (0..1). `[]` in a patch = back to its own spot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Vec<f64>>,
+    /// How near it is: 0 normal, + nearer, - farther; -3 = put away (never deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<f64>,
+    /// The id of the thing it is stacked on. `""` in a patch = not stacked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
 }
 
 impl SceneThing {
     pub fn new(id: &str, label: &str, kind: &str, state: ThingState) -> Self {
-        Self { id: id.into(), label: label.into(), sub: None, state, kind: kind.into(), icon: None, body: None, size: None }
+        Self { id: id.into(), label: label.into(), sub: None, state, kind: kind.into(), icon: None, body: None, size: None, open: None, at: None, z: None, on: None }
     }
 }
 
@@ -184,6 +197,19 @@ pub struct ThingPatch {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<(u32, u32)>,
+    /// Hand fields (docs/interaction.md): how the owner's hand left the thing. Presentational only.
+    /// `open`: its own content is showing (peek).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<bool>,
+    /// Where it was put, as fractions of the screen [x, y] (0..1). `[]` in a patch = back to its own spot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Vec<f64>>,
+    /// How near it is: 0 normal, + nearer, - farther; -3 = put away (never deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<f64>,
+    /// The id of the thing it is stacked on. `""` in a patch = not stacked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
 }
 
 /// A small update to the current Scene (`scene.patch` event / `{"patch":…}` message): only what
@@ -195,6 +221,22 @@ pub struct ScenePatch {
     pub caption: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub things: Vec<ThingPatch>,
+    /// The thing the eye is on (hand field); `""` clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+}
+
+impl ScenePatch {
+    /// Only the hand fields (open, at, z, on, focus) of things already in `scene`: what a gesture may
+    /// change. Everything else (caption, label, state, body, new things) is dropped.
+    pub fn hand_only(&self, scene: &Scene) -> ScenePatch {
+        let known = |id: &str| scene.things.iter().any(|t| t.id == id);
+        let things = self.things.iter().filter(|t| known(&t.id)).map(|t| ThingPatch {
+            id: t.id.clone(), open: t.open, at: t.at.clone(), z: t.z, on: t.on.clone(), ..Default::default()
+        }).filter(|t| t.open.is_some() || t.at.is_some() || t.z.is_some() || t.on.is_some()).collect();
+        let focus = self.focus.clone().filter(|f| f.is_empty() || known(f));
+        ScenePatch { caption: None, things, focus }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -250,6 +292,18 @@ pub struct Scene {
     pub edges: Vec<(String, String)>,
     #[serde(default)]
     pub choices: Vec<Choice>,
+    /// The thing the eye is on (hand field, docs/interaction.md); the rest recede.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+}
+
+/// Cleared hand values are stored as absent, so "closed", "back in its spot", "normal distance"
+/// and "not stacked" all look the same as never touched.
+fn tidy_hand(t: &mut SceneThing) {
+    if t.open == Some(false) { t.open = None; }
+    if t.at.as_ref().is_some_and(|a| a.len() != 2) { t.at = None; }
+    if t.z == Some(0.0) { t.z = None; }
+    if t.on.as_deref() == Some("") || t.on.as_deref() == Some(t.id.as_str()) { t.on = None; }
 }
 
 impl Scene {
@@ -271,7 +325,34 @@ impl Scene {
             if let Some(v) = &tp.icon { t.icon = Some(v.clone()); }
             if let Some(v) = &tp.body { t.body = Some(v.clone()); }
             if let Some(v) = tp.size { t.size = Some(v); }
+            if let Some(v) = tp.open { t.open = Some(v); }
+            if let Some(v) = &tp.at { t.at = Some(v.clone()); }
+            if let Some(v) = tp.z { t.z = Some(v); }
+            if let Some(v) = &tp.on { t.on = Some(v.clone()); }
+            tidy_hand(t);
         }
+        if let Some(f) = &p.focus { self.focus = Some(f.clone()); }
+        self.tidy_focus();
+    }
+
+    fn tidy_focus(&mut self) {
+        if let Some(f) = &self.focus { if f.is_empty() || !self.things.iter().any(|t| &t.id == f) { self.focus = None; } }
+    }
+
+    /// Mind wins, field by field: hand fields this (new) scene leaves out are kept from `prev` for
+    /// things that are still here; the ones it sets win. Same rule as `keepHand` in apps/shell/src/touch.js.
+    pub fn keep_hand(&mut self, prev: &Scene) {
+        for t in &mut self.things {
+            if let Some(o) = prev.things.iter().find(|o| o.id == t.id) {
+                if t.open.is_none() { t.open = o.open; }
+                if t.at.is_none() { t.at = o.at.clone(); }
+                if t.z.is_none() { t.z = o.z; }
+                if t.on.is_none() { t.on = o.on.clone(); }
+            }
+            tidy_hand(t);
+        }
+        if self.focus.is_none() { self.focus = prev.focus.clone(); }
+        self.tidy_focus();
     }
 }
 
@@ -319,5 +400,35 @@ mod tests {
         assert_eq!(s.things.len(), 3);
         assert_eq!(s.things[2].kind, "view");
         assert_eq!(serde_json::to_string(&ScenePatch::default()).unwrap(), "{}");
+    }
+    #[test]
+    fn hand_fields_apply_undo_and_keep() {
+        let s0: Scene = serde_json::from_str(r#"{"things":[{"id":"a","label":"A","kind":"note"},{"id":"b","label":"B","kind":"photo"}]}"#).unwrap();
+        assert!(!serde_json::to_string(&s0).unwrap().contains("focus"), "old scenes serialize as before");
+        // a gesture's patch and its inverse (as touch.js writes them) bring the scene back exactly
+        let p: ScenePatch = serde_json::from_str(r#"{"focus":"a","things":[{"id":"a","open":true,"at":[0.2,0.7]},{"id":"b","on":"a","z":-3}]}"#).unwrap();
+        let inv: ScenePatch = serde_json::from_str(r#"{"focus":"","things":[{"id":"a","open":false,"at":[]},{"id":"b","on":"","z":0}]}"#).unwrap();
+        let mut s = s0.clone();
+        s.apply(&p);
+        assert_eq!(s.focus.as_deref(), Some("a"));
+        assert_eq!(s.things[0].at, Some(vec![0.2, 0.7]));
+        assert_eq!(s.things[1].on.as_deref(), Some("a"));
+        s.apply(&inv);
+        assert_eq!(s, s0);
+        // hand_only drops everything a gesture may not touch
+        let bad: ScenePatch = serde_json::from_str(r#"{"caption":"x","focus":"ghost","things":[{"id":"a","state":"done","label":"Z","open":true},{"id":"ghost","label":"G","kind":"note","open":true},{"id":"b","body":"x"}]}"#).unwrap();
+        let h = bad.hand_only(&s0);
+        assert_eq!(serde_json::to_string(&h).unwrap(), r#"{"things":[{"id":"a","open":true}]}"#);
+        // mind wins field by field
+        let mut local = s0.clone();
+        local.apply(&p);
+        let mut next: Scene = serde_json::from_str(r#"{"caption":"Done.","things":[{"id":"a","label":"A","kind":"note","open":false},{"id":"c","label":"C","kind":"note"}]}"#).unwrap();
+        next.keep_hand(&local);
+        assert_eq!(next.things[0].open, None, "the mind closed it");
+        assert_eq!(next.things[0].at, Some(vec![0.2, 0.7]), "where the owner put it stays");
+        assert_eq!(next.focus.as_deref(), Some("a"));
+        let mut gone: Scene = serde_json::from_str(r#"{"things":[{"id":"c","label":"C","kind":"note"}]}"#).unwrap();
+        gone.keep_hand(&local);
+        assert_eq!(gone.focus, None, "no focus on a thing that left");
     }
 }

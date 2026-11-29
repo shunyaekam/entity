@@ -16,7 +16,7 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 
 | Kind | From |
 |---|---|
-| `you.said`, `you.chose`, `you.touched` | the user (shell, CLI, voice) |
+| `you.said`, `you.chose`, `you.touched` | the user (shell, CLI, voice); `you.touched` carries `thing`, `label` and, from a gesture, `gesture`, the hand `patch` already applied on screen, and `quiet` (true = logged, no model call). See [interaction.md](interaction.md) |
 | `mind.said`, `scene.set`, `scene.patch`, `mind.failed` | mind (`scene.set` carries a whole Scene, `scene.patch` a ScenePatch) |
 | `depth.set` | whoever knows the depth view (carries a Depth) |
 | `agent.spawned`, `agent.done` | kernel (`agent.done` carries `ok` and `limited`) |
@@ -88,6 +88,19 @@ Sent as a `scene.patch` event (and `{"patch":…}` to the shell). Only what chan
 - Each entry in `things` names a thing by `id` and carries any of `label`, `sub`, `state`, `kind`, `icon`, `body`, `size`.
 - An unknown id is added if it has a `label` and a `kind`, and ignored otherwise.
 - A mind that restarts replays the patches after the last `scene.set`. `Scene::apply` in proto is the one merge; the shell and `replay.mjs` do the same.
+
+### Hand fields (2026-11-29): how the owner's hand left things
+
+Presentational only, written by the shell's touch kernel in the frame a gesture happens ([interaction.md](interaction.md)); the mind may set them too. All optional and additive.
+
+```json
+{"focus":"ravi","things":[{"id":"ravi","open":true},{"id":"ridge","at":[0.2,0.7]},{"id":"bill","on":"ridge"},{"id":"notes","z":-3}]}
+```
+
+- On a thing (in a Scene and in a ThingPatch): `open` (its content is showing), `at` ([x, y] fractions of the screen), `z` (distance: 0 normal, + nearer, − farther, −3 = put away), `on` (id of the thing it is stacked on). On the Scene and in a ScenePatch: `focus` (the thing the eye is on).
+- Cleared by `false`, `[]`, `0`, `""` and `"focus": ""`; cleared values are stored as absent, so every gesture's inverse is exact.
+- A gesture's patch carries only these fields for things already on screen (`ScenePatch::hand_only`); it can never change what a thing is or pick a choice.
+- Mind wins field by field: a new `scene.set` keeps the hand fields it leaves out (for things still there), and its own values win (`Scene::keep_hand`; `keepHand` in the shell).
 
 ### Depth: what lies behind the blank screen
 

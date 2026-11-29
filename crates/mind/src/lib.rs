@@ -53,6 +53,8 @@ pub fn parse_actions(text: &str) -> Vec<Action> {
 pub fn wakes(ev: &Event) -> bool {
     if ev.source == "mind" || ev.kind == "agent.spawned" || ev.kind.ends_with(".tick") || ev.kind.ends_with(".set") { return false; }
     if let Some(w) = wake::hands_rule(ev) { return w; }
+    // a quiet gesture (drag, throw, pinch, undo…) is logged and shown, but is not worth a model call
+    if ev.kind == "you.touched" && ev.body["quiet"] == true { return false; }
     !(ev.kind == "you.said" && ev.body["text"].as_str().is_none_or(|t| t.trim().is_empty()))
 }
 
@@ -110,6 +112,7 @@ impl Mind {
         let mut scene: Scene = last.and_then(|i| serde_json::from_value(evs[i].body.clone()).ok()).unwrap_or_default();
         for e in &evs[last.map_or(0, |i| i + 1)..] {
             if e.kind == "scene.patch" { if let Ok(p) = serde_json::from_value::<ScenePatch>(e.body.clone()) { scene.apply(&p); } }
+            if e.kind == "you.touched" { if let Ok(p) = serde_json::from_value::<ScenePatch>(e.body["patch"].clone()) { scene.apply(&p.hand_only(&scene)); } }
         }
         for t in &mut scene.things { if t.state == ThingState::Working { t.state = ThingState::Idle; } }
         if scene.status.is_some() { scene.status = auto_status(&scene); }
@@ -117,6 +120,16 @@ impl Mind {
     }
 
     pub fn scene(&self) -> Scene { self.scene.lock().unwrap().clone() }
+
+    /// A gesture's hand patch (already on the owner's screen) goes into the mind's scene too, so its
+    /// context matches what is shown. No event is emitted: the `you.touched` event is the log.
+    pub fn hand(&self, ev: &Event) {
+        if ev.kind != "you.touched" { return; }
+        let Ok(p) = serde_json::from_value::<ScenePatch>(ev.body["patch"].clone()) else { return };
+        let mut s = self.scene.lock().unwrap();
+        let h = p.hand_only(&s);
+        s.apply(&h);
+    }
 
     /// Show a scene. `working` is the truth: a thing is working exactly while an agent runs for it.
     /// With no status given, one is derived from the states, so it appears only while something is active.
@@ -129,6 +142,8 @@ impl Mind {
             }
         }
         if s.status.as_deref().is_none_or(|x| x.trim().is_empty()) { s.status = auto_status(&s); }
+        // mind wins field by field: hand fields it leaves out stay as the owner left them
+        s.keep_hand(&self.scene.lock().unwrap());
         let body = serde_json::to_value(&s)?;
         *self.scene.lock().unwrap() = s;
         self.k.emit(self.k.event("mind", "scene.set", body))

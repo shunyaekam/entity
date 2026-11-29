@@ -177,6 +177,36 @@ async fn bridge_maps_shell_messages() {
     assert_eq!(idle_mind(&k).scene().choices[0].label, "Build it");
 }
 
+#[test]
+fn gestures_reach_the_mind_with_their_hand_patch() {
+    let d = tempfile::tempdir().unwrap();
+    let k = Kernel::open(d.path(), "n1").unwrap();
+    let mind = idle_mind(&k);
+    mind.act(Action::Scene(serde_json::from_value(json!({"caption":"Two things.","things":[{"id":"ravi","label":"Ravi","kind":"person","state":"needs"},{"id":"bill","label":"Bill","kind":"mail"}]})).unwrap()), "mind");
+    // a tap: logged with its patch, wakes the mind, and the mind's scene takes the patch
+    let tap = bridge::inbound(&mind, &json!({"touch":{"thing":"ravi","gesture":"tap","patch":{"things":[{"id":"ravi","open":true,"state":"done","label":"X"}],"caption":"hijack"}}})).unwrap();
+    assert_eq!(tap.body["gesture"], "tap");
+    assert_eq!(tap.body["patch"], json!({"things":[{"id":"ravi","open":true}]}), "only hand fields survive");
+    assert!(wakes(&tap));
+    mind.hand(&tap);
+    k.emit(tap).unwrap();
+    assert_eq!(mind.scene().things[0].open, Some(true));
+    assert_eq!(mind.scene().things[0].state, ThingState::Needs, "a gesture never changes what a thing is");
+    // a drag is quiet: shown and logged, no model call
+    let drag = bridge::inbound(&mind, &json!({"touch":{"thing":"bill","gesture":"drag","quiet":true,"patch":{"things":[{"id":"bill","at":[0.2,0.8]}]}}})).unwrap();
+    assert!(!wakes(&drag));
+    mind.hand(&drag);
+    k.emit(drag).unwrap();
+    // the mind's next scene leaves the hand fields out: they stay (mind wins only where it sets them)
+    mind.act(Action::Scene(serde_json::from_value(json!({"caption":"Building it.","things":[{"id":"ravi","label":"Ravi","kind":"person","open":false},{"id":"bill","label":"Bill","kind":"mail"}]})).unwrap()), "mind");
+    let s = mind.scene();
+    assert_eq!((s.things[0].open, s.things[1].at.clone()), (None, Some(vec![0.2, 0.8])));
+    // a restarted mind replays the hand patches after the last scene
+    let drag2 = bridge::inbound(&mind, &json!({"touch":{"thing":"bill","gesture":"throw","quiet":true,"patch":{"things":[{"id":"bill","z":-3.0}]}}})).unwrap();
+    k.emit(drag2).unwrap();
+    assert_eq!(idle_mind(&k).scene().things[1].z, Some(-3.0));
+}
+
 #[tokio::test]
 async fn view_patch_updates_scene_and_survives_restart() {
     let d = tmp("view");

@@ -118,7 +118,14 @@ plan (those have their kinds). At most one view on screen.
 ## Events
 
 - you.said: the user typed or spoke. you.chose: they picked a choice (id, label) from <scene>.
-  you.touched: they tapped a thing ("point" = the breathing point on the blank screen).
+  you.touched: they touched a thing ("point" = the breathing point on the blank screen).
+  "gesture" says how (tap, hold, flick-away, stack; see docs/interaction.md) and "patch" is what
+  their hand already did on screen, instantly (open = peeking at its content, focus = looking at
+  it, z -3 = put away, on = stacked on another thing, at = moved). Don't redo it; react to what it
+  means: a tap on a person = they read the message; flick-away on a proposal = probably "not now"
+  (ask or let it rest, never decline outward without a choice); stack = these belong together.
+  Hand fields you leave out of a new scene stay as the owner left them; set them to change them
+  (open false, z 0, at [], on "", "focus": "" clear them).
 - agent.done: a worker finished (ok, result). Never claim work is done before its agent.done
   arrives. When the last one is done, tell the user the outcome in one line, show the finished
   diagram with a short caption, and update now.md.

@@ -3,10 +3,11 @@
 //! Out: every event as `{"event":…}`, every `scene.set` also as `{"scene":…}`, every `scene.patch` as `{"patch":…}`, every `depth.set`
 //! as `{"depth":…}`, every transcript line as `{"transcript":…}`. On connect: the current scene,
 //! the last depth, and recent history for the debug layer.
-//! In: `{"said":"…"}` → `you.said`, `{"choice":{"id"}}` → `you.chose`, `{"touch":{"thing"}}` → `you.touched`.
+//! In: `{"said":"…"}` → `you.said`, `{"choice":{"id"}}` → `you.chose`, `{"touch":{"thing","gesture"?,"patch"?,"quiet"?}}` → `you.touched`
+//! (the patch is the hand patch the shell already applied; the mind's scene takes it too).
 use crate::Mind;
 use entity_kernel::read_jsonl;
-use entity_proto::{Event, Scene, TranscriptLine};
+use entity_proto::{Event, Scene, ScenePatch, TranscriptLine};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -60,7 +61,17 @@ pub fn inbound(mind: &Mind, m: &Value) -> Option<Event> {
         return Some(k.event("shell", "you.chose", json!({"id": id, "label": label(id, &mind.scene())})));
     }
     if let Some(id) = m["touch"]["thing"].as_str() {
-        return Some(k.event("shell", "you.touched", json!({"thing": id, "label": label(id, &mind.scene())})));
+        // A gesture from the shell's touch kernel also carries the hand patch it already applied on
+        // screen (docs/interaction.md). Only hand fields of known things are kept.
+        let scene = mind.scene();
+        let mut body = json!({"thing": id, "label": label(id, &scene)});
+        if let Some(g) = m["touch"]["gesture"].as_str() { body["gesture"] = g.into(); }
+        if m["touch"]["quiet"] == true { body["quiet"] = true.into(); }
+        if let Ok(p) = serde_json::from_value::<ScenePatch>(m["touch"]["patch"].clone()) {
+            let h = p.hand_only(&scene);
+            if h != ScenePatch::default() { body["patch"] = serde_json::to_value(&h).unwrap_or_default(); }
+        }
+        return Some(k.event("shell", "you.touched", body));
     }
     None
 }
@@ -145,7 +156,7 @@ async fn client(mind: Arc<Mind>, stream: TcpStream, mut rx: broadcast::Receiver<
                 Some(Ok(Message::Text(t))) => {
                     for line in t.as_str().lines().filter(|l| !l.trim().is_empty()) {
                         let ev = serde_json::from_str::<Value>(line).ok().and_then(|v| inbound(&mind, &v));
-                        if let Some(ev) = ev { let _ = mind.k.emit(ev); }
+                        if let Some(ev) = ev { mind.hand(&ev); let _ = mind.k.emit(ev); }
                     }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,

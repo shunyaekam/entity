@@ -4,7 +4,7 @@ Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain 
 
 What exists right now. **Update this whenever a part is built, changed or found broken.**
 
-_Last updated: 2026-11-29 (generative UI first step, branch `genui-view` on `9fb3c2d`), 101 Rust tests (`cargo test --workspace`) + 3 Go tests passing._
+_Last updated: 2026-11-29 (the hand: touch kernel, branch `fast-hand`), 103 Rust tests (`cargo test --workspace`) + 12 JS tests (`cd apps/shell && npm test`) + 3 Go tests passing._
 
 ## Built vs not built (as of `9a75a8c`)
 | Part | Status | Where |
@@ -16,7 +16,7 @@ _Last updated: 2026-11-29 (generative UI first step, branch `genui-view` on `9fb
 | store | **built** (scan full/quick, watch, query, dups, FUSE lenses Linux-only, hash, depth) | `crates/store` |
 | wire | **built** (iroh pairing, blobs, event-log gossip sync, JSON RPC) | `crates/wire` |
 | compute | **built** (adverts, rules/scorer placement, runner, result cache, env hash, SSH + wire transports) | `crates/compute`, `docs/compute.md` |
-| shell (canvas) | **built** for Mac (Tauri v2); every kind drawn in its true form (`src/forms.js`, gallery `dev/forms.html`); **`view` things** (model-written HTML in a sandboxed iframe) and `{"patch"}` messages (branch `genui-view`; demo `replay.mjs --view`) | `apps/shell` |
+| shell (canvas) | **built** for Mac (Tauri v2); every kind drawn in its true form (`src/forms.js`, gallery `dev/forms.html`); **`view` things** (model-written HTML in a sandboxed iframe) and `{"patch"}` messages (branch `genui-view`; demo `replay.mjs --view`); **the hand** (`src/touch.js`, [interaction.md](interaction.md)): tap / hold / drag / throw / flick-away / stack / pull-apart / spread / pinch / ⌘Z undo, each one reversible hand patch applied in the same frame (6.5 ms median input → drawn), sent to the mind as `you.touched`; dev page `src/index.html?demo=touch`, headless check `npm run touch-check` | `apps/shell` |
 | senses | **built**: Telegram (+ `entity setup telegram`, allow list required), iMessage (opt-in), mail (IMAP IDLE), WhatsApp sidecar (Go, whatsmeow; built, never paired). Started and restarted by `entity run`. Mock-tested; Telegram flow also run with a real `claude -p` mind against a mock Bot API | `crates/senses`, `senses/whatsapp` |
 | hands | **partial**: shell, message.out (Telegram/iMessage/WhatsApp via sidecar), open; the mind runs them with `{"hand":…}`, outward ones only on the owner's choice. No browser/GUI/Android hands | `crates/hands` |
 | presence | **partial**: ntfy push only (`entity run` pushes when a thing starts needing you, if `secrets/ntfy` exists). No Live Activities/CallKit/FCM | `crates/presence` |
@@ -31,6 +31,7 @@ _Last updated: 2026-11-29 (generative UI first step, branch `genui-view` on `9fb
 | backup | **not built** (deferred by user) | — |
 
 ## Known bugs / rough edges (as of `9a75a8c`)
+- **The hand (fast-hand)**: checked in headless Chrome only, not yet in the Tauri WKWebView (pointer capture into sandboxed view frames differs; the shell also takes forwarded pointer events from views to cover it). No touchscreen two-finger pinch (trackpad ctrl+wheel only). Hand `at`/`z` are drawn for things, the main person, flow nodes and views; depth items ("today") still only send a plain tap. Thrown things clamp inside the screen; there is no bounce or sound yet. `dev/touch-check.mjs` depends on headless input timing: a run can occasionally miss a target (re-run).
 - **Views (genui-view)**: the sandbox (no parent access, no storage, no fetch/WebSocket/remote images, opaque origin) was checked in headless Chrome only, not yet in the Tauri WKWebView. A leaving view shrinks toward the generic field spot (the people cluster), not a place of its own. Touching inside a view does not reach the mind (no postMessage bridge; only its label is touchable). Haiku as mind updated a view with a whole `scene.set` instead of a `patch` (same result on screen). A view costs 4–12 s of mind time (see research/generative-ui.md §6).
 - (Low priority, owner does not mind) **Mind's `claude` inherits the user's personal Claude config/memory**: a real-looking personal email address appeared in a worker brief during the bridge test (only in a /tmp data dir, not git). Fix planned: run the mind's `claude` with an isolated config so it only knows what entity gives it. **Not fixed yet.**
 - Live depth from a remote index copies the whole SQLite file (34 MB) whenever it changes; fine on Ethernet, slow (~30 s) on the Wi-Fi stick. A remote `-wal` not yet checkpointed is not copied (depth lags until the scanner checkpoints).

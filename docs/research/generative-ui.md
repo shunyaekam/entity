@@ -150,7 +150,7 @@ All of them separate **state and meaning** (small, symbolic, checkable) from **a
 - **A Scene on a deterministic renderer** (today's Canvas 2D shell). Drawing takes milliseconds.
 - **The mind's latency is the problem,** not the drawing: `claude -p` takes seconds per call. Fix it by splitting time scales, which maps onto the core rings FACE 0.2 s / MIND s:
   - **mind** (`claude -p`, seconds): decides *what matters*, and emits a Scene or a Scene patch.
-  - **local fast model** (MLX Qwen3-4B or a similar model on the M4 Pro, about 0.7 s for 50 tokens; Apple Foundation Models on iPhone with guided generation into the Scene schema): reacts to touch, hover, depth or "show me that differently" by patching the current Scene without calling the mind.
+  - **local fast model** (MLX Qwen3-4B or a similar model on the M4 Pro, about 0.7 s for 50 tokens; Apple Foundation Models on iPhone with guided generation into the Scene schema): reacts to touch, hover, depth or "show me that differently" by patching the current Scene without calling the mind. *2026-11-29: measured (§7) and not used for touch: the owner chose no model on the interaction path; touch is a deterministic gesture grammar, see [../interaction.md](../interaction.md).*
   - **renderer** (milliseconds): animates between Scenes so nothing ever pops.
 - **Generated views (tier 2) where a thing has no true form in the catalog** (an explanation, a diagram, a 3D model, a small tool):
   - A worker writes HTML, SVG or three.js into a file, and the canvas shows it in a sandboxed frame.
@@ -180,7 +180,7 @@ All of them separate **state and meaning** (small, symbolic, checkable) from **a
 
 ```
 mind (claude -p, seconds) ── Scene / patch (~50 tok, meaning) ──┐
-local fast model (MLX / Apple FM, <1 s) ── Scene patch ─────────┤
+the hand (plain code, same frame) ── hand patch (gestures) ─────┤
 worker (any model, seconds) ── view file (HTML/SVG/3D, hashed) ─┤
                                                                 ▼
                               renderer stack (swappable, per device)
@@ -256,6 +256,25 @@ Cells are **median / p90**. \* output tokens include thinking. † 4 of 12 view 
 - Streaming does not make a view appear sooner unless the renderer can draw partial HTML. It lets the caption ("Drawing it now.") arrive at about 1 s.
 - A view is a **4–12 s** thing on the subscription CLI today. That is fine for "show me" (the caption covers the wait) and too slow for anything on the touch/hover path. A 50-token Scene patch at 2–3 s is still too slow for touch too; the local fast model from §3 is still needed for that.
 - Not measured: fast mode (`fastMode`, credits only — not spent without the owner's say), cold first-call after boot, and a persistent CLI session (`--input-format stream-json`) that would skip the ~2 s spawn.
+
+---
+
+## 7. Measured: a small local model as the "fast hand" (2026-11-29)
+
+*Measured* on the owner's Mac (M4 Pro, 24 GB), mlx-lm 0.32.2 / MLX 0.32.5 via `uv`, 4-bit MLX weights, greedy decoding. The task: given the current Scene (fake fixtures, 0.3–1.5 KB, view HTML replaced by `[view]`) and a touch `{"touch": id, "gesture": "tap|hold|drag|throw|pull-back"}`, emit one patch line (`caption`, `focus`, `things[{id, open, sub}]`). The rules plus 3 example turns (~690 tokens) are prefilled once into a KV cache that each touch copies; the reply is prefilled with `{"caption":"` and stops at the first balanced object. 12 cases × 2 runs = 24 per model, after one warm-up. *valid* = parses and only touches known ids with allowed fields; *right* = the gesture's meaning (tap/hold/drag focus the touched thing, throw/pull-back clear it); *caption* = the caption shares a word with the touched thing.
+
+| Model (mlx-community, 4-bit) | Size | Load (cached) | First token med / p90 | **Patch total med / p90** | Valid | Right | Caption |
+|---|---|---|---|---|---|---|---|
+| **Qwen3.5-0.8B** | 0.65 GB | 0.9 s | 62 / 80 ms | **210 / 234 ms** | 24/24 | 22/24 | 22/24 |
+| Llama-3.2-1B-Instruct | 0.71 GB | 1.1 s | 77 / 96 ms | 222 / 270 ms | 22/24 | 18/24 | 18/24 |
+| gemma-3-1b-it-qat | 0.77 GB | 1.8 s | 68 / 92 ms | 300 / 440 ms | 4/24 | 0/24 | 4/24 |
+| Qwen3-1.7B | 0.98 GB | 0.9 s | 134 / 179 ms | 343 / 392 ms | 24/24 | 22/24 | 24/24 |
+| Qwen3.5-2B | 1.75 GB | 1.4 s | 130 / 172 ms | 396 / 479 ms | 20/24 | 18/24 | 18/24 |
+| Qwen3-4B-Instruct-2507 | 2.28 GB | 1.5 s | 329 / 443 ms | 845 / 926 ms | 22/24 | 22/24 | 22/24 |
+
+About 35–55 output tokens per patch. Llama-3.2-3B was not measured (stopped when the scope changed).
+
+**What it means.** A local model is 10× faster than `claude -p` (210 ms vs ~2 s) and good enough at the JSON. But 210 ms is 13 frames, its choices are not deterministic in meaning (wrong thing captioned 2/24 times on the best model), and nothing about opening, moving or stacking a thing needs language. The owner's call (2026-11-29): **no model on the interaction path.** The hand is plain code with a fixed grammar ([../interaction.md](../interaction.md)); measured input → drawn **6.5 ms median, 14 ms max** in headless Chrome, every gesture in the first frame. A local model could still return later for the *mind's* side (a fast first caption or a draft view), never for the hand.
 
 ---
 

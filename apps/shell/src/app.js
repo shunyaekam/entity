@@ -126,6 +126,8 @@ rate(['rx','ry','rr','dx','dy','ds','dr'],2.4);
 /* ---------------- scene model: items keyed by thing id, diffed on every scene */
 const items=new Map();
 let cur={caption:null,status:null,things:[],edges:[],choices:[]};
+// the hand: gestures → hand patches, applied here in the same frame (src/touch.js, docs/interaction.md)
+const TK=window.TouchKernel||null;
 let mode='none',knock=false,choicePending=false,choiceSig='',lastChoice=null,packet=null,settleT=0,capText=null;
 let flow={L:1,fwd:[],back:[]};
 const STATES=['idle','working','needs','done'];
@@ -145,6 +147,7 @@ function choiceIcon(c){const k=String(c.icon||'').toLowerCase();if(k in CICONS)r
 
 function applyScene(s0){
  const s={caption:s0.caption||null,status:s0.status||null,things:Array.isArray(s0.things)?s0.things:[],edges:Array.isArray(s0.edges)?s0.edges:[],choices:Array.isArray(s0.choices)?s0.choices.filter(c=>c&&c.id!=null):[]};
+ if(s0.focus)s.focus=String(s0.focus);
  const now=tnow(),prevMode=mode,ids=new Set(),hadNodes=list('node').length>0;
  let personSeen=false,vk=0;const nv=s.things.filter(t=>t&&t.kind==='variant').length;
  for(const t of s.things){if(!t||t.id==null)continue;const id=String(t.id);if(ids.has(id))continue;ids.add(id);
@@ -157,7 +160,9 @@ function applyScene(s0){
    if(it.state!==st){logS(`[scene] ${id}  ${it.state} → ${st}`);if(st==='done')it.flash=1;
     if(role==='person'){if(st==='done'){if(hadNodes)packet={t0:now,P:it};else it.replied=true}else it.replied=false}}}
   if(it.gone){it.fresh=true}
-  Object.assign(it,{gone:false,alt:1,hold:0,role,state:st,kind:String(t.kind||'thing'),label:String(t.label??''),sub:t.sub==null?'':String(t.sub),body:t.body==null?'':String(t.body),size:Array.isArray(t.size)&&t.size.length===2?t.size.map(Number):null});
+  Object.assign(it,{gone:false,alt:1,hold:0,role,state:st,kind:String(t.kind||'thing'),label:String(t.label??''),sub:t.sub==null?'':String(t.sub),body:t.body==null?'':String(t.body),size:Array.isArray(t.size)&&t.size.length===2?t.size.map(Number):null,
+   at:Array.isArray(t.at)&&t.at.length===2?t.at.map(Number):null,z:typeof t.z==='number'?clamp(t.z,-3,2):0,on:t.on?String(t.on):null});
+  {const was=!!it.open;it.open=!!t.open;if(it.open&&!was&&(it.body||it.sub)&&!(FM&&it.form==='photo'&&FM.isImgSrc(it.body))&&it.role!=='view')showQuote(it,true);else if(!it.open&&was&&qIt===it)hideQuote()}
   it.icon=iconOf(t);it.form=formFor(t,role,it.icon);it.hum=/24\/7|always[ -]on|keeps running/i.test(it.label+' '+it.sub);if(role==='variant'){it.vk=vk++;it.vn=nv}}
  const removed=[];
  for(const it of items.values())if(!ids.has(it.id)&&!it.gone){it.gone=true;it.alt=0;removed.push(it);logS(`[scene] − ${it.id}`)}
@@ -204,6 +209,28 @@ function layoutFlow(){const ns=list('node'),has=new Set(ns.map(n=>n.id));
  flow={L,fwd,back:[...back].map(s=>s.split('\u0000'))}}
 const stScale=()=>flow.L>1?Math.min(1.5,3/(flow.L-1)):1;
 
+/* ---------------- the hand's pose: where a thing is shown after the owner's hand.
+   Natural place (from the layout) → at (put there) / on (stacked) / drag (in the hand); distance z
+   (+ focus, + open, + a pinch in progress) → size and haze (blur only on views, where the GPU does it;
+   canvas blur is too slow in software rendering, and blur alone is a weak depth cue anyway). Positions ease like a body with
+   weight; a thrown thing slides out with friction (rate 1/τ: the exponential has the release speed). */
+let lastDt=.016;
+function handPose(it,nx,ny,nr,dt){
+ const f=cur.focus,z=(it.z||0)+(f?(f===it.id?.75:-.55):0)+(it.open&&it.role!=='person'?.3:0)+(it.pz||0);
+ let tx=nx,ty=ny,rate=7,anch=false;
+ if(it.drag){tx=it.drag.x;ty=it.drag.y;rate=30;anch=true}
+ else if(it.on){const b=items.get(it.on);if(b&&!b.gone&&b.sx!=null){tx=b.sx+U*.018;ty=b.sy-U*.018;anch=true;rate=9}}
+ else if(it.at){tx=it.at[0]*W;ty=it.at[1]*H;anch=true;rate=it.slide||7}
+ if(it.hx==null||(!anch&&!it.hret)){it.hx=nx;it.hy=ny}
+ if(anch)it.hret=true;
+ const k=1-Math.exp(-rate*dt);it.hx+=(tx-it.hx)*k;it.hy+=(ty-it.hy)*k;
+ if(!anch&&it.hret&&Math.hypot(tx-it.hx,ty-it.hy)<.5)it.hret=false;
+ if(it.hz==null)it.hz=z;it.hz+=(z-it.hz)*(1-Math.exp(-(it.pz?30:6)*dt));if(Math.abs(z-it.hz)<1e-3)it.hz=z;
+ const sc=Math.pow(2,it.hz*.42),al=it.hz<0?clamp(1+it.hz*.28,.12,1):1,bl=it.hz<0?-it.hz*1.4:0;
+ it.sx=it.hx;it.sy=it.hy;it.sr=nr*sc;return{x:it.hx,y:it.hy,k:sc,a:al,b:bl}}
+function withHand(c,it,dt,draw){const p=handPose(it,it.x,it.y,it.sz,dt),o=[it.x,it.y,it.sz];it.x=p.x;it.y=p.y;it.sz=it.sz*p.k;it.hf=p.a;
+ try{draw()}finally{it.x=o[0];it.y=o[1];it.sz=o[2];it.hf=1}}
+
 /* ---------------- poses (responsive) */
 function settlePt(){const cl=CL.find(c=>c.kind==='face')||CL[0];if(!cl)return[W/2,H/2];const p=clPos(cl);return[p[0]+U*.05,p[1]+U*.03]}
 function rPoseName(){if(settleT&&v('settle')>.01)return'settle';if(knock)return'edge';if(mode==='variants'||mode==='project')return'corner';if(mode==='sketch')return'center';if(list('thing').some(t=>!t.anc))return'corner';return'solo'}
@@ -245,7 +272,7 @@ function renderStatus(s){document.body.classList.toggle('busy',!!s);if(!s){stat.
 /* ---------------- quote bubble: a person's words, on touch */
 const quote=$('quote');let quoteOn=false,quoteTm=0;
 let qIt=null,lastG=null;
-function showQuote(P){const q=P&&(P.body||P.sub);if(!q)return;qIt=P;quote.textContent=q;quoteOn=true;quote.classList.add('on');clearTimeout(quoteTm);quoteTm=setTimeout(hideQuote,4800)}
+function showQuote(P,sticky){const q=P&&(P.body||P.sub);if(!q)return;qIt=P;quote.textContent=q;quoteOn=true;quote.classList.add('on');clearTimeout(quoteTm);if(!sticky)quoteTm=setTimeout(hideQuote,4800)}
 function hideQuote(){quoteOn=false;quote.classList.remove('on')}
 function updateQuote(){if(!quoteOn&&!quote.classList.contains('on'))return;const p=qIt&&qIt!==mainP()&&posOf(qIt,lastG),x=p?p.x:v('rx'),y=p?p.y:v('ry'),r=p?p.r:v('rr');
  const qw=quote.offsetWidth,qh=quote.offsetHeight;const L=clamp(x+r*.4,8,W-qw-8),Tp=clamp(y-r*1.05-qh,8,H-qh-8);quote.style.transform=`translate(${L.toFixed(1)}px,${Tp.toFixed(1)}px)`}
@@ -273,33 +300,55 @@ function connect(){try{ws=new WebSocket(WSURL)}catch(_){return reconnect()}
  ws.onclose=()=>{if(linkB.classList.contains('on'))log('t','[link]  closed · retrying');linkB.classList.remove('on');linkB.title='not connected · '+WSURL;reconnect()};
  ws.onerror=()=>{}}
 function reconnect(){setTimeout(connect,Math.min(5000,400*2**retry++))}
-function handle(m){try{if(m.scene)applyScene(m.scene);if(m.patch)applyPatch(m.patch);if(m.event)logEvent(m.event);if(m.transcript)logTr(m.transcript);if(m.depth){depthFromCore=true;setDepth(m.depth)}}catch(err){log('n','[shell] '+err.message);console.error(err)}}
+function handle(m){try{if(m.scene){const s=TK?TK.keepHand(cur,m.scene):m.scene;applyScene(s);if(hk)hk.scene(s)}if(m.patch)applyPatch(m.patch);if(m.event)logEvent(m.event);if(m.transcript)logTr(m.transcript);if(m.depth){depthFromCore=true;setDepth(m.depth)}}catch(err){log('n','[shell] '+err.message);console.error(err)}}
 function send(o){const s=JSON.stringify(o);log('u','[you]   '+s);if(ws&&ws.readyState===1)ws.send(s);else log('n','[link]  not connected, dropped')}
 function choose(id){if(choicePending)return;choicePending=true;lastChoice=id;T('dec',0,4);T('appr',0,4);send({choice:{id}})}
 function touch(id){send({touch:{thing:id}})}
+// the kernel: every gesture on a thing → one hand patch, applied now, logged, sent, undoable (src/touch.js)
+const HT=[];let htPending=[];
+const rec=TK?TK.recognizer({W:innerWidth,H:innerHeight}):null;
+const hk=TK?TK.kernel({scene:()=>cur,send,log:s=>log('u',s),W:()=>W,H:()=>H,
+ apply:(p,g)=>{for(const tp of p.things||[]){const it=items.get(String(tp.id));if(it)it.slide=g==='throw'||g==='flick-away'?1000/rec.opt.tau:0}applyPatch(p)}}):null;
+let hp_=null;
+function hitThingEx(x,y,ex){for(let i=hits.length-1;i>=0;i--){const h=hits[i];if(!h.id.startsWith('t:')||h.id==='t:'+ex)continue;if(Math.hypot(x-h.x,y-h.y)<=h.r)return h.id.slice(2)}return null}
+function handDown(id,x,y,t,inside){const it=items.get(id);if(!it||!rec)return false;rec.opt.W=W;rec.opt.H=H;rec.down({x,y,t,id,stacked:!!it.on});hp_={id,inside:!!inside};return true}
+function handMove(x,y,t){const e=rec.move({x,y,t});if(e&&e.type==='drag-move'){const it=items.get(e.id);if(it&&(!hp_.inside||TK.affords(it,'drag',true))){if(!it.drag)it.drag={};it.drag.x=x;it.drag.y=y;stamp('drag-move',e.id,t)}}}
+function handUp(x,y,t){const id=hp_.id,inside=hp_.inside;hp_=null;const it=items.get(id);const g=rec.up({x,y,t,over:hitThingEx(x,y,id)});if(it)it.drag=null;if(g)doGesture(g,t,inside)}
+function doGesture(g,t,inside){const it=items.get(String(g.id));if(it)it.pz=0;if(!it||!hk||g.gesture==='cancel')return;if(inside&&!TK.affords(it,g.gesture,true))return;
+ const r=hk.gesture(g);if(r)stamp(g.gesture,g.id,t);if(g.gesture==='tap'&&!r)touch(String(g.id))}
+// timing: input event → transform applied → first frame drawn with it (window.entity.touchLog)
+function stamp(gesture,id,t){if(gesture==='drag-move'&&htPending.some(h=>h.gesture==='drag-move'))return;htPending.push({gesture,id:String(id),input:t,applied:performance.now(),frames:0})}
 
 /* ---------------- input */
 let D=0,Dt=0,lastWheel=0,lastInput=performance.now(),drag=false,pd=null,mx=-9999,my=-9999,pmx=0,pmy=0,hover=null;const hits=[],RIP=[];
 const l1t={px:0,py:0,s:1};
 function rip(x,y){RIP.push({x,y,t:tnow()})}
-addEventListener('wheel',e=>{e.preventDefault();lastWheel=lastInput=performance.now();
+addEventListener('wheel',e=>{e.preventDefault();
+ if(e.ctrlKey&&rec&&Math.round(D)===0){const id=hitThingEx(e.clientX,e.clientY,null),it=id&&items.get(id);
+  if(it){const m=rec.pinch({id,dz:-e.deltaY*.03,t:e.timeStamp,pile:TK.pileOf(cur,id).length>0,x:e.clientX,y:e.clientY});it.pz=m.dz*.5;stamp('pinch-move',id,e.timeStamp);return}}
+ lastWheel=lastInput=performance.now();
  if(e.ctrlKey)Dt=clamp(Dt-e.deltaY*.012,0,3);else Dt=clamp(Dt+e.deltaY*(e.deltaMode?0.08:.0024),0,3)},{passive:false});
 function hitAt(x,y){for(let i=hits.length-1;i>=0;i--){const h=hits[i];if(Math.hypot(x-h.x,y-h.y)<=h.r)return h.id}return null}
-sc.addEventListener('pointerdown',e=>{pd={x:e.clientX,y:e.clientY,D0:Dt,id:hitAt(e.clientX,e.clientY),moved:false};try{sc.setPointerCapture(e.pointerId)}catch(_){}});
+sc.addEventListener('pointerdown',e=>{const id=hitAt(e.clientX,e.clientY);try{sc.setPointerCapture(e.pointerId)}catch(_){}
+ if(id&&id.startsWith('t:')&&handDown(id.slice(2),e.clientX,e.clientY,e.timeStamp,false)){pd=null;return}
+ pd={x:e.clientX,y:e.clientY,D0:Dt,id,moved:false}});
+// a press that started on a view's grip is followed here (the grip has the pointer capture)
+addEventListener('pointermove',e=>{if(hp_&&!hp_.inside&&e.target!==sc)handMove(e.clientX,e.clientY,e.timeStamp)});
+addEventListener('pointerup',e=>{if(hp_&&!hp_.inside&&e.target!==sc)handUp(e.clientX,e.clientY,e.timeStamp)});
 sc.addEventListener('pointermove',e=>{mx=e.clientX;my=e.clientY;
+ if(hp_&&!hp_.inside){handMove(e.clientX,e.clientY,e.timeStamp);hover=null;sc.style.cursor='grabbing';return}
  if(pd){const dy=e.clientY-pd.y;if(!pd.moved&&Math.abs(dy)>8&&Math.abs(dy)>Math.abs(e.clientX-pd.x)){pd.moved=true;drag=true}
   if(drag){Dt=clamp(pd.D0-dy/(H*.28),0,3);lastInput=performance.now()}}
  hover=drag?null:hitAt(mx,my);if(!hover&&!drag&&Math.round(D)===1&&todayAt(mx,my))hover='today';sc.style.cursor=hover?'pointer':drag?'grabbing':'default'});
-sc.addEventListener('pointerup',e=>{if(!pd)return;if(drag){drag=false;Dt=0}else if(!pd.moved){const id=hitAt(e.clientX,e.clientY);
+sc.addEventListener('pointerup',e=>{if(hp_&&!hp_.inside){handUp(e.clientX,e.clientY,e.timeStamp);return}if(!pd)return;if(drag){drag=false;Dt=0}else if(!pd.moved){const id=hitAt(e.clientX,e.clientY);
  if(id&&id===pd.id){rip(e.clientX,e.clientY);click(id)}else{const t=Math.round(D)===1&&todayAt(e.clientX,e.clientY);if(t){rip(e.clientX,e.clientY);touch(t.id)}else if(quoteOn)hideQuote()}}pd=null});
-sc.addEventListener('pointercancel',()=>{drag=false;pd=null;Dt=0});
+sc.addEventListener('pointercancel',()=>{drag=false;pd=null;Dt=0;if(hp_){rec.cancel();const it=items.get(hp_.id);if(it)it.drag=null;hp_=null}});
 sc.addEventListener('pointerleave',()=>{if(!pd){mx=my=-9999;hover=null}});
 function todayAt(x,y){const lx=(x-W/2-l1t.px)/l1t.s+W/2,ly=(y-H/2-l1t.py)/l1t.s+H/2;for(const it of TODAY)if(Math.abs(lx-it.x)<it.s/2&&Math.abs(ly-it.y)<it.s/2)return it;return null}
 function click(id){
  if(id==='point'){touch('point');return}
  if(id.startsWith('c:')){choose(id.slice(2));return}
- if(id.startsWith('t:')){const tid=id.slice(2),it=items.get(tid);// a thing's own words (a person's message, a note's excerpt) come up on touch; a photo's body is its image
-  if(it&&(it.role==='person'||it.body)&&!(FM&&it.form==='photo'&&FM.isImgSrc(it.body))){quoteOn&&qIt===it?hideQuote():showQuote(it)}touch(tid)}}
+ if(id.startsWith('t:'))touch(id.slice(2))}
 // typing on the screen opens a quiet field; Enter sends {"said": text}
 const said=$('said');let dTm=0;
 function openSaid(ch){said.value=ch||'';said.classList.add('on');document.body.classList.add('typing');said.focus();said.setSelectionRange(said.value.length,said.value.length)}
@@ -308,7 +357,9 @@ said.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Enter'){cons
 said.addEventListener('input',()=>{clearTimeout(dTm);if(!said.value)closeSaid()});
 said.addEventListener('blur',()=>{if(!said.value.trim())closeSaid()});
 const toggleDebug=()=>document.body.classList.toggle('debug');
-addEventListener('keydown',e=>{if(e.metaKey||e.ctrlKey||e.altKey||e.target===said)return;const k=e.key;lastInput=performance.now();
+addEventListener('keydown',e=>{
+ if((e.metaKey||e.ctrlKey)&&!e.shiftKey&&(e.key==='z'||e.key==='Z')&&e.target!==said&&hk){e.preventDefault();const u=hk.undo();if(u)stamp('undo',u.patch.things?.[0]?.id||'',e.timeStamp);return}
+ if(e.metaKey||e.ctrlKey||e.altKey||e.target===said)return;const k=e.key;lastInput=performance.now();
  if(k===' '){e.preventDefault();if(!cur.things.length&&!cur.choices.length){const r=hitAt(W/2,H/2);if(r==='point')rip(W/2,H/2);touch('point')}}
  else if(k==='+'||k==='='||k==='ArrowUp'){e.preventDefault();Dt=Math.min(3,Math.round(Dt)+1)}
  else if(k==='-'||k==='_'||k==='ArrowDown'){e.preventDefault();Dt=Math.max(0,Math.round(Dt)-1)}
@@ -360,10 +411,10 @@ const CARD={photo:[8,18,112,92],note:[24,9,80,110],web:[6,18,116,92],diag:[8,8,1
 
 /* ---------------- flow diagram (nodes + edges), from the mockup, generalised to any DAG */
 function drawDiagram(c,nodes,cx,cy,st,r,settle,alpha,solid,o,now){if(alpha<.003||!nodes.length)return;
- const g=new Map();for(const n of nodes)g.set(n.id,nodeAt(n,cx,cy,st,r,settle));
+ const g=new Map();for(const n of nodes){let q=nodeAt(n,cx,cy,st,r,settle);if(o.main){const hp=handPose(n,q.x,q.y,q.r,lastDt);q={...q,x:hp.x,y:hp.y,r:q.r*hp.k};n.ha=hp.a}g.set(n.id,q)}
  const f0=g.values().next().value,r0=f0.r,st0=f0.st,lw=Math.max(1,r0*.06);
  const dash=solid<.995?[Math.max(3,r0*.3),(1-solid)*Math.max(4,r0*.35)]:[];
- const A=n=>alpha*(o.main?n.al:1),allDone=nodes.every(n=>n.state==='done');
+ const A=n=>alpha*(o.main?n.al*(n.ha??1):1),allDone=nodes.every(n=>n.state==='done');
  c.save();c.lineCap='round';
  // inputs flow into the roots
  c.setLineDash([2,5]);c.lineWidth=lw;
@@ -411,7 +462,7 @@ function drawDiagram(c,nodes,cx,cy,st,r,settle,alpha,solid,o,now){if(alpha<.003|
    if(show){let sub=nn.sub;if(nn.state==='done'&&!/^✓/.test(sub))sub='✓ '+sub;const sl=sub.split('\n'),fs2=Math.max(10.5,p.r*.22);
     c.fillStyle=nn.state==='needs'?rgba(CA,.95*la):nn.state==='working'?rgba(CW,.85*la):`rgba(190,203,218,${.6*la})`;
     sl.forEach((t,j)=>{c.font=(nn.state==='needs'&&j===0&&sl.length>1?'600 ':'')+`${fs2}px ${FONT}`;c.fillText(t,p.x,p.y+p.r*1.42+fs+5+j*(fs2+4))})}}}
-  if(o.main&&al>.5)hits.push({id:'t:'+nn.id,x:p.x,y:p.y,r:Math.max(p.r*1.6,18)})}
+  if(o.main&&alpha*nn.al>.5)hits.push({id:'t:'+nn.id,x:p.x,y:p.y,r:Math.max(p.r*1.6,18)})}
  c.restore();return g}
 
 /* ---------------- depth layers */
@@ -499,7 +550,8 @@ function drawScene(now,dt){const c=X;c.setTransform(DPR,0,0,DPR,0,0);c.clearRect
   if(FM){const dx=pb.x-pa.x,dy=pb.y-pa.y,L=Math.hypot(dx,dy)||1,ux=dx/L,uy=dy/L,busy=Math.max(A.w,B.w);
    FM.flow(c,pa.x+ux*pa.r*1.15,pa.y+uy*pa.r*1.15,pb.x-ux*pb.r*1.15,pb.y-uy*pb.r*1.15,now,{alpha:ea,line:.14,dots:.3+.5*busy,speed:U*(.02+.1*busy),gap:Math.max(10,U*.022),dot:busy>.3?CW:[226,233,241],glow:busy>.3})}
   else{c.strokeStyle=`rgba(200,212,226,${.16*ea})`;c.lineWidth=1;c.setLineDash([2,5]);c.beginPath();c.moveTo(pa.x,pa.y);c.lineTo(pb.x,pb.y);c.stroke();c.setLineDash([])}}
- for(const t of things)drawThing(c,t,now);
+ const depthOf=t=>{let n=0,x=t;while(x&&x.on&&n<16){x=items.get(x.on);n++}return n};
+ for(const t of [...things].sort((a,b)=>depthOf(a)-depthOf(b)))withHand(c,t,dt,()=>drawThing(c,t,now));
  drawViews(c,now,dt);
  // choices attached to the thing that needs you (e.g. Approve over the amber node)
  const free=choices.filter(ch=>!list('variant').some(vi=>vi.id===String(ch.id)));
@@ -517,7 +569,7 @@ function drawScene(now,dt){const c=X;c.setTransform(DPR,0,0,DPR,0,0);c.clearRect
    for(let j=12;j>=0;j--){if(t-j*.018<0)continue;const q=at(t-j*.018);glow(c,q[0],q[1],j?5:12,CD,j?.3*(1-j/12):.95)}c.globalCompositeOperation='source-over'}
   else{P.replied=true;packet=null;rip(v('rx'),v('ry'));rip(v('rx'),v('ry'));log('t','[pulse] delivered ✓✓')}}
  // the person this is about
- const P=mainP();if(P){const ra=P.al,x=v('rx'),y=v('ry'),r=v('rr');if(ra>.003){
+ const P=mainP();if(P){const hp=handPose(P,v('rx'),v('ry'),v('rr'),dt),ra=P.al*hp.a,x=hp.x,y=hp.y,r=v('rr')*hp.k;if(ra>.003){
   c.globalCompositeOperation='lighter';glow(c,x,y,r*2.4,CA,.3*P.am*ra*(.85+.15*Math.sin(now*2.4)));glow(c,x,y,r*1.8,[200,214,234],(.06+(hover==='t:'+P.id?.06:0))*ra);c.globalCompositeOperation='source-over';
   if(FM)FM.draw(c,'face',x,y,r*2,{id:P.id,label:P.label||P.id,w:P.w,am:P.am,d:P.d*.65,now,alpha:ra,halo:false,hover:hover==='t:'+P.id?1:0});
   else{c.globalAlpha=ra;c.drawImage(faceFor(P.id),x-r,y-r,r*2,r*2)}c.globalAlpha=ra;
@@ -525,7 +577,7 @@ function drawScene(now,dt){const c=X;c.setTransform(DPR,0,0,DPR,0,0);c.clearRect
    c.strokeStyle='#04140a';c.lineWidth=Math.max(1.2,br*.18);c.beginPath();c.arc(bx,by,br,0,7);c.stroke();c.strokeStyle='#fff';c.lineWidth=Math.max(1.3,br*.22);c.lineCap=c.lineJoin='round';check(c,bx,by,br*.9)}
   const rp=P.rp*ra*P.bd;if(rp>.01&&r>6){const tx=x+r*.78,ty=y-r*.7;c.globalAlpha=rp;c.fillStyle='rgba(8,11,16,.95)';c.beginPath();c.arc(tx,ty,br,0,7);c.fill();c.strokeStyle='rgba(246,249,252,.9)';c.lineWidth=1.3;c.stroke();c.lineWidth=Math.max(1.3,br*.2);check(c,tx-br*.12,ty,br*.75);check(c,tx+br*.22,ty,br*.75);c.font=`600 12px ${FONT}`;c.fillStyle='rgba(240,245,250,.92)';c.textAlign='left';c.textBaseline='middle';c.fillText('sent',tx+br+6,ty)}
   if(r>10){c.globalAlpha=ra*.85*Math.max(P.bd,.6);c.font=`600 ${Math.max(12,r*.3)|0}px ${FONT}`;c.fillStyle='rgb(210,220,232)';c.textAlign='center';c.textBaseline='top';c.fillText(P.label,x,y+r+Math.max(6,r*.18))}
-  c.globalAlpha=1;if(ra>.5&&!P.gone)hits.push({id:'t:'+P.id,x,y,r:r*1.1})}}
+  c.globalAlpha=1;if(P.al>.5&&!P.gone)hits.push({id:'t:'+P.id,x,y,r:r*1.1})}}
  // choices with words under the icons
  const da=v('dec');T('dec',!needIt&&free.length?1:0,3);
  if(da>.01&&!needIt){c.save();c.font=`12px ${FONT}`;const sp=Math.max(U*.09,54,...free.map(ch=>c.measureText(ch.label).width+22));c.restore();
@@ -550,7 +602,20 @@ const VIEWCSP="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe
 const worldEl=$('world'),VD=new Map();
 function viewDoc(b){b=String(b||'').trim().replace(/^```[a-z]*\s*/i,'').replace(/\s*```$/,'');
  return '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+VIEWCSP+'"><meta name="color-scheme" content="dark">'+
-  '<style>:root{color-scheme:dark}html,body{margin:0;height:100%;background:transparent;color:#e8eef5;font:13px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;overflow:hidden}</style></head><body>'+b+'</body></html>'}
+  '<style>:root{color-scheme:dark}html,body{margin:0;height:100%;background:transparent;color:#e8eef5;font:13px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;overflow:hidden}</style>'+
+  // pointer events go to the shell, which uses them only for gestures this view hands over with postMessage({entity:{affords:[…]}})
+  "<script>(()=>{const P=e=>parent.postMessage({entity:{ptr:e.type,x:e.clientX,y:e.clientY}},'*');['pointerdown','pointermove','pointerup','pointercancel'].forEach(k=>addEventListener(k,P,true))})()</script>"+
+  '</head><body>'+b+'</body></html>'}
+addEventListener('message',e=>{const m=e.data&&e.data.entity;if(!m||typeof m!=='object')return;let d=null;
+ for(const x of VD.values())for(const f of x.el.querySelectorAll('iframe'))if(f.contentWindow===e.source)d=x;
+ const it=d&&items.get(d.id);if(!it)return;
+ if(Array.isArray(m.affords)){it.affords=m.affords.filter(a=>typeof a==='string').slice(0,12);logS(`[view] ${d.id} hands over ${it.affords.join(' ')||'nothing'}`);return}
+ if(!m.ptr||typeof m.x!=='number')return;
+ const r=d.el.getBoundingClientRect(),k=r.width/(d.el.offsetWidth||1),x=r.left+(8+m.x)*k,y=r.top+(8+m.y)*k,t=performance.now();
+ // a press that began on a grip can end over a view's inside (its frame may get the pointer, capture or not)
+ if(hp_&&!hp_.inside){if(m.ptr==='pointermove')handMove(x,y,t);else if(m.ptr==='pointerup')handUp(x,y,t);return}
+ if(!(it.affords||[]).length)return;
+ if(m.ptr==='pointerdown'&&!hp_)handDown(d.id,x,y,t,true);else if(m.ptr==='pointermove'&&hp_&&hp_.inside)handMove(x,y,t);else if(m.ptr==='pointerup'&&hp_&&hp_.inside)handUp(x,y,t);else if(m.ptr==='pointercancel'&&hp_&&hp_.inside){rec.cancel();const i2=items.get(hp_.id);if(i2)i2.drag=null;hp_=null}});
 function viewFrame(d,body){const f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts');f.setAttribute('referrerpolicy','no-referrer');f.setAttribute('allow','');f.title=d.id;
  f.onload=()=>{f.classList.add('in');for(const o of [...d.el.querySelectorAll('iframe')])if(o!==f&&o.classList.contains('in')){o.classList.remove('in');setTimeout(()=>o.remove(),600)}};
  f.srcdoc=viewDoc(body);d.el.appendChild(f);d.body=body;logS(`[view] ${d.id}  ${String(body).length} B`)}
@@ -564,28 +629,32 @@ function drawViews(c,now,dt){const vs=list('view',true);
   else{const p=settlePt();it.vx2=p[0];it.vy2=p[1];it.vs2=.06}
   if(it.vx==null){it.vx=W/2;it.vy=H/2;it.vs=.12}
   const kk=1-Math.exp(-(it.gone?1.8:3.4)*dt);it.vx+=(it.vx2-it.vx)*kk;it.vy+=(it.vy2-it.vy)*kk;it.vs+=(it.vs2-it.vs)*kk;
-  let d=VD.get(it.id);if(!d){const el=document.createElement('div');el.className='view';worldEl.appendChild(el);d={id:it.id,el,body:null,k:''};VD.set(it.id,d)}
+  let d=VD.get(it.id);if(!d){const el=document.createElement('div'),vid=it.id;el.className='view';worldEl.appendChild(el);d={id:it.id,el,body:null,k:''};VD.set(it.id,d);
+   // the frame edge is a grip: every gesture works on a view without the view's help
+   el.addEventListener('pointerdown',e=>{if(e.target!==el)return;e.preventDefault();try{el.setPointerCapture(e.pointerId)}catch(_){}handDown(vid,e.clientX,e.clientY,e.timeStamp,false)})}
   if(d.body!==it.body)viewFrame(d,it.body);
-  const a=it.al,s2=it.vs,key=`${w|0},${h|0},${(it.vx-w/2).toFixed(1)},${(it.vy-h/2).toFixed(1)},${s2.toFixed(3)},${a.toFixed(3)}`;
-  if(key!==d.k){d.k=key;const st=d.el.style;st.width=(w|0)+'px';st.height=(h|0)+'px';st.transform=`translate(${(it.vx-w/2).toFixed(1)}px,${(it.vy-h/2).toFixed(1)}px) scale(${s2.toFixed(3)})`;st.opacity=a.toFixed(3);st.pointerEvents=a>.5&&!it.gone?'auto':'none'}
+  const hp=handPose(it,it.vx,it.vy,Math.max(w,h),dt),vx=hp.x,vy=hp.y;
+  const a=it.al*hp.a,s2=it.vs*hp.k,key=`${w|0},${h|0},${(vx-w/2).toFixed(1)},${(vy-h/2).toFixed(1)},${s2.toFixed(3)},${a.toFixed(3)},${hp.b.toFixed(1)}`;
+  if(key!==d.k){d.k=key;const st=d.el.style;st.width=(w|0)+'px';st.height=(h|0)+'px';st.transform=`translate(${(vx-w/2).toFixed(1)}px,${(vy-h/2).toFixed(1)}px) scale(${s2.toFixed(3)})`;st.opacity=a.toFixed(3);st.filter=hp.b>.3?`blur(${hp.b.toFixed(1)}px)`:'none';st.pointerEvents=it.al>.5&&!it.gone?'auto':'none'}
   // on the canvas: light around it (amber = needs you, a running light = an agent on it) and its label
-  const x=it.vx,y=it.vy,ww=w*s2,hh=h*s2;if(a<.003)continue;
+  const x=vx,y=vy,ww=w*s2,hh=h*s2;if(a<.003)continue;
   c.globalCompositeOperation='lighter';glow(c,x,y,Math.max(ww,hh)*.75,[200,214,234],.05*a);if(it.am>.01)glow(c,x,y,Math.max(ww,hh)*.85,CA,.25*it.am*a*(.8+.2*Math.sin(now*3.2)));c.globalCompositeOperation='source-over';
   c.strokeStyle=it.am>.3?rgba(CA,.5*a):`rgba(214,224,236,${.09*a})`;c.lineWidth=1;rrect(c,x-ww/2-.5,y-hh/2-.5,ww+1,hh+1,12*s2);c.stroke();
   if(it.w>.02)edgeLight(c,x-ww/2,y-hh/2,ww,hh,now,it.w*a);
   if(it.label&&s2>.5){c.save();c.globalAlpha=a*clamp((s2-.5)*2);c.font=`600 12px ${FONT}`;c.textAlign='center';c.textBaseline='top';c.fillStyle=it.am>.3?rgba(CA,.95):'rgba(226,234,243,.8)';c.fillText(it.label,x,y+hh/2+8);
    if(it.sub&&it.state!=='idle'){c.font=`11px ${FONT}`;c.fillStyle=it.state==='needs'?rgba(CA,.9):it.state==='working'?rgba(CW,.85):'rgba(190,203,218,.6)';c.fillText(it.sub,x,y+hh/2+25)}c.restore();
-   if(a>.5&&!it.gone)hits.push({id:'t:'+it.id,x,y:y+hh/2+14,r:Math.max(14,c.measureText(it.label).width/2)})}}}
+   if(it.al>.5&&!it.gone)hits.push({id:'t:'+it.id,x,y:y+hh/2+14,r:Math.max(14,c.measureText(it.label).width/2)})}}}
 // a patch: only some fields of things already on screen (e.g. a view's new body)
-function applyPatch(p){if(!p||typeof p!=='object')return;const s={...cur,things:cur.things.map(t=>({...t}))};if(p.caption!=null)s.caption=p.caption;
- for(const tp of Array.isArray(p.things)?p.things:[]){if(!tp||tp.id==null)continue;const t=s.things.find(x=>String(x.id)===String(tp.id));
-  if(t)Object.assign(t,tp);else if(tp.label!=null&&tp.kind)s.things.push({state:'idle',...tp})}
- logS(`[patch] ${(p.things||[]).map(t=>t&&t.id).join(' ')}`);applyScene(s)}
+function applyPatch(p){if(!p||typeof p!=='object')return;let s;
+ if(TK)s=TK.applyPatch(cur,p);else{s={...cur,things:cur.things.map(t=>({...t}))};if(p.caption!=null)s.caption=p.caption;
+  for(const tp of Array.isArray(p.things)?p.things:[]){if(!tp||tp.id==null)continue;const t=s.things.find(x=>String(x.id)===String(tp.id));
+   if(t)Object.assign(t,tp);else if(tp.label!=null&&tp.kind)s.things.push({state:'idle',...tp})}}
+ logS(`[patch] ${(p.things||[]).map(t=>t&&t.id).join(' ')}${p.focus!=null?' focus='+p.focus:''}`);applyScene(s)}
 function anchorOf(t){let best=null;const P=mainP();
  for(const[a,b]of cur.edges){const o=String(a)===t.id?String(b):String(b)===t.id?String(a):null;const it=o!=null&&items.get(o);if(it&&!it.gone&&(it===P||it.form==='face'))best=it}
  if(!best&&P&&!P.gone)best=P;return best}
-function posOf(it,g){if(it.role==='node'){const p=g&&g.get(it.id);return p||null}if(it.role==='person'&&it===mainP())return{x:v('rx'),y:v('ry'),r:v('rr')};if(it.role==='thing')return{x:it.x,y:it.y,r:it.sz*.4};return null}
-function drawThing(c,it,now){const a=it.al;if(a<.003)return;const x=it.x,y=it.y,sz=it.sz,id='t:'+it.id,hl=hover===id;it.h+=((hl?1:0)-it.h)*.12;
+function posOf(it,g){if(it.role==='node'){const p=g&&g.get(it.id);return p||null}if(it.role==='person'&&it===mainP())return it.sx!=null?{x:it.sx,y:it.sy,r:it.sr}:{x:v('rx'),y:v('ry'),r:v('rr')};if(it.role==='thing')return{x:it.sx??it.x,y:it.sy??it.y,r:(it.sr??it.sz)*.4};if(it.role==='view'&&it.sx!=null)return{x:it.sx,y:it.sy,r:it.sr*.3};return null}
+function drawThing(c,it,now){const a=it.al*(it.hf??1);if(a<.003)return;const x=it.x,y=it.y,sz=it.sz,id='t:'+it.id,hl=hover===id;it.h+=((hl?1:0)-it.h)*.12;
  if(it.form){drawForm(c,it,now,a,id);return}const k=1+it.h*.07,f=fam(it.kind),img=sprFor(it.kind,it.id),s=sz*k/SZ;
  c.globalCompositeOperation='lighter';glow(c,x,y,sz*.95,[200,214,234],(.07+.07*it.h)*a);if(it.am>.01)glow(c,x,y,sz*1.1,CA,.28*it.am*a*(.8+.2*Math.sin(now*3.2)));if(it.d>.01)glow(c,x,y,sz,CD,.05*it.d*a);c.globalCompositeOperation='source-over';
  c.globalAlpha=a*(.85+.15*it.h);c.drawImage(img,x-sz*k/2,y-sz*k/2,sz*k,sz*k);c.globalAlpha=1;
@@ -595,7 +664,7 @@ function drawThing(c,it,now){const a=it.al;if(a<.003)return;const x=it.x,y=it.y,
  c.textAlign='center';c.textBaseline='top';const ly=y+sz*k/2+(f==='face'?6:-cd[1]*s*.4+4);
  c.font=`600 12px ${FONT}`;c.fillStyle=it.am>.3?rgba(CA,.95*a):`rgba(226,234,243,${.85*a})`;c.fillText(it.label,x,ly);
  if(it.sub&&(it.state!=='idle'||it.h>.3)){let sub=it.sub;if(it.state==='done'&&!/^✓/.test(sub))sub='✓ '+sub;c.font=`11px ${FONT}`;c.fillStyle=it.state==='needs'?rgba(CA,.9*a):it.state==='working'?rgba(CW,.85*a):`rgba(190,203,218,${.6*a})`;sub.split('\n').forEach((t,j)=>c.fillText(t,x,ly+17+j*15))}
- if(a>.5&&!it.gone)hits.push({id,x,y,r:sz*.5})}
+ if(it.al>.5&&!it.gone)hits.push({id,x,y,r:sz*.5})}
 
 // a thing in its true form (src/forms.js): working = light moving on it, needs = it comes forward in amber, done = it settles and dims
 function drawForm(c,it,now,a,id){const x=it.x,y=it.y,sz=it.sz;
@@ -606,7 +675,7 @@ function drawForm(c,it,now,a,id){const x=it.x,y=it.y,sz=it.sz;
  let ly=b.y+b.h/2+6;c.textAlign='center';c.textBaseline='top';
  if(it.form!=='message'&&!(it.form==='photo'&&sz>=80)){c.font=`600 12px ${FONT}`;c.fillStyle=it.am>.3?rgba(CA,.95*a):`rgba(226,234,243,${.85*a})`;c.fillText(it.label,x,ly);ly+=17}
  if(it.sub&&(it.state!=='idle'||it.h>.3)){let sub=it.sub;if(it.state==='done'&&!/^✓/.test(sub))sub='✓ '+sub;c.font=`11px ${FONT}`;c.fillStyle=it.state==='needs'?rgba(CA,.9*a):it.state==='working'?rgba(CW,.85*a):`rgba(190,203,218,${.6*a})`;sub.split('\n').forEach((t,j)=>c.fillText(t,x,ly+j*15))}
- if(a>.5&&!it.gone)hits.push({id,x:b.x,y:b.y,r:Math.max(b.w,b.h)*.52})}
+ if(it.al>.5&&!it.gone)hits.push({id,x:b.x,y:b.y,r:Math.max(b.w,b.h)*.52})}
 function updateItems(dt,now){const k=1-Math.exp(-4*dt),ka=1-Math.exp(-2*dt),kh=1-Math.exp(-1.4*dt);
  for(const it of [...items.values()]){it.w+=((it.state==='working'&&!it.gone)-it.w)*k;it.am+=((it.state==='needs'&&!it.gone)-it.am)*k;it.d+=((it.state==='done')-it.d)*k;it.flash=Math.max(0,it.flash-dt*1.1);
   if(it.role==='node'){it.lx+=((it.tx??it.lx)-it.lx)*k*.8;it.ky+=((it.ty??it.ky)-it.ky)*k*.8}
@@ -624,7 +693,8 @@ function frame(ms){const now=ms/1000,dt=Math.min(.05,last?now-last:.016);last=no
  D+=(Dt-D)*(1-Math.exp(-4.2*dt));if(Math.abs(D-Dt)<1e-4)D=Dt;
  const tx=mx<-999?W/2:mx,ty=my<-999?H/2:my;pmx+=(tx-pmx)*(1-Math.exp(-3*dt));pmy+=(ty-pmy)*(1-Math.exp(-3*dt));
  const settling=settleT&&tn-settleT<2.2;T('dA',(mode==='sketch'||mode==='project'||settling)?1:0,mode==='variants'?3:mode==='none'?1.2:1.5);
- applyPoses();stepV(dt);updateItems(dt,tn);
+ if(rec){const g=rec.tick(pn);if(g)doGesture(g,pn,hp_&&hp_.inside)}
+ applyPoses();stepV(dt);updateItems(dt,tn);lastDt=dt;
  const dim=1-.8*v('sceneOn');
  for(let L=1;L<=3;L++){const d=D-L;let s,b,o;if(d<0){s=1+d*.3;b=-d*14;o=1+d*1.08}else{s=1+d*1.3;b=d*18;o=1-d*1.4}
   o=clamp(o)*dim;const c=Lc[L],st=lst[L];
@@ -635,11 +705,14 @@ function frame(ms){const now=ms/1000,dt=Math.min(.05,last?now-last:.016);last=no
   const lx=mx<-999?-9999:(mx-W/2-px)/s+W/2,ly=my<-999?-9999:(my-H/2-py)/s+H/2;
   drawL[L](Lx[L],now,lx,ly)}
  {const l=Math.round(Dt);if(l!==lvl){lvl=l;clearTimeout(lvlTm);lvlTm=setTimeout(()=>{if(cur.caption||cur.things.length)return;caption(DEPTHCAP[lvl],true)},380)}}
- drawScene(now,dt);updateQuote();requestAnimationFrame(frame)}
+ drawScene(now,dt);updateQuote();
+ if(htPending.length){const done=performance.now();for(const h of htPending){h.frames++;h.paint=done;h.ms=+(done-h.input).toFixed(2);h.apply_ms=+(h.applied-h.input).toFixed(2);HT.push(h);if(h.gesture!=='drag-move'&&h.gesture!=='pinch-move')log('s',`[frame] ${h.gesture} ${h.id}: input → drawn ${h.ms} ms (applied ${h.apply_ms} ms, same frame)`)}htPending=[];if(HT.length>500)HT.splice(0,HT.length-500)}
+ requestAnimationFrame(frame)}
 
 log('u','[boot]  entity shell up · waiting for the core at '+WSURL);
 log('t','[depth] sample field until the core sends {"depth":…}');
 resize();requestAnimationFrame(frame);connect();
 // for tests and the console
-window.entity={applyScene,applyPatch,setDepth,handle,items,get mode(){return mode}};
+window.entity={applyScene,applyPatch,setDepth,handle,items,get mode(){return mode},get scene(){return cur},touchLog:HT,hand:hk,hits,recognizer:rec};
+if(params.get('demo')==='touch'){const sc2=document.createElement('script');sc2.src='../dev/touch-demo.js';document.body.appendChild(sc2)}
 })();

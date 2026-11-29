@@ -63,6 +63,7 @@ Dependency order sketched: Kernel → Engines → Mind → Hands; Wire → Sync 
  workers: claude -p with tool allowlist + acceptEdits, cwd <data>/work/, transcript agents/<id>.jsonl; may emit {"spawn":…}
                                          │
  bridge: ws://127.0.0.1:7878 ── scene / event / transcript / depth ──► shell (Tauri) ── said / choice / touch ──► inbox
+                                       (the hand: gestures change the screen in the same frame, then go in as touch + hand patch)
 ```
 `entity run` also starts **the body** (`crates/mind/src/body/`), each part behind a flag:
 ```
@@ -106,7 +107,8 @@ Compute is still a separate binary, not called from the mind.
 - Tauri v2 window around plain HTML/JS (`src/index.html`, `src/app.js` ~563 lines, ~60 KB, no framework, no build step). `src-tauri` has its own `[workspace]` (not built by root `cargo test`).
 - Run with real core: terminal 1 `entity run --data <dir>`; terminal 2 `cd apps/shell && npm install && npm run tauri dev` (or `npm run dev`). Talk without window: `node dev/say.mjs "text" | --choice <id> | --touch <id> [--until-done]`.
 - Demo: `node dev/replay.mjs [--auto --loop] [--depth depth.json]` (fake core replaying the Ravi demo).
-- Protocol core→shell: `{"scene"}`, `{"patch"}` (a few fields of things by id), `{"event"}` and `{"transcript"}` (debug only), `{"depth"}`. Shell→core: `{"choice":{"id"}}`, `{"said":"…"}`, `{"touch":{"thing":id}}` (`"point"` = breathing point).
+- Protocol core→shell: `{"scene"}`, `{"patch"}` (a few fields of things by id), `{"event"}` and `{"transcript"}` (debug only), `{"depth"}`. Shell→core: `{"choice":{"id"}}`, `{"said":"…"}`, `{"touch":{"thing":id, "gesture"?, "patch"?, "quiet"?}}` (`"point"` = breathing point).
+- **The hand** (`src/touch.js`, [interaction.md](interaction.md)): every gesture on a thing (tap, hold, drag, throw, flick-away, stack, pull-apart, spread, pinch, ⌘Z) is one reversible hand patch (`open`/`at`/`z`/`on`/`focus`) applied by the shell in the same frame, with no model; the bridge logs it as `you.touched` (filtered to hand fields by `ScenePatch::hand_only`) and puts it into the mind's scene; quiet gestures don't wake the mind; the mind's next scene keeps hand fields it leaves out (`Scene::keep_hand`). Dev page: `src/index.html?demo=touch`; `npm test`; `npm run touch-check` (headless Chrome, timings + screenshots into `apps/shell/docs/`).
 - Inputs: scroll/drag/↑↓/+− depth; click thing/choice; type opens a quiet field; lone `d` (no other key within 380 ms) = debug layer; speaker toggle top-left. Top-right dot = socket connected.
 - Bridge (`crates/mind/src/bridge.rs`): on connect sends last 60 events, last 60 transcript lines, last depth, current scene; mind persists the current scene across restarts and puts it in context; status auto-derived from node states when absent.
 - Screenshots: `apps/shell/docs/1…6-*.png` (from replay).

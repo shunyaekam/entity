@@ -34,7 +34,12 @@ npm run tauri dev            # terminal 2: the window
 | Input | Effect |
 |---|---|
 | scroll, drag, ↑ ↓, + − | look in depth: today → everything → whole life |
-| click a thing | `{"touch":{"thing":id}}` (a person also shows their message) |
+| tap a thing | peek: opens it (a person's or a note's words come up), `{"touch":{"thing":id,"gesture":"tap","patch":…}}` |
+| hold a thing | focus: it comes near, the rest recede |
+| drag / throw a thing | place it (a throw slides on with friction); onto another thing = stack; off a pile = pull apart |
+| flick a thing away | put away: far and faint at the edge, never deleted |
+| pinch / spread on a thing (trackpad) | far / near; spread on a pile pulls it apart |
+| ⌘Z | undo the last gesture |
 | click a choice | `{"choice":{"id":…}}` |
 | type anything | a quiet field opens; Enter sends `{"said":"…"}`, Esc closes |
 | `d` (alone) | debug layer: raw events, transcripts, scene diffs, what you sent |
@@ -67,6 +72,8 @@ One JSON object per websocket message (newline-separated objects also work).
 {"choice": {"id": "accept"}}
 {"said": "keep it simple"}
 {"touch": {"thing": "zoom"}}   // "point" = the breathing point
+{"touch": {"thing": "zoom", "gesture": "drag", "patch": {"things": [{"id": "zoom", "at": [0.2, 0.7]}]}, "quiet": true}}
+                               // a gesture: the hand patch already applied on screen (docs/interaction.md)
 ```
 
 ## How a Scene is drawn
@@ -104,6 +111,7 @@ Other rules:
 
 ## Files
 
+- `src/touch.js` is the hand: the gesture recognizer, the pure transforms (gesture → reversible hand patch), the undo stack and the mind-wins merge (`window.TouchKernel`, no dependencies; [../../docs/interaction.md](../../docs/interaction.md)). Tests: `npm test`. Dev page: open `src/index.html?demo=touch` from a static server at `apps/shell` (e.g. `python3 -m http.server`); `npm run touch-check` drives it in headless Chrome with real mouse/wheel/key input and writes `docs/touch-timing.json` + `docs/touch-*.png`.
 - `src/` is the whole UI (served as-is by Tauri). `src/forms.js` draws things in their true form (`window.Forms`: `formOf`, `draw`, `flow`, `edgeLight`), self-contained so other views can reuse it; `src/app.js` is the scene, depth and input.
 - `src-tauri/` holds the native window; Rust only opens it and passes `ENTITY_WS`.
 - `dev/replay.mjs` is the demo replayer; `dev/say.mjs` talks to a running core; `dev/forms.html` is the gallery of every form in every state (`?still` freezes time, `?size=` sets the cell size).

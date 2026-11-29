@@ -19,8 +19,12 @@ const CLUSTERS: &[(&str, &str, &str, &str)] = &[
     ("audio", "Audio", "audio", "t.kind = 'audio'"),
 ];
 
-/// A year needs this many things to open the span, so one stray date does not stretch it.
-const SPAN_MIN: i64 = 3;
+/// A leading year with a single thing, further than this from the next year with things, is a
+/// stray (one wrong date) and does not stretch the span. Otherwise one thing opens a year.
+const SPAN_GAP: i64 = 5;
+
+/// Arrivals older than this are not "today" any more: their labels show their own date instead.
+const FRESH_SECS: i64 = 2 * 86_400;
 
 /// The word for a kind in a `today` label.
 fn noun(kind: &str) -> &'static str {
@@ -77,22 +81,65 @@ fn people(idx: &Index) -> Result<i64> {
     Ok(if names.is_empty() { cards } else { names.len() as i64 })
 }
 
+/// "Jul 2019": the month a thing is from.
+fn month(secs: i64) -> Option<String> {
+    Utc.timestamp_opt(secs, 0).single().map(|t| t.format("%b %Y").to_string())
+}
+
+/// Open the index read-only and build the depth message, or None when there is no index file.
+/// Never creates or changes the file (a missing index must not become an empty one).
+pub fn from_file(db: &std::path::Path, today: usize, now: i64) -> Result<Option<Value>> {
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    Ok(Some(depth(&Index { conn }, today, now)?))
+}
+
+/// The newest things, at most `n`, taking kinds in turn so one big import does not fill the row.
+/// Rows come newest first: (hash, kind, when it arrived or changed, its own time).
+fn pick_today(rows: Vec<(String, String, i64, Option<i64>)>, n: usize) -> Vec<(String, String, i64, Option<i64>)> {
+    let mut kinds: Vec<(String, std::collections::VecDeque<_>)> = Vec::new();
+    for r in rows {
+        match kinds.iter_mut().find(|(k, _)| *k == r.1) {
+            Some((_, q)) => q.push_back(r),
+            None => kinds.push((r.1.clone(), std::collections::VecDeque::from([r]))),
+        }
+    }
+    let mut out = Vec::new();
+    while out.len() < n && kinds.iter().any(|(_, q)| !q.is_empty()) {
+        for (_, q) in kinds.iter_mut() {
+            if out.len() < n {
+                out.extend(q.pop_front());
+            }
+        }
+    }
+    out.sort_by_key(|r| std::cmp::Reverse((r.2, r.3)));
+    out
+}
+
 /// Build the depth message. `now` is seconds since the epoch.
 pub fn depth(idx: &Index, today: usize, now: i64) -> Result<Value> {
-    // today: the most recently arrived or modified things
+    // today: the most recently arrived or modified things, kinds mixed
     let mut st = idx.conn.prepare(
-        "SELECT t.hash, t.kind, max(coalesce(t.arrived, 0), max(l.mtime) / 1000000000) AS w
+        "SELECT t.hash, t.kind, max(coalesce(t.arrived, 0), max(l.mtime) / 1000000000) AS w, t.time
          FROM things t JOIN locations l ON l.hash = t.hash
-         WHERE t.kind NOT IN ('other') GROUP BY t.hash HAVING w <= ?1 ORDER BY w DESC LIMIT ?2",
+         WHERE t.kind NOT IN ('other') GROUP BY t.hash HAVING w <= ?1 ORDER BY w DESC, t.time DESC LIMIT ?2",
     )?;
-    let recent: Vec<(String, String, i64)> = st
-        .query_map(params![now + 3600, today as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let recent: Vec<(String, String, i64, Option<i64>)> = st
+        .query_map(params![now + 3600, (today * 40) as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let today: Vec<Value> = recent
+    let today: Vec<Value> = pick_today(recent, today)
         .into_iter()
-        .map(|(hash, kind, w)| {
+        .map(|(hash, kind, w, time)| {
             let shell_kind = if kind == "contact" { "person".to_string() } else { kind.clone() };
-            json!({"id": hash, "kind": shell_kind, "label": format!("{} · {}", noun(&kind), ago(now - w))})
+            // fresh arrivals say when they came; old ones say when they are from
+            let when = match time.and_then(month) {
+                Some(m) if now - w > FRESH_SECS => m,
+                _ => ago(now - w),
+            };
+            json!({"id": hash, "kind": shell_kind, "label": format!("{} · {when}", noun(&kind))})
         })
         .collect();
 
@@ -123,13 +170,22 @@ pub fn depth(idx: &Index, today: usize, now: i64) -> Result<Value> {
         .into_iter()
         .filter(|(y, _)| (1990..=this_year).contains(y))
         .collect();
-    let first = years.iter().filter(|(_, n)| *n >= SPAN_MIN).map(|(y, _)| *y).min();
+    let first = span_start(&years);
     let last = years.iter().map(|(y, _)| *y).max();
     let span = match (first.or(last), last) {
         (Some(a), Some(b)) => json!([a, b]),
         _ => json!([]),
     };
     Ok(json!({"depth": {"today": today, "clusters": clusters, "span": span}}))
+}
+
+/// The first year of the span: the earliest year with things, skipping leading strays
+/// (a single thing more than SPAN_GAP years before the next year with things).
+fn span_start(years: &[(i64, i64)]) -> Option<i64> {
+    let mut ys: Vec<(i64, i64)> = years.iter().copied().filter(|(_, n)| *n > 0).collect();
+    ys.sort();
+    let stray = |i: usize| ys[i].1 == 1 && ys.get(i + 1).is_some_and(|next| next.0 - ys[i].0 > SPAN_GAP);
+    (0..ys.len()).find(|&i| !stray(i)).map(|i| ys[i].0)
 }
 
 #[cfg(test)]
@@ -146,6 +202,31 @@ mod tests {
         assert_eq!(ago(86_400 * 2), "2 days ago");
         assert_eq!(ago(86_400 * 21), "3 weeks ago");
         assert_eq!(ago(86_400 * 400), "1 year ago");
+    }
+
+    #[test]
+    fn span_keeps_sparse_early_years_but_not_strays() {
+        assert_eq!(span_start(&[(2007, 2), (2010, 3), (2014, 91), (2026, 9)]), Some(2007));
+        assert_eq!(span_start(&[(1995, 1), (2007, 1), (2010, 3)]), Some(2007));
+        assert_eq!(span_start(&[(2007, 3), (2019, 3), (2026, 2)]), Some(2007), "a gap in a life is not a stray");
+        assert_eq!(span_start(&[(2020, 4)]), Some(2020));
+        assert_eq!(span_start(&[]), None);
+    }
+
+    #[test]
+    fn today_mixes_kinds_and_dates_old_imports() {
+        let r = |h: &str, k: &str, w: i64, t: Option<i64>| (h.to_string(), k.to_string(), w, t);
+        let rows = vec![r("a", "photo", 100, Some(9)), r("b", "photo", 100, Some(8)), r("c", "photo", 100, Some(7)), r("d", "note", 50, None)];
+        let ids: Vec<String> = pick_today(rows, 3).into_iter().map(|x| x.0).collect();
+        assert_eq!(ids, ["a", "b", "d"]);
+    }
+
+    #[test]
+    fn missing_index_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("none.sqlite");
+        assert!(from_file(&p, 4, 0).unwrap().is_none());
+        assert!(!p.exists());
     }
 
     #[test]

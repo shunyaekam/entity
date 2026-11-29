@@ -85,6 +85,10 @@ impl Kernel {
 
     pub fn subscribe(&self) -> Receiver<Event> { self.bus.subscribe() }
 
+    /// Put an event that is already logged elsewhere (another node's log, synced by the wire)
+    /// on the bus, without writing it to this node's log.
+    pub fn publish(&self, ev: Event) { let _ = self.bus.send(ev); }
+
     pub fn events(&self) -> Vec<Event> { read_jsonl(&log_path(&self.data, &self.node)) }
 
     /// Emit `ev` after `after`.

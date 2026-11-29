@@ -1,6 +1,8 @@
-//! entity run [--ws[=addr] | --no-ws] | say "<text>" | tail      [--data <dir>]
+//! entity run [--ws[=addr] | --no-ws] [body flags] | say "<text>" | tail      [--data <dir>]
 //!
-//! `run` also serves the shell on a websocket (default 127.0.0.1:7878, see apps/shell/README.md).
+//! `run` also serves the shell on a websocket (default 127.0.0.1:7878, see apps/shell/README.md),
+//! and starts the body parts that are switched on (live depth by default; voice, wire by flag;
+//! see body/mod.rs).
 //!
 //! Env: ENTITY_DATA (default ~/.entity), ENTITY_NODE (default hostname),
 //!      ENTITY_MIND_MODEL (default sonnet), ENTITY_WORKER_MODEL (default sonnet),
@@ -13,7 +15,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const USAGE: &str = "usage: entity run [--ws[=addr] | --no-ws] | say \"<text>\" | tail   [--data <dir>]";
+const USAGE: &str = "usage: entity run [--ws[=addr] | --no-ws] [--no-depth | --depth-from <path|ssh:user@host[:path]>] [--voice] [--mic] [--wire]\n       entity say \"<text>\" | tail   [--data <dir>]";
 
 fn env_or(key: &str, default: &str) -> String { std::env::var(key).unwrap_or_else(|_| default.into()) }
 
@@ -35,6 +37,7 @@ async fn main() -> anyhow::Result<()> {
         data = PathBuf::from(args.remove(i + 1));
         args.remove(i);
     }
+    let body = entity_mind::body::Opts::take(&mut args)?;
     let mut ws = Some(env_or("ENTITY_WS", bridge::DEFAULT_ADDR));
     args.retain(|a| match a.as_str() {
         "--no-ws" => { ws = None; false }
@@ -43,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
         _ => true,
     });
     match args.first().map(String::as_str) {
-        Some("run") => run(data, ws).await,
+        Some("run") => run(data, ws, body).await,
         Some("say") if args.len() > 1 => {
             let text = args[1..].join(" ");
             inbox_push(&data, &Event::new(&node(), "you", "you.said", serde_json::json!({"text": text})))
@@ -53,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn run(data: PathBuf, ws: Option<String>) -> anyhow::Result<()> {
+async fn run(data: PathBuf, ws: Option<String>, body: entity_mind::body::Opts) -> anyhow::Result<()> {
     let node = node();
     let k = Kernel::open(&data, &node)?;
     let think = entity_engines::by_name(&env_or("ENTITY_MIND_MODEL", "sonnet"));
@@ -65,7 +68,9 @@ async fn run(data: PathBuf, ws: Option<String>) -> anyhow::Result<()> {
         let m = mind.clone();
         tokio::spawn(async move { if let Err(e) = bridge::serve(m, &addr).await { eprintln!("entity: shell bridge on {addr} stopped: {e}"); } });
     }
-    mind.run().await;
+    body.start(&mind.k);
+    // On Ctrl-C or SIGTERM, return: the runtime drops the body's tasks, which kills its children.
+    tokio::select! { _ = mind.run() => {}, _ = entity_mind::body::stopped() => eprintln!("entity: stopping") }
     Ok(())
 }
 

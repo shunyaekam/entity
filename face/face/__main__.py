@@ -2,6 +2,7 @@
 
     uv run face                          # mic in, events to stdout, `say` lines from stdin
     uv run face --inbox events.jsonl --say mind.jsonl
+    uv run face --no-mic                 # mouth only: speak `say` lines, never open the mic
     uv run face --test-wav a.wav --test-wav b.wav --out-wav tts.wav --metrics
 """
 from __future__ import annotations
@@ -90,6 +91,14 @@ class Out:
             self.f.flush()
 
 
+def no_mic_blocks():
+    """No ear: the mic is never opened; the mouth still speaks."""
+    log("mic off (--no-mic): speaking only")
+    while True:
+        time.sleep(3600)
+        yield from ()
+
+
 def read_says(src, speaker: Speaker, state: dict):
     for line in src:
         text = parse_say(line)
@@ -113,6 +122,7 @@ def main():
     ap = argparse.ArgumentParser(prog="face", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--inbox", help="append you.said events to this JSONL file (default: stdout)")
     ap.add_argument("--say", help="read say lines from this file (tailed); default: stdin")
+    ap.add_argument("--no-mic", action="store_true", help="never open the mic; only speak say lines")
     ap.add_argument("--test-wav", action="append", help="run on these audio files instead of the mic")
     ap.add_argument("--out-wav", help="write speech to this WAV instead of the speakers (default in --test-wav mode)")
     ap.add_argument("--say-first", help="--test-wav: start saying this before the audio, to test barge-in")
@@ -180,7 +190,14 @@ def main():
     log(f"ready in {time.perf_counter() - t:.1f} s  (stt={a.stt}, tts -> {out_wav or 'speakers'})")
 
     src = tail(a.say) if a.say else (sys.stdin if not (test and sys.stdin.isatty()) else [])
-    threading.Thread(target=read_says, args=(src, speaker, state), daemon=True).start()
+
+    def says():
+        read_says(src, speaker, state)
+        if src is sys.stdin and not test:  # the parent (entity run) is gone: so is the face
+            log("stdin closed, exiting")
+            os._exit(0)
+
+    threading.Thread(target=says, daemon=True).start()
 
 
     def acker():  # the fast loop's "one sec" while the slow mind thinks
@@ -199,7 +216,7 @@ def main():
         time.sleep(0.4)
 
     truth: dict = {}
-    blocks = wav_blocks(a.test_wav, not a.fast, truth) if test else mic_blocks()
+    blocks = wav_blocks(a.test_wav, not a.fast, truth) if test else (no_mic_blocks() if a.no_mic else mic_blocks())
     vad_ms, t_start, barge_ms = [], 0.0, []
     try:
         for b in blocks:

@@ -13,6 +13,8 @@ path = "src/main.rs"
 entity-proto.workspace = true
 entity-kernel = { path = "../kernel" }
 entity-engines = { path = "../engines" }
+# Live depth reads the index through store's depth code (see docs/contracts.md, Rules).
+entity-store = { path = "../store" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -21,3 +23,6 @@ ulid.workspace = true
 chrono.workspace = true
 tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+
+[dev-dependencies]
+tempfile = "3"

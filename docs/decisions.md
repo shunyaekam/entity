@@ -91,3 +91,10 @@ Every design decision, in order, with the reason and what was rejected. **Add ne
 | **Next design principle: primate-innate interface.** Needs to be more physically intuitive, and structures must actually look like what they are. Ask: how would a monkey's mind innately perceive and handle things, visually, spatially and by sound? | Current scene shapes are generic boxes and labels, not true forms. |
 | Mind's `claude` leaking the owner's personal email: **deprioritized**. "I don't care about my email being leaked." | Isolating the mind's claude config is no longer a priority. |
 | Progress report drawn as the loop diagram, with each part shaded by how much is built: local file `~/Documents/entity-progress.html`. | — |
+
+### 2026-11-29 (body: the parts joined under `entity run`)
+| Decision / event | Why / rejected |
+|---|---|
+| **One body, one command**: `entity run` starts the parts as children/tasks, each behind a flag (live depth on by default; `--voice`, `--mic`, `--wire`). | The owner starts everything with one command; each part stays optional and swappable. Rejected: embedding iroh in the `entity` binary (spawning `entity-wire serve` is simpler); face via inbox/say files (stdin/stdout pipes need no extra files). |
+| **Live depth reads the index with store's code as a library**; a remote index is copied over ssh when its size/mtime changes. | One depth implementation; the far side needs only ssh + cat; always the newest depth code. Rejected: a deployed `entity-store depth` over ssh (tiny transfer, but version skew on the host); fetching over the wire (no index RPC yet). |
+| **Depth span: one thing opens a year**; only a lone leading year >5 years before the next is a stray. | 2007–2009 have 0–2 things each and were dropped by `SPAN_MIN = 3`. |

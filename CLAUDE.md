@@ -38,7 +38,7 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 ## Rules for working on this repo
 
 - **Personal data never goes in git.** The `.gitignore` covers scan/, data/, *.sqlite, *.db, .env, .claude/ and CLAUDE.local.md. Keep the owner's personal details out of public docs and commits.
-- Parts depend only on `crates/proto`. The core (kernel + mind + engines) is one unit.
+- Parts depend only on `crates/proto`. The core (kernel + mind + engines) is one unit; it also uses `entity-store` as a library for depth only (see docs/contracts.md).
 - Build in waves of subagents: one git worktree per part, a "done when" test for each, then a review, `cargo test --workspace`, merge to `main` and push. Cargo.lock conflicts: take ours, then re-run the tests.
 - On backdesk, agents write only in `~/entity-dev/` and `~/.entity/`. Never modify, move or delete the owner's files there without asking.
 - No real messages or notifications are sent, and the real Messages DB or mail is never read, until the owner switches that sense on.
@@ -52,9 +52,16 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 echo '. "$HOME/.cargo/env"' >> ~/.zprofile && exec zsh -l
 
 cargo test --workspace                                # all tests
-cargo run -p entity-mind --bin entity -- run          # the core loop + bridge on ws://127.0.0.1:7878
+cargo build --release                                 # every binary into target/release/
+
+# everything on the Mac, one command (the body):
+ENTITY_DEPTH_FROM=ssh:user01@backdesk target/release/entity run --voice --wire
 cd apps/shell && npm install && npm run dev           # the shell window (2nd terminal)
+
+cargo run -p entity-mind --bin entity -- run          # just the core loop + bridge on ws://127.0.0.1:7878
 node apps/shell/dev/replay.mjs --auto --loop          # demo without the real core
 ```
+
+`entity run` = mind + shell bridge + **live depth** (from the store index: `ENTITY_DB` or `~/.entity/index.sqlite`, or `--depth-from ssh:user@host` which copies the far index over ssh when it changes; `--no-depth` turns it off). Each other part is behind a flag: `--voice` starts the face (speaks every `mind.said`; needs `uv`), `--mic` also listens (headphones: no echo cancel yet), `--wire` starts `entity-wire serve` so event logs sync with paired nodes (pair once: `target/release/entity-wire pair` here, `entity-wire accept <ticket>` on the other node). Details: [docs/architecture.md](docs/architecture.md) §4.1.
 
 The data dir is `~/.entity` (`ENTITY_DATA`). The mind runs on the Mac because `claude` is only installed there. It moves to backdesk once `claude` is installed there and the Ethernet link exists. Per-part commands are in [docs/architecture.md](docs/architecture.md).

@@ -12,7 +12,7 @@ _Last updated: 2026-11-29, main = `9a75a8c`, 71 tests passing._
 | proto (shared shapes) | **built** | `crates/proto` |
 | kernel | **built** (event log, bus, timers, inbox, agent tree, transcripts) — **no scheduler, no budget tracker** | `crates/kernel` |
 | engines | **built**: ClaudeCli live; Codex/Gemini **stubs, never run live**; Fake for tests; limit detection | `crates/engines` |
-| mind | **built** (neuron loop, actions, workers, bridge to shell) | `crates/mind` (binary `entity`) |
+| mind | **built** (neuron loop, actions, workers, bridge to shell) + **body**: live depth, voice (face child), wire (entity-wire child + remote events on the bus), each behind a flag of `entity run` | `crates/mind` (binary `entity`), `crates/mind/src/body/` |
 | store | **built** (scan full/quick, watch, query, dups, FUSE lenses Linux-only, hash, depth) | `crates/store` |
 | wire | **built** (iroh pairing, blobs, event-log gossip sync, JSON RPC) | `crates/wire` |
 | compute | **built** (adverts, rules/scorer placement, runner, result cache, env hash, SSH + wire transports) | `crates/compute`, `docs/compute.md` |
@@ -32,8 +32,9 @@ _Last updated: 2026-11-29, main = `9a75a8c`, 71 tests passing._
 
 ## Known bugs / rough edges (as of `9a75a8c`)
 - (Low priority, owner does not mind) **Mind's `claude` inherits the user's personal Claude config/memory**: a real-looking personal email address appeared in a worker brief during the bridge test (only in a /tmp data dir, not git). Fix planned: run the mind's `claude` with an isolated config so it only knows what entity gives it. **Not fixed yet.**
-- Depth span drops sparse early years (SPAN_MIN = 3 dated things/year) → loosen.
-- Depth "today" repetitive when the newest data is old (all "Photo · 3 months ago").
+- Live depth from a remote index copies the whole SQLite file (34 MB) whenever it changes; fine on Ethernet, slow (~30 s) on the Wi-Fi stick. A remote `-wal` not yet checkpointed is not copied (depth lags until the scanner checkpoints).
+- Remote events are put on the bus, so a second mind on another node would answer too: run one mind per body.
+- Wire across Mac↔backdesk via `entity run --wire` not re-tested live (tested with two local nodes; wire itself was tested Mac↔host in wave 2).
 - Briefly after spawns, the auto node updates still show the old choices until the next scene.
 - Mind sometimes emitted spawns as `<invoke name="spawn">{…}` → parser now accepts it; node can only show `working` while an agent runs.
 - Worker once wrote to data-dir root instead of `work/`; rule added; spawn test not re-run by the original builder (later live tests used workers fine [?]).
@@ -53,8 +54,9 @@ _Last updated: 2026-11-29, main = `9a75a8c`, 71 tests passing._
 ## Doc/code mismatches still open
 - `docs/contracts.md` says parts depend only on proto (except the core). `entity-compute` now depends on `entity-wire` (agreed in wave 2), and senses/hands/presence carry copies of the same helpers instead of sharing them.
 - Presence README suggests keeping self-hosted ntfy "private on Tailscale"; the architecture replaces Tailscale with iroh (Tailscale still runs on backdesk for now).
-- Contracts example shows `span: [2007, 2026]`; real depth output starts at 2010 because of `SPAN_MIN`.
 - `crates/mind/src/rules.md` offers `codex` and `gemini` worker models; those engines are untested stubs.
 - compute.md lists backdesk as 13 GB RAM; wire `caps` reports 14.5 (GiB vs GB, cosmetic).
+
+Fixed on 2026-11-29 (body): depth span now shows 2007–2009 (stray rule instead of `SPAN_MIN`); "today" mixes kinds and labels old arrivals with their own month; `entity run` produces depth itself (no `replay.mjs --depth` needed); face reachable from `entity run --voice`; wire from `entity run --wire`.
 
 Fixed on 2026-11-29: README claims (scheduler, browser/GUI hands, calls, local models, missing face), `.gitignore` now covers `CLAUDE.local.md`.

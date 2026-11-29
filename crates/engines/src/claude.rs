@@ -1,5 +1,5 @@
 //! `claude -p --output-format stream-json --verbose`
-use crate::{classify, run_cli, Engine, EngineError, Out, Run, Task};
+use crate::{classify, clip, run_cli, Engine, EngineError, Out, Run, Task};
 use entity_proto::LineType;
 use serde_json::{json, Value};
 use tokio::process::Command;
@@ -14,7 +14,10 @@ impl Engine for ClaudeCli {
         let mut cmd = Command::new(std::env::var("ENTITY_CLAUDE").unwrap_or("claude".into()));
         cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"]);
         if let Some(m) = &self.model { cmd.args(["--model", m]); }
-        if let Some(s) = &task.resume { cmd.args(["--resume", s]); }
+        if let Some(s) = &task.resume {
+            cmd.args(["--resume", s]);
+            if task.fork { cmd.arg("--fork-session"); }
+        }
         if task.tools.is_empty() {
             // Pure thinking: replace the coding-agent system prompt with ours, no tools.
             cmd.args(["--tools", ""]);
@@ -42,13 +45,6 @@ pub fn logged_in(bin: &str) -> Result<(), String> {
     }
 }
 
-fn clip(v: &Value, n: usize) -> Value {
-    let s = match v { Value::String(s) => s.clone(), other => other.to_string() };
-    if s.len() <= n { return json!(s); }
-    let mut end = n;
-    while !s.is_char_boundary(end) { end -= 1; }
-    json!(format!("{}…", &s[..end]))
-}
 
 /// One stream-json line into zero or more steps.
 pub(crate) fn parse(engine: &str, line: &str) -> Vec<Out> {

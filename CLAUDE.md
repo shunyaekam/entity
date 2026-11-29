@@ -67,6 +67,7 @@ cd apps/shell && npm install && npm run dev           # the shell window (2nd te
 (cd apps/face-swift && swift build -c release --scratch-path ~/.cache/entity-face-swift/build)  # the native face, once
 
 cargo run -p entity-mind --bin entity -- run          # just the core loop + bridge on ws://127.0.0.1:7878
+target/release/entity sessions --on local,backdesk    # every Claude Code/Codex/Gemini/Cursor session; then search/show/tail/continue (docs/architecture.md §4.8)
 node apps/shell/dev/replay.mjs --auto --loop          # demo without the real core
 ```
 

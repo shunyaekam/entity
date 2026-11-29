@@ -1,0 +1,18 @@
+[package]
+name = "entity-sessions"
+description = "Coding-agent sessions (Claude Code, Codex, Gemini, Antigravity, Cursor): find, read, tail, search, hand off"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+entity-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

@@ -25,6 +25,9 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 | `message.in`, `message.out` | senses, hands (body: `kind` telegram/imessage/whatsapp/mail, `from`, `chat`, `text`, `media` hashes) |
 | `hand.done` | hands (`hand`, `action`, `ok`, `result` or `error`); `action` echoes `tell` and `hop`, which the mind's wake filter reads |
 | `job.queued`, `job.done` | compute |
+| `session.seen` | sessions body part: a coding-agent session that is new or changed status (body: `session` = a Session, `thing` = its Thing); on a node's first pass only live ones |
+| `session.continue` | anyone (shell, CLI, a phone node over the wire): a request to continue a session (`session`, `engine` comma list, `text`, `node`, `native`); the node that has the session runs it, no model call |
+| `session.handoff`, `session.continued` | the handoff: each engine tried (`from`, `engine`, `agent`, `hop`, `native`), then the result (`ok`, `session`, `text` or `error`, `limited`) |
 - The event log is append-only. Each node writes only its own log file, and the wire merges the logs.
 
 ## 2. Thing: one row of the index (the map of all files)
@@ -48,8 +51,23 @@ The Rust types live in `crates/proto`. Lines are JSON, one object per line (JSON
 {"time":"…","agent":"a7","parent":"mind","model":"claude","type":"text|tool_call|tool_result|spawn|done","content":…}
 ```
 
+- `type` also takes `user` (2026-11-29): what the owner typed, in agent sessions read from other engines.
 - Each agent writes exactly one file, `agents/<id>.jsonl`, and is the only writer of that file.
 - `fork_at`, set in an agent's first line, means the agent continues from the line with that number in its parent's transcript.
+
+### 3.1 Session: one coding-agent chat in an engine's own store (2026-11-29)
+
+```json
+{"id":"25e5faa2-…","engine":"claude","node":"book","path":"/Users/…/.claude/projects/…/25e5faa2-….jsonl",
+ "cwd":"/work/app","title":"Fix the login bug","model":"claude-sonnet-4-6","started":"…","last":"…",
+ "turns":3,"steps":41,"usage":{"input":10,"output":900,"cache_read":120000,"cache_write":8000,"reasoning":0},
+ "open":false,"limit":"five_hour","limited_until":"…","origin":"human","parent":null,"first":"fix the login…","status":"limited"}
+```
+
+- `engine`: claude, codex, gemini, antigravity, cursor. `id` is the engine's own id (what `--resume` takes); `engine:id` is the key.
+- `status` (running | waiting | done | limited) is worked out from the facts at read time: limited while `limited_until` is ahead (or a limit with no reset time in the last 5 h); running = mid-turn (`open`) and written in the last 10 min; headless runs (`origin` sdk / codex_exec) that ended are done; else waiting if active in the last 12 h, else done.
+- Its steps read as TranscriptLines (`agent` = the key, `parent` = the parent session for a subagent thread). As a Thing: `hash` = `session:<engine>:<id>`, `kind` = `session`, `where` = `node:path`, `source` = engine, `topic` = [title].
+- Read-only: entity never writes to an engine's store. The index of what was read is `<data>/sessions/index.json` (a cache).
 
 ## 4. Job: work to run on the best machine
 
@@ -121,4 +139,5 @@ Sent on its own, as a `depth.set` event (and `{"depth":…}` to the shell), not 
 
 - Data never goes in git. Commit only code, docs and test fixtures with fake data.
 - Parts depend only on `proto`, never on each other's internals. The one exception is the core (kernel + mind + engines), which is a single unit, so mind uses kernel and engines directly.
-- Bend (2026-11-29): the core also uses `entity-store` **as a library**, only for `depth::from_file` (read-only index → Depth), so live depth needs no second copy of the depth code. Store does not depend on the core. The other parts (wire, face) are children the core starts as processes and talks to in events, not linked in.
+- Bend (2026-11-29): the core also uses `entity-store` **as a library**, only for `depth::from_file` (read-only index → Depth), so live depth needs no second copy of the depth code. Store does not depend on the core.
+- Bend (2026-11-29): the core also uses `entity-sessions` **as a library** (reading engines' session stores for `entity sessions` and the sessions body part). It depends only on proto. The other parts (wire, face) are children the core starts as processes and talks to in events, not linked in.

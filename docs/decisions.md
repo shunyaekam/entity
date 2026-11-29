@@ -178,3 +178,16 @@ Every design decision, in order, with the reason and what was rejected. **Add ne
 | No more UI mockups/demos; the interface is one swappable component, built for real inside the app later | Owner: mockups felt like "building a toy", overheated the Mac, took too long; only the "surfacing" moment of mockup 7 (Ravi) landed. Future review surfaces are 3D/diagram/project views of the real thing, not chat |
 | v1 order: connectors + repository of self → agent sessions as things → engines (Codex/Gemini live, limit handoff) → phone node → voice end-to-end → compute in real use → guard | Owner wants to onboard ASAP onto industrial-grade software; each component starts with a pareto-frontier research pass over X, Reddit, GitHub, HN |
 | Heavy jobs (training, builds) never on the laptop; backdesk or Colab | Scene-model training overheated the Mac; paused |
+
+## 2026-11-29 (agent sessions v1)
+
+| Decision | Why / rejected |
+|---|---|
+| **Build discovery, normalisation, search, handoff and merge ourselves in Rust (`crates/sessions`); read each engine's own store read-only.** | The files are the only interface all five engines share and formats drift fast (research/agent-sessions.md §5). Rejected: wrapping a process manager (Conductor, Crystal, Claude Squad, Vibe Kanban: Mac/worktree-bound, several shut down in 2026); converting sessions between engines' native formats (lossy, risks Claude's `parentUuid` chains). |
+| **Handoff = a words-only pack as the first prompt** (every owner prompt, touched files, newest steps verbatim, 24 KB), run as an entity agent; native resume only on the same engine and node, and Claude always `--fork-session`. | Any engine can read words; the original session file is never written. Rejected: Codex `/import` as the main path (one direction only). |
+| **A limited engine hands on to the next in the list automatically** (`--engine claude,codex,agy`); the next one gets the pack plus what the limited try did. | Owner's top pain: hitting a limit and re-explaining the project in another harness. |
+| **Status is derived, not stored**: running / waiting / done / limited from `open`, last activity, limit reset, and origin (headless `claude -p`/`codex exec` runs are never "waiting"). | 450+ of the owner's Claude sessions are scripted one-shot runs; counting them as waiting buried the real chats. |
+| **Merging two chats on one topic is a view** (`entity sessions show a b`: steps interleaved by time, provenance kept), not a file edit. | No engine merges natively; editing stores breaks them. |
+| **Cross-machine: each node reads its own stores; others see them through `session.*` events over the wire, or `--on host` over ssh now.** Phone (owner: iPad/iPhone become the main devices) = a wire node that writes `session.continue`; the node holding the session runs it. | No relay or vendor cloud (Happy/Omnara/Remote Control need one or are single-engine). Rejected: copying stores between machines (no replicas). |
+| **`ENTITY_MIND_MODEL` takes a comma list; the first logged-in engine thinks.** | backdesk has Codex and Gemini but no `claude` login; the mind should run there on whatever is logged in. |
+| `entity-sessions` is a library the core uses (second bend of "parts share only proto"); it depends only on proto. | Same reason as the store bend: one copy of the reading code for the CLI and the body. |

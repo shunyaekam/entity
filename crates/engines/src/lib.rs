@@ -19,7 +19,7 @@ mod gemini;
 pub use claude::ClaudeCli;
 pub use cmd::Cmd;
 pub use codex::Codex;
-pub use gemini::Gemini;
+pub use gemini::{Agy, Gemini};
 
 /// One piece of context. Stable parts (who you are, the rules) go first so the prefix is cacheable.
 #[derive(Debug, Clone)]
@@ -41,6 +41,9 @@ pub struct Task {
     pub tools: Vec<String>,
     /// Engine session to continue.
     pub resume: Option<String>,
+    /// With `resume`: continue in a copy, leaving the original session's file as it was (Claude
+    /// `--fork-session`; other engines ignore it).
+    pub fork: bool,
     pub cwd: Option<PathBuf>,
 }
 
@@ -94,7 +97,7 @@ pub trait Engine: Send + Sync {
     fn ready(&self) -> Result<(), String> { Ok(()) }
 }
 
-/// Pick an engine by model name: "codex[:m]", "gemini[:m]", "claude", a claude model ("haiku", "sonnet", "opus"),
+/// Pick an engine by model name: "codex[:m]", "gemini[:m]", "agy[:m]" (Antigravity), "claude", a claude model ("haiku", "sonnet", "opus"),
 /// or "cmd:<shell command>" (the prompt goes in on stdin, stdout is the reply).
 pub fn by_name(model: &str) -> Arc<dyn Engine> {
     let (head, tail) = model.split_once(':').map(|(h, t)| (h, Some(t.to_string()))).unwrap_or((model, None));
@@ -102,15 +105,28 @@ pub fn by_name(model: &str) -> Arc<dyn Engine> {
         "cmd" => Arc::new(Cmd { command: tail.unwrap_or_default() }),
         "codex" => Arc::new(Codex { model: tail }),
         "gemini" => Arc::new(Gemini { model: tail }),
+        "agy" | "antigravity" => Arc::new(Agy { model: tail }),
         "claude" | "" => Arc::new(ClaudeCli { model: tail }),
         m => Arc::new(ClaudeCli { model: Some(m.to_string()) }),
     }
 }
 
+/// The first engine in a comma list ("claude,codex,agy") that can think now, so a node runs on
+/// whichever CLI is logged in there (e.g. backdesk without `claude`). None ready: the first one,
+/// whose `ready` error the caller reports while it waits.
+pub fn first_ready(models: &str) -> Arc<dyn Engine> {
+    let names: Vec<&str> = models.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    for n in &names {
+        let e = by_name(n);
+        if e.ready().is_ok() { return e; }
+    }
+    by_name(names.first().copied().unwrap_or("claude"))
+}
+
 /// Does this error text look like a rate or usage limit?
 pub fn looks_limited(text: &str) -> bool {
     let t = text.to_lowercase();
-    ["rate limit", "rate_limit", "usage limit", "limit reached", "hit your limit", "quota", "429", "too many requests"]
+    ["rate limit", "rate_limit", "usage limit", "limit reached", "hit your limit", "quota", "429", "too many requests", "resource_exhausted"]
         .iter().any(|p| t.contains(p))
 }
 
@@ -118,6 +134,14 @@ pub fn looks_limited(text: &str) -> bool {
 pub fn classify(engine: &str, message: String) -> EngineError {
     let engine = engine.to_string();
     if looks_limited(&message) { EngineError::Limited { engine, message, resets_at: None } } else { EngineError::Failed { engine, message } }
+}
+
+pub(crate) fn clip(v: &Value, n: usize) -> Value {
+    let s = match v { Value::String(s) => s.clone(), other => other.to_string() };
+    if s.len() <= n { return json!(s); }
+    let mut end = n;
+    while !s.is_char_boundary(end) { end -= 1; }
+    json!(format!("{}…", &s[..end]))
 }
 
 /// What a line parser hands back for one line of CLI output.
@@ -241,6 +265,9 @@ mod tests {
         assert_eq!(by_name("codex").name(), "codex");
         assert_eq!(by_name("gemini:flash").name(), "gemini:flash");
         assert_eq!(by_name("cmd:echo hi").name(), "cmd");
+        assert_eq!(by_name("agy").name(), "agy");
+        assert_eq!(first_ready("cmd:true, codex").name(), "cmd", "cmd is always ready");
+        assert_eq!(first_ready("").name(), "claude");
     }
 
     #[tokio::test]

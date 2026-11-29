@@ -5,7 +5,10 @@
 //! - wire (`--wire`): `entity-wire serve` as a child, so event logs sync between paired nodes;
 //!   other nodes' new events are put on the bus (they wake the mind and reach the shell).
 //!
-//! Flags win over env: ENTITY_DEPTH_FROM, ENTITY_DEPTH_EVERY, ENTITY_VOICE, ENTITY_MIC,
+//! - sessions (on by default, `--no-sessions`): the owner's coding-agent sessions on this node →
+//!   `session.seen`; runs `session.continue` requests (body/sessions.rs).
+//!
+//! Flags win over env: ENTITY_SESSIONS (=off), ENTITY_SESSIONS_EVERY (s), ENTITY_DEPTH_FROM, ENTITY_DEPTH_EVERY, ENTITY_VOICE, ENTITY_MIC,
 //! ENTITY_FACE_DIR, ENTITY_FACE (=python), ENTITY_FACE_BIN, ENTITY_WIRE, ENTITY_WIRE_BIN.
 use entity_kernel::Kernel;
 use std::path::PathBuf;
@@ -13,12 +16,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod depth;
+pub mod sessions;
 pub mod voice;
 pub mod wire;
 
 pub use depth::From as DepthFrom;
 
-pub const FLAGS: &str = "[--no-depth | --depth-from <path|ssh:user@host[:path]>] [--voice] [--mic] [--wire]";
+pub const FLAGS: &str = "[--no-depth | --depth-from <path|ssh:user@host[:path]>] [--voice] [--mic] [--wire] [--no-sessions]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Opts {
@@ -32,6 +36,8 @@ pub struct Opts {
     pub face_dir: PathBuf,
     /// Start (or use a running) `entity-wire serve`.
     pub wire: bool,
+    /// Watch this node's agent sessions every this often; None = off.
+    pub sessions: Option<Duration>,
 }
 
 fn on(key: &str) -> bool { std::env::var(key).is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "false" | "off")) }
@@ -54,6 +60,8 @@ impl Opts {
             face_dir: std::env::var("ENTITY_FACE_DIR").map(PathBuf::from)
                 .unwrap_or_else(|_| { let p = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../face")); p.canonicalize().unwrap_or(p) }),
             wire: on("ENTITY_WIRE"),
+            sessions: (!matches!(std::env::var("ENTITY_SESSIONS").as_deref(), Ok("off" | "0" | "false" | "no")))
+                .then(|| Duration::from_secs(std::env::var("ENTITY_SESSIONS_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(15))),
         }
     }
 
@@ -74,6 +82,7 @@ impl Opts {
                 "--voice" => o.voice = true,
                 "--mic" => { o.voice = true; o.mic = true; }
                 "--wire" => o.wire = true,
+                "--no-sessions" => o.sessions = None,
                 _ => used = 0,
             }
             if used == 0 { i += 1; } else { args.drain(i..i + used); }
@@ -94,6 +103,10 @@ impl Opts {
         }
         if self.wire {
             tokio::spawn(wire::run(k.clone()));
+        }
+        if let Some(every) = self.sessions {
+            eprintln!("entity: agent sessions watched every {} s (--no-sessions to stop)", every.as_secs());
+            tokio::spawn(sessions::run(k.clone(), every));
         }
     }
 }
@@ -124,8 +137,8 @@ mod tests {
         assert_eq!(a, ["run", "--no-ws"]);
         assert!(o.voice && !o.mic && o.wire);
         assert_eq!(o.depth, Some(DepthFrom::Ssh { host: "me@box".into(), path: "~/.entity/index.sqlite".into() }));
-        let mut a: Vec<String> = ["run", "--mic", "--no-depth"].map(String::from).into();
+        let mut a: Vec<String> = ["run", "--mic", "--no-depth", "--no-sessions"].map(String::from).into();
         let o = Opts::take(&mut a).unwrap();
-        assert!(o.voice && o.mic && o.depth.is_none());
+        assert!(o.voice && o.mic && o.depth.is_none() && o.sessions.is_none());
     }
 }

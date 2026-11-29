@@ -101,7 +101,7 @@ async fn message_in_scene_choice_reply() {
     }
     std::fs::write(d.join("mind.sh"), MIND).unwrap();
     let mut child = tokio::process::Command::new(&entity)
-        .args(["run", "--no-ws", "--data"]).arg(&d)
+        .args(["run", "--no-ws", "--no-sessions", "--data"]).arg(&d)
         .env("ENTITY_NODE", "flow")
         .env("ENTITY_MIND_MODEL", std::env::var("ENTITY_FLOW_MODEL").unwrap_or_else(|_| format!("cmd:sh {}", d.join("mind.sh").display())))
         .kill_on_drop(true).spawn().unwrap();

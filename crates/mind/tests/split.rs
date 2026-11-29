@@ -29,7 +29,7 @@ async fn wait_for(what: &str, f: impl Fn() -> bool) {
 fn start(d: &Path, node: &str, extra: &[&str]) -> tokio::process::Child {
     std::fs::write(d.join("mind.sh"), MIND).unwrap();
     tokio::process::Command::new(env!("CARGO_BIN_EXE_entity"))
-        .args(["run", "--no-ws", "--no-senses", "--no-depth"]).args(extra).arg("--data").arg(d)
+        .args(["run", "--no-ws", "--no-senses", "--no-depth", "--no-sessions"]).args(extra).arg("--data").arg(d)
         .env("ENTITY_NODE", node)
         .env("ENTITY_MIND_MODEL", format!("cmd:sh {}", d.join("mind.sh").display()))
         .env("ENTITY_WIRE_BIN", "true")

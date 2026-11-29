@@ -21,7 +21,7 @@ Phases: 0 safety (exports + backup) · 1 core loop · 2 agents · 3 wire + inter
 ### 7.2 Next round
 
 **First (re-prioritised 2026-11-29): do the owner's daily work through entity.** Today that work is deep bouts in many Claude Code / Codex chats shuffled in a cramped VS Code UI, plus ads/creative work and research. Ahead of messaging senses:
-1. **Agent sessions as things**: Claude Code / Codex / Gemini as engines a session runs on; live sync/import of the existing agent session logs (`~/.claude`, `~/.codex`, Gemini) into the store and own transcript format, so any session opens, continues and merges across harnesses.
+1. **Agent sessions as things**: v1 built 2026-11-29 (`part/sessions`, architecture §4.8). Next: deploy to backdesk's service; SQLite FTS5 index for search; $ cost from ccusage's price tables; a merged-topic view in the shell (workbench); the phone node (iPad/iPhone drive sessions on backdesk over the wire: inbox, approve, steer, continue, push); ACP for live control of agents that speak it; read Antigravity step blobs and the Cursor CLI store.
 2. **Browser surface** (system WebKit/Chromium in the shell; the entity can drive it).
 3. **Workbench shell**: mockup 8 into `apps/shell` once the owner approves it.
 4. **Ads / creative workbench** (videos, instruments, variants, simulate → ✓ publish).

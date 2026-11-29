@@ -11,6 +11,18 @@ use entity_proto::Event;
 /// A hand.done at this hop or deeper never wakes the mind.
 pub const MAX_HOPS: u64 = 2;
 
+/// Agent-session events: `session.seen` wakes only for a session that just hit a limit (worth
+/// deciding a handoff); a failed `session.continued` wakes; handoff progress and requests never do
+/// (the body runs requests itself, with no model call).
+pub fn sessions_rule(ev: &Event) -> Option<bool> {
+    match ev.kind.as_str() {
+        "session.seen" => Some(ev.body["session"]["status"] == "limited"),
+        "session.continued" => Some(ev.body["ok"] != true),
+        "session.handoff" | "session.continue" => Some(false),
+        _ => None,
+    }
+}
+
 /// Some(decision) for hands events, None for everything else (the general rule decides).
 pub fn hands_rule(ev: &Event) -> Option<bool> {
     match ev.kind.as_str() {
@@ -42,5 +54,15 @@ mod tests {
         assert_eq!(hands_rule(&done(false, json!({"hand": "shell", "hop": 1}))), Some(true));
         assert_eq!(hands_rule(&done(false, json!({"hand": "shell", "hop": 2}))), Some(false), "loops stop");
         assert_eq!(hands_rule(&Event::new("n", "senses.telegram", "message.in", json!({}))), None);
+    }
+
+    #[test]
+    fn sessions_events() {
+        let ev = |k: &str, b: serde_json::Value| Event::new("n", "sessions", k, b);
+        assert_eq!(sessions_rule(&ev("session.seen", json!({"session": {"status": "waiting"}}))), Some(false));
+        assert_eq!(sessions_rule(&ev("session.seen", json!({"session": {"status": "limited"}}))), Some(true));
+        assert_eq!(sessions_rule(&ev("session.continued", json!({"ok": true}))), Some(false));
+        assert_eq!(sessions_rule(&ev("session.continued", json!({"ok": false}))), Some(true));
+        assert_eq!(sessions_rule(&ev("session.continue", json!({}))), Some(false));
     }
 }

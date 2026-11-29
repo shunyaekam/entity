@@ -1,16 +1,24 @@
-//! The bridge to the shell: a websocket on 127.0.0.1:7878 (see apps/shell/README.md).
+//! The bridge to shells and remote nodes: a websocket on 127.0.0.1:7878 (see apps/shell/README.md).
 //!
-//! Out: every event as `{"event":…}`, every `scene.set` also as `{"scene":…}`, every `scene.patch` as `{"patch":…}`, every `depth.set`
-//! as `{"depth":…}`, every transcript line as `{"transcript":…}`. On connect: the current scene,
-//! the last depth, and recent history for the debug layer.
-//! In: `{"said":"…"}` → `you.said`, `{"choice":{"id"}}` → `you.chose`, `{"touch":{"thing","gesture"?,"patch"?,"quiet"?}}` → `you.touched`
-//! (the patch is the hand patch the shell already applied; the mind's scene takes it too).
+//! Out: every event as `{"event":…}`, every `scene.set` also as `{"scene":…}`, every `scene.patch` as `{"patch":…}`,
+//! every `depth.set` as `{"depth":…}`, every transcript line as `{"transcript":…}`, and on-demand session transcripts
+//! as `{"session_transcript":{"session":…,"lines":[…]}}`. On connect: recent transcripts, recent events, indexed
+//! sessions (as `session.seen` events), the last depth, and the current scene.
+//! In:
+//! - `{"hello":{"node":"ipad"}}` → identifies the client node (events emitted get `source: "node.<name>"`)
+//! - `{"said":"…"}` or `{"said":{"text":"…","audio_ms":…,"latency_ms":…,"barge_in":…,"heard":…}}` → `you.said`
+//! - `{"choice":{"id":"…"}}` → `you.chose`
+//! - `{"touch":{"thing","gesture"?,"patch"?,"quiet"?}}` → `you.touched` (hand-only fields)
+//! - `{"continue":{"session":"…","engine":"codex,agy","text":"…","node":"…","native":false}}` → `session.continue`
+//! - `{"hush":true}` → `face.hush`
+//! - `{"session_transcript":{"session":"<id or engine:id>"}}` → replies with `{"session_transcript":…}`
 use crate::Mind;
 use entity_kernel::read_jsonl;
 use entity_proto::{Event, Scene, ScenePatch, TranscriptLine};
+use entity_sessions::{index, Index};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +29,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 const HISTORY: usize = 60;
+const INITIAL_SESSIONS: usize = 120;
 
 /// Reads new complete lines from files as they grow.
 #[derive(Default)]
@@ -50,19 +59,43 @@ pub fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Turn one message from the shell into an event, or None if it is not one we know.
+/// Sanitize a node name to `[A-Za-z0-9_-]` (docs/contracts.md §1).
+pub fn valid_node(name: &str) -> Option<String> {
+    let s = name.trim();
+    (!s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| s.to_string())
+}
+
+/// Turn one message from a shell into an event, or None if it is not one we know.
 pub fn inbound(mind: &Mind, m: &Value) -> Option<Event> {
+    inbound_for(mind, m, None)
+}
+
+/// Same as `inbound`, tagging the event's `source` with the remote node name when known.
+pub fn inbound_for(mind: &Mind, m: &Value, client_node: Option<&str>) -> Option<Event> {
     let k = &mind.k;
+    let src = match client_node.and_then(valid_node) {
+        Some(n) => format!("node.{n}"),
+        None => "shell".into(),
+    };
     let label = |id: &str, scene: &Scene| -> Value {
         scene.choices.iter().find(|c| c.id == id).map(|c| c.label.clone())
             .or_else(|| scene.things.iter().find(|t| t.id == id).map(|t| t.label.clone()))
             .map_or(Value::Null, Value::from)
     };
     if let Some(text) = m["said"].as_str() {
-        return (!text.trim().is_empty()).then(|| k.event("shell", "you.said", json!({"text": text.trim()})));
+        return (!text.trim().is_empty()).then(|| k.event(&src, "you.said", json!({"text": text.trim()})));
+    }
+    if let Some(obj) = m["said"].as_object() {
+        if let Some(text) = obj.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+            let mut body = json!({"text": text});
+            for k_opt in ["audio_ms", "latency_ms", "barge_in", "heard"] {
+                if let Some(v) = obj.get(k_opt) { body[k_opt] = v.clone(); }
+            }
+            return Some(k.event(&src, "you.said", body));
+        }
     }
     if let Some(id) = m["choice"]["id"].as_str().or(m["choice"].as_str()) {
-        return Some(k.event("shell", "you.chose", json!({"id": id, "label": label(id, &mind.scene())})));
+        return Some(k.event(&src, "you.chose", json!({"id": id, "label": label(id, &mind.scene())})));
     }
     if let Some(id) = m["touch"]["thing"].as_str() {
         // A gesture from the shell's touch kernel also carries the hand patch it already applied on
@@ -75,7 +108,20 @@ pub fn inbound(mind: &Mind, m: &Value) -> Option<Event> {
             let h = p.hand_only(&scene);
             if h != ScenePatch::default() { body["patch"] = serde_json::to_value(&h).unwrap_or_default(); }
         }
-        return Some(k.event("shell", "you.touched", body));
+        return Some(k.event(&src, "you.touched", body));
+    }
+    if let Some(c) = m["continue"].as_object() {
+        if let Some(session) = c.get("session").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let mut body = json!({"session": session});
+            if let Some(e) = c.get("engine").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) { body["engine"] = e.into(); }
+            if let Some(t) = c.get("text").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) { body["text"] = t.into(); }
+            if let Some(n) = c.get("node").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) { body["node"] = n.into(); }
+            if c.get("native").and_then(Value::as_bool) == Some(true) { body["native"] = true.into(); }
+            return Some(k.event(&src, "session.continue", body));
+        }
+    }
+    if m["hush"] == true {
+        return Some(k.event(&src, "face.hush", json!({})));
     }
     None
 }
@@ -93,7 +139,7 @@ fn outbound(ev: &Event) -> Vec<String> {
     out
 }
 
-/// What a newly connected shell gets: history first (for the debug layer), then the current scene.
+/// What a newly connected shell/node gets: history first, indexed sessions, depth, then current scene.
 fn hello(mind: &Mind) -> Vec<String> {
     let evs = mind.k.events();
     let mut lines: Vec<TranscriptLine> = jsonl_files(&mind.k.data.join("agents")).iter()
@@ -101,10 +147,41 @@ fn hello(mind: &Mind) -> Vec<String> {
         .collect();
     lines.sort_by_key(|l| l.time);
     let mut out: Vec<String> = lines.iter().skip(lines.len().saturating_sub(HISTORY)).map(|l| json!({"transcript": l}).to_string()).collect();
-    out.extend(evs.iter().skip(evs.len().saturating_sub(HISTORY)).map(|e| json!({"event": e}).to_string()));
+    let recent_evs: Vec<&Event> = evs.iter().skip(evs.len().saturating_sub(HISTORY)).collect();
+    let mut seen_sessions: HashSet<String> = HashSet::new();
+    for e in &recent_evs {
+        if e.kind == "session.seen" {
+            if let (Some(eng), Some(id)) = (e.body["session"]["engine"].as_str(), e.body["session"]["id"].as_str()) {
+                seen_sessions.insert(format!("{eng}:{id}"));
+            }
+        }
+    }
+    // Hydrate current indexed sessions so a freshly connected phone/iPad sees every session immediately.
+    let ix = Index::load(&Index::path(&mind.k.data));
+    for s in ix.sessions().into_iter().filter(|s| s.parent.is_none() && !s.headless()).take(INITIAL_SESSIONS) {
+        if !seen_sessions.contains(&s.key()) {
+            let ev = mind.k.event("sessions", "session.seen", json!({"session": s, "thing": s.thing()}));
+            out.push(json!({"event": ev}).to_string());
+        }
+    }
+    out.extend(recent_evs.into_iter().map(|e| json!({"event": e}).to_string()));
     if let Some(d) = evs.iter().rev().find(|e| e.kind == "depth.set") { out.push(json!({"depth": d.body}).to_string()); }
     out.push(json!({"scene": mind.scene()}).to_string());
     out
+}
+
+async fn session_transcript_reply(data: PathBuf, query: String) -> String {
+    let res = tokio::task::spawn_blocking(move || {
+        let ix = Index::load(&Index::path(&data));
+        let s = ix.find(&query)?;
+        let (full, lines) = index::transcript(&s)?;
+        Ok::<_, anyhow::Error>((full, lines))
+    }).await;
+    match res {
+        Ok(Ok((full, lines))) => json!({"session_transcript": {"session": full.key(), "info": full, "lines": lines}}).to_string(),
+        Ok(Err(e)) => json!({"session_transcript": {"session": "", "error": e.to_string(), "lines": []}}).to_string(),
+        Err(e) => json!({"session_transcript": {"session": "", "error": e.to_string(), "lines": []}}).to_string(),
+    }
 }
 
 /// Serve the shell on `addr` until the process ends.
@@ -148,6 +225,7 @@ pub async fn serve(mind: Arc<Mind>, addr: &str) -> anyhow::Result<()> {
 async fn client(mind: Arc<Mind>, stream: TcpStream, mut rx: broadcast::Receiver<String>) {
     let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { return };
     let (mut sink, mut source) = ws.split();
+    let mut client_node: Option<String> = None;
     for m in hello(&mind) { if sink.send(Message::text(m)).await.is_err() { return; } }
     loop {
         tokio::select! {
@@ -159,8 +237,22 @@ async fn client(mind: Arc<Mind>, stream: TcpStream, mut rx: broadcast::Receiver<
             msg = source.next() => match msg {
                 Some(Ok(Message::Text(t))) => {
                     for line in t.as_str().lines().filter(|l| !l.trim().is_empty()) {
-                        let ev = serde_json::from_str::<Value>(line).ok().and_then(|v| inbound(&mind, &v));
-                        if let Some(ev) = ev { mind.hand(&ev); let _ = mind.k.emit(ev); }
+                        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+                        if let Some(node) = v["hello"]["node"].as_str().and_then(valid_node) {
+                            client_node = Some(node);
+                            let ack = json!({"hello": {"node": mind.k.node, "protocol": 1}}).to_string();
+                            if sink.send(Message::text(ack)).await.is_err() { return; }
+                            continue;
+                        }
+                        if let Some(q) = v["session_transcript"]["session"].as_str() {
+                            let reply = session_transcript_reply(mind.k.data.clone(), q.to_string()).await;
+                            if sink.send(Message::text(reply)).await.is_err() { return; }
+                            continue;
+                        }
+                        if let Some(ev) = inbound_for(&mind, &v, client_node.as_deref()) {
+                            mind.hand(&ev);
+                            let _ = mind.k.emit(ev);
+                        }
                     }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,

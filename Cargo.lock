@@ -950,6 +950,7 @@ name = "entity-mind"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "entity-engines",
  "entity-kernel",

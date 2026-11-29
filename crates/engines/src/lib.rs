@@ -13,9 +13,11 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 mod claude;
+mod cmd;
 mod codex;
 mod gemini;
 pub use claude::ClaudeCli;
+pub use cmd::Cmd;
 pub use codex::Codex;
 pub use gemini::Gemini;
 
@@ -90,10 +92,12 @@ pub trait Engine: Send + Sync {
     fn run(&self, task: Task) -> Run;
 }
 
-/// Pick an engine by model name: "codex[:m]", "gemini[:m]", "claude", or a claude model ("haiku", "sonnet", "opus").
+/// Pick an engine by model name: "codex[:m]", "gemini[:m]", "claude", a claude model ("haiku", "sonnet", "opus"),
+/// or "cmd:<shell command>" (the prompt goes in on stdin, stdout is the reply).
 pub fn by_name(model: &str) -> Arc<dyn Engine> {
     let (head, tail) = model.split_once(':').map(|(h, t)| (h, Some(t.to_string()))).unwrap_or((model, None));
     match head {
+        "cmd" => Arc::new(Cmd { command: tail.unwrap_or_default() }),
         "codex" => Arc::new(Codex { model: tail }),
         "gemini" => Arc::new(Gemini { model: tail }),
         "claude" | "" => Arc::new(ClaudeCli { model: tail }),
@@ -234,6 +238,14 @@ mod tests {
         assert_eq!(by_name("claude").name(), "claude");
         assert_eq!(by_name("codex").name(), "codex");
         assert_eq!(by_name("gemini:flash").name(), "gemini:flash");
+        assert_eq!(by_name("cmd:echo hi").name(), "cmd");
+    }
+
+    #[tokio::test]
+    async fn cmd_engine_reads_the_prompt_on_stdin() {
+        let task = Task { agent: "a".into(), brief: "ping".into(), ..Default::default() };
+        let (text, _) = finish(by_name("cmd:sed s/ping/pong/").run(task), |_| {}).await.unwrap();
+        assert_eq!(text, "pong");
     }
 
     #[tokio::test]

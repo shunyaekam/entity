@@ -13,6 +13,7 @@ use tokio::sync::mpsc::Sender;
 
 pub mod imessage;
 pub mod mail;
+pub mod setup;
 pub mod telegram;
 
 /// Something that watches the world and sends events. Runs until the channel closes.

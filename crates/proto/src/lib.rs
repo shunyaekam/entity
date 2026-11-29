@@ -133,9 +133,9 @@ impl Job {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ThingState { Idle, Working, Needs, Done }
+pub enum ThingState { #[default] Idle, Working, Needs, Done }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SceneThing {
@@ -143,6 +143,8 @@ pub struct SceneThing {
     pub label: String,
     #[serde(default)]
     pub sub: Option<String>,
+    /// Missing = idle (models often leave it out on plain things; the whole scene must not be lost).
+    #[serde(default)]
     pub state: ThingState,
     /// node, photo, note, person, web, doc ... the true form the canvas should draw
     pub kind: String,
@@ -241,5 +243,7 @@ mod tests {
         assert!(!serde_json::to_string(&SceneThing::new("a", "A", "node", ThingState::Idle)).unwrap().contains("icon"));
         let d: Depth = serde_json::from_str(r#"{"today":[{"id":"p","label":"P","state":"working","kind":"photo"}],"clusters":[{"id":"c","name":"C","count":3,"kind":"photo"}],"span":[2007,2026]}"#).unwrap();
         assert_eq!(d.span, Some((2007, 2026)));
+        let t: SceneThing = serde_json::from_str(r#"{"id":"r","label":"Reply","kind":"message"}"#).unwrap();
+        assert_eq!(t.state, ThingState::Idle);
     }
 }

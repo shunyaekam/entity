@@ -23,7 +23,7 @@ Phases: 0 safety (exports + backup) · 1 core loop · 2 agents · 3 wire + inter
 2. ~~Show early years in depth span.~~ Done (body branch).
 3. Move compute's shared types into proto (+ other proto requests status.md §6).
 4. Connect the parts into one system: ~~mind uses wire (event logs across nodes)~~, compute over wire from the mind, ~~store feeding depth live~~, ~~face connected to `entity run`~~. Done except compute (body branch: `entity run --voice --wire`).
-5. First real sense switched on (Telegram, or WhatsApp on a burner via whatsmeow).
+5. First real sense switched on (Telegram, or WhatsApp on a burner via whatsmeow). **Ready 2026-11-29**: both built, `entity setup telegram` / `entity setup whatsapp`; waits on the owner's bot token or pairing.
 6. Move the mind to the host 24/7 (install/login `claude` there) once the wired link exists; Mac runs only the shell.
 7. Full (non-quick) hash scan of the host when it's safe (after backup).
 8. Write the permanent docs (CLAUDE.md, docs/vision|architecture|decisions|status|roadmap.md, gitignored CLAUDE.local.md; add `CLAUDE.local.md` to `.gitignore`).

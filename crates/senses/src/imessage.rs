@@ -171,6 +171,11 @@ impl Sense for IMessage {
             log("imessage", "not configured: iMessage needs macOS");
             return;
         }
+        // Reading the owner's messages is opt-in: an empty-but-present secret is not enough.
+        if self.ctx.secret("imessage").is_none() {
+            log("imessage", "not configured: write `on` to <data>/secrets/imessage to switch it on (needs Full Disk Access)");
+            return;
+        }
         let mut last: Option<i64> = self.ctx.load_state("imessage.rowid").and_then(|s| s.parse().ok());
         let mut seen: Option<SystemTime> = None;
         let mut told = false;
@@ -327,6 +332,8 @@ mod tests {
         let db = fake_db(t.path());
         let ctx = Ctx::new(t.path().join("data"), "mac");
         ctx.save_state("imessage.rowid", "1");
+        std::fs::create_dir_all(t.path().join("data/secrets")).unwrap();
+        std::fs::write(t.path().join("data/secrets/imessage"), "on").unwrap();
         let im = IMessage { ctx, db: db.clone(), every: Duration::from_millis(20) };
         add(&db, 2, Some("ping"), None, 0, 1);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
@@ -340,6 +347,8 @@ mod tests {
     #[tokio::test]
     async fn missing_db_is_not_configured() {
         let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("secrets")).unwrap();
+        std::fs::write(t.path().join("secrets/imessage"), "on").unwrap();
         let im = IMessage { ctx: Ctx::new(t.path(), "mac"), db: t.path().join("nope.db"), every: Duration::from_millis(10) };
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         tokio::time::timeout(Duration::from_secs(1), im.run(tx)).await.unwrap();

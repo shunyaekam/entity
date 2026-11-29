@@ -228,3 +228,34 @@ async fn view_patch_updates_scene_and_survives_restart() {
     // a restarted mind replays the patch onto the last scene
     assert_eq!(idle_mind(&k).scene(), s);
 }
+
+/// An engine that is not ready for its first `n` checks.
+struct NotYet { left: std::sync::atomic::AtomicUsize, checks: std::sync::atomic::AtomicUsize }
+impl Engine for NotYet {
+    fn name(&self) -> String { "notyet".into() }
+    fn run(&self, task: entity_engines::Task) -> entity_engines::Run { Fake::new(|_| Ok(String::new())).run(task) }
+    fn ready(&self) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.checks.fetch_add(1, SeqCst);
+        if self.left.load(SeqCst) == 0 { return Ok(()); }
+        self.left.fetch_sub(1, SeqCst);
+        Err("claude is not logged in".into())
+    }
+}
+
+#[tokio::test]
+async fn waits_for_login_without_crashing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let k = Kernel::open(tmp("ready"), "n").unwrap();
+    let e = Arc::new(NotYet { left: 3.into(), checks: 0.into() });
+    let ms = Duration::from_millis;
+    tokio::time::timeout(Duration::from_secs(5), wait_ready(&k, e.clone(), &[ms(1), ms(5)])).await.expect("gave up waiting");
+    assert_eq!(e.checks.load(SeqCst), 4);
+    let failed: Vec<_> = k.events().into_iter().filter(|e| e.kind == "mind.failed").collect();
+    assert_eq!(failed.len(), 1, "the wait is logged once, not every check");
+    assert!(failed[0].body["error"].as_str().unwrap().contains("not logged in"));
+    // ready from the start: no event at all
+    let k2 = Kernel::open(tmp("ready2"), "n").unwrap();
+    wait_ready(&k2, Fake::new(|_| Ok(String::new())), &[ms(1)]).await;
+    assert!(k2.events().is_empty());
+}

@@ -71,6 +71,25 @@ fn clip(s: &str, n: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// Wait until the engine can think (e.g. `claude` is logged in): check, then sleep the next delay
+/// in `backoff` (the last one repeats) and check again. The first failure is logged once as
+/// `mind.failed`, so the shell shows why the entity is silent; nothing crashes or restarts.
+pub async fn wait_ready(k: &Kernel, think: Arc<dyn Engine>, backoff: &[std::time::Duration]) {
+    let mut said = false;
+    for i in 0.. {
+        let t = think.clone();
+        let Err(why) = tokio::task::spawn_blocking(move || t.ready()).await.unwrap_or(Ok(())) else { break };
+        let wait = backoff[i.min(backoff.len() - 1)];
+        eprintln!("entity: mind waits: {why}; next check in {}s", wait.as_secs());
+        if !said {
+            said = true;
+            let _ = k.emit(k.event("mind", "mind.failed", json!({"agent": "mind", "error": why, "waiting": true})));
+        }
+        tokio::time::sleep(wait).await;
+    }
+    if said { eprintln!("entity: mind ready"); }
+}
+
 pub type Picker = Arc<dyn Fn(&str) -> Arc<dyn Engine> + Send + Sync>;
 
 pub struct Mind {

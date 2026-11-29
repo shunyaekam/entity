@@ -75,8 +75,13 @@ async fn run(data: PathBuf, ws: Option<String>, body: entity_mind::body::Opts, s
     body.start(&mind.k);
     if senses { entity_mind::supervise::start(&k); } else { eprintln!("entity: senses off (--no-senses)"); }
     entity_mind::supervise::notify_needs(&k);
+    // The bridge and the body run meanwhile; the mind starts once its engine can think
+    // (e.g. after `claude auth login`), checking every 15 s at first, then every 5 min.
+    let backoff: Vec<Duration> = [15, 30, 60, 120, 300].map(Duration::from_secs).into();
+    let think = mind.think.clone();
+    let start = async { entity_mind::wait_ready(&mind.k, think, &backoff).await; mind.run().await };
     // On Ctrl-C or SIGTERM, return: the runtime drops the body's tasks, which kills its children.
-    tokio::select! { _ = mind.run() => {}, _ = entity_mind::body::stopped() => eprintln!("entity: stopping") }
+    tokio::select! { _ = start => {}, _ = entity_mind::body::stopped() => eprintln!("entity: stopping") }
     Ok(())
 }
 

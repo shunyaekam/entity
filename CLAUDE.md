@@ -49,7 +49,7 @@ Rust workspace + Tauri v2 shell + Python voice prototype. Public, MIT OR Apache-
 - UI mockups are local HTML files, never published.
 - **Keep these docs true.** Any chat that makes or changes a decision appends it to `docs/decisions.md` (dated, with the why). Any chat that builds, changes or breaks a part updates `docs/status.md`, plus `docs/roadmap.md` if the plan moved. Personal/hardware/data facts go in `CLAUDE.local.md`.
 
-## Run it (on the Mac, for now)
+## Run it (Mac; backdesk 24/7)
 
 ```sh
 # once, if cargo isn't found in zsh:
@@ -70,4 +70,6 @@ node apps/shell/dev/replay.mjs --auto --loop          # demo without the real co
 
 On the owner's Mac, `~/.cargo/config.toml` sets `build.target-dir = ~/.cache/cargo-target` so builds stay out of iCloud-synced `~/Documents`; there, read `target/` as `~/.cache/cargo-target/`.
 
-The data dir is `~/.entity` (`ENTITY_DATA`). The mind runs on the Mac because `claude` is only installed there. It moves to backdesk once `claude` is installed there and the Ethernet link exists. Per-part commands are in [docs/architecture.md](docs/architecture.md).
+The data dir is `~/.entity` (`ENTITY_DATA`).
+
+**On backdesk (24/7):** the user service `entity` runs `entity run --no-senses --wire` (`journalctl --user -u entity -f`; update with `cd ~/entity-dev/src && git pull && sh deploy/backdesk.sh`). Its mind waits until `claude` is logged in there: `ssh -t backdesk '~/.local/bin/claude auth login'`. Shell from the Mac: `ssh -N -L 7878:127.0.0.1:7878 backdesk`, then `npm run tauri dev` as usual. Details and wire pairing: [docs/architecture.md](docs/architecture.md) §4.1 "Run it on backdesk".

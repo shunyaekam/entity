@@ -4,7 +4,7 @@ Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain 
 
 What exists right now. **Update this whenever a part is built, changed or found broken.**
 
-_Last updated: 2026-11-29 (the hand: touch kernel, branch `fast-hand`), 103 Rust tests (`cargo test --workspace`) + 12 JS tests (`cd apps/shell && npm test`) + 3 Go tests passing._
+_Last updated: 2026-11-29 (backdesk 24/7 run, branch `part/backdesk-run`), 105 Rust tests (104 on Linux) (`cargo test --workspace`) + 12 JS tests (`cd apps/shell && npm test`) + 3 Go tests passing._
 
 ## Built vs not built (as of `9a75a8c`)
 | Part | Status | Where |
@@ -29,8 +29,10 @@ _Last updated: 2026-11-29 (the hand: touch kernel, branch `fast-hand`), 103 Rust
 | node app on iPad/iPhone/Android/Linux desktop | **not built** | — |
 | browser surface / Chrome extension | **not built** | — |
 | backup | **not built** (deferred by user) | — |
+| **backdesk 24/7 run** | **running** (2026-11-29): user unit `entity` (`entity run --no-senses --wire`, linger, restart on failure, journal); bridge on 127.0.0.1:7878, reached from the Mac by ssh tunnel; depth from the local index; wire serving (not paired yet). `claude` 2.1.332 installed natively, **not logged in**: the mind waits (`Engine::ready`) until the owner runs `claude auth login` there | `deploy/`, architecture §4.1 |
 
 ## Known bugs / rough edges (as of `9a75a8c`)
+- **backdesk run**: the mind's first real call there has not happened (waits for the owner's login). Mac↔backdesk wire pairing not done yet (commands ready). The mind's `claude` on backdesk uses the owner's `~/.claude` (old Hermes-era config, plugins, hooks) — same isolation issue as on the Mac. Events said while the mind waits for login are logged but not answered. The depth reader leaves `index.sqlite-wal/-shm` next to the index (read-only open of a WAL db).
 - **The hand (fast-hand)**: checked in headless Chrome only, not yet in the Tauri WKWebView (pointer capture into sandboxed view frames differs; the shell also takes forwarded pointer events from views to cover it). No touchscreen two-finger pinch (trackpad ctrl+wheel only). Hand `at`/`z` are drawn for things, the main person, flow nodes and views; depth items ("today") still only send a plain tap. Thrown things clamp inside the screen; there is no bounce or sound yet. `dev/touch-check.mjs` depends on headless input timing: a run can occasionally miss a target (re-run).
 - **Views (genui-view)**: the sandbox (no parent access, no storage, no fetch/WebSocket/remote images, opaque origin) was checked in headless Chrome only, not yet in the Tauri WKWebView. A leaving view shrinks toward the generic field spot (the people cluster), not a place of its own. Touching inside a view does not reach the mind (no postMessage bridge; only its label is touchable). Haiku as mind updated a view with a whole `scene.set` instead of a `patch` (same result on screen). A view costs 4–12 s of mind time (see research/generative-ui.md §6).
 - (Low priority, owner does not mind) **Mind's `claude` inherits the user's personal Claude config/memory**: a real-looking personal email address appeared in a worker brief during the bridge test (only in a /tmp data dir, not git). Fix planned: run the mind's `claude` with an isolated config so it only knows what entity gives it. **Not fixed yet.**

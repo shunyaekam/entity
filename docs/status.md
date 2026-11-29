@@ -16,7 +16,7 @@ _Last updated: 2026-11-29, main = `9a75a8c`, 71 tests passing._
 | store | **built** (scan full/quick, watch, query, dups, FUSE lenses Linux-only, hash, depth) | `crates/store` |
 | wire | **built** (iroh pairing, blobs, event-log gossip sync, JSON RPC) | `crates/wire` |
 | compute | **built** (adverts, rules/scorer placement, runner, result cache, env hash, SSH + wire transports) | `crates/compute`, `docs/compute.md` |
-| shell (canvas) | **built** for Mac (Tauri v2); canvas is inside the shell, not a separate part | `apps/shell` |
+| shell (canvas) | **built** for Mac (Tauri v2); every kind drawn in its true form (`src/forms.js`, gallery `dev/forms.html`) | `apps/shell` |
 | senses | **built**: Telegram, iMessage, mail (IMAP IDLE). Mock-tested only; WhatsApp not built | `crates/senses` |
 | hands | **partial**: shell, message.out (Telegram/iMessage), open. No browser/GUI/Android hands | `crates/hands` |
 | presence | **partial**: ntfy push only. No Live Activities/CallKit/FCM | `crates/presence` |

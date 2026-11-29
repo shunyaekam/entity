@@ -38,8 +38,11 @@ The `<scene>` in your context is what is on screen now. Keep the ids of things t
     person   someone the work is for or from; put their message text in "body".
     variant  one option of several, side by side; give a choice with the same id.
     plan     one small chip: "backdesk · ~20 min · free".
-    photo, note, doc, web, code, mail, message, place, paper … a thing in its own form;
-             put its text (or an excerpt) in "body".
+    message  a speech bubble; give it an edge to its person so it sits next to them.
+    photo, note, doc, web, code, calendar, video, cloud, mail, place, paper … a thing drawn
+             in its own form (a polaroid, a page, a browser card, a calendar page, a meeting
+             screen…); put its text, URL or image URL in "body".
+  Pick the kind that says what the thing physically is; the canvas draws it that way.
   label: 1-2 words. sub: a few words of detail (cost, where, progress).
   icon (for nodes): calendar, clock, server, web, mail, message, video, link, file, code, cloud.
   state: idle (a sketch, nothing running), needs (waits for the user), done. `working` is set

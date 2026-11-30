@@ -1,23 +1,23 @@
-# entity on backdesk: everything but the mind, 24/7, as a user service (the mind runs on the Mac,
-# where `claude` is logged in; it handles backdesk's events over the wire and catches up after sleep).
+# entity on backdesk: 24/7 core + mind (on Codex by default, since codex is signed in here),
+# depth index, agent sessions watcher, wire, and token-gated WebSocket bridge.
 # Install: deploy/backdesk.sh (builds, copies binaries to ~/entity-dev/bin, enables this unit).
 # Logs: journalctl --user -u entity -f
 [Unit]
-Description=entity core without the mind (entity run --no-mind)
+Description=entity 24/7 core + mind (Codex)
 After=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
 Environment=ENTITY_DATA=%h/.entity
 Environment=ENTITY_CLAUDE=%h/.local/bin/claude
+Environment=ENTITY_MIND_MODEL=codex
+Environment=ENTITY_WORKER_MODEL=codex
 Environment=PATH=%h/.nvm/versions/node/v26.7.0/bin:%h/.local/bin:%h/entity-dev/bin:/usr/local/bin:/usr/bin:/bin
-# Bridge stays on 127.0.0.1:7878 (reach it with an ssh tunnel). Depth from ~/.entity/index.sqlite.
-# Agent sessions watcher is on by default (codex/gemini on PATH via nvm node v26.7.0).
+# Bridge listens on 127.0.0.1:7878 (protected by ~/.entity/secrets/bridge_token; exposed via `tailscale serve --https=7878`).
+# Depth from ~/.entity/index.sqlite. Agent sessions watcher is on by default.
 # Senses off until the owner switches one on; --wire so paired nodes sync event logs.
-# --no-mind: one mind per body, and it is on the Mac. To move the mind here later: log in
-# (`~/.local/bin/claude auth login` or set ENTITY_MIND_MODEL=codex), drop --no-mind, stop
-# `entity run` on the Mac, then `systemctl --user daemon-reload && systemctl --user restart entity`.
-ExecStart=%h/entity-dev/bin/entity run --no-senses --no-mind --wire
+# One mind per body: if you run `entity run` on the Mac, pass `--no-mind` on the Mac (or revert this unit to `--no-mind`).
+ExecStart=%h/entity-dev/bin/entity run --no-senses --wire
 Restart=on-failure
 RestartSec=10
 Nice=5

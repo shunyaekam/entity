@@ -25,6 +25,36 @@ public final class WebSocketTransport: NodeTransport, @unchecked Sendable {
         return request
     }
 
+    /// Build an authenticated `GET /blob/<hash>[?thumb=N]` request matching the bridge origin.
+    public static func makeBlobRequest(for identity: NodeIdentity, hash: String, thumb: Int? = nil) -> URLRequest? {
+        guard var comps = URLComponents(string: identity.bridgeURL),
+              let scheme = comps.scheme else {
+            return nil
+        }
+        if scheme == "wss" { comps.scheme = "https" }
+        else if scheme == "ws" { comps.scheme = "http" }
+        else if scheme != "http" && scheme != "https" { return nil }
+
+        let cleanHash = hash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHash.isEmpty else { return nil }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        let encoded = cleanHash.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanHash
+        comps.percentEncodedPath = "/blob/\(encoded)"
+        if let thumb {
+            comps.queryItems = [URLQueryItem(name: "thumb", value: "\(thumb)")]
+        } else {
+            comps.queryItems = nil
+        }
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        if let tok = identity.bridgeToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
     public init() {
         var mc: AsyncStream<BridgeInbound>.Continuation!
         var sc: AsyncStream<ConnectionState>.Continuation!
@@ -45,10 +75,15 @@ public final class WebSocketTransport: NodeTransport, @unchecked Sendable {
     public func send(_ message: BridgeOutbound) async {
         await actor.enqueue(message)
     }
+
+    public func fetchBlob(hash: String, thumb: Int?) async throws -> BlobPayload {
+        try await actor.fetchBlob(hash: hash, thumb: thumb)
+    }
 }
 
 private actor TransportActor {
     private let session: URLSession
+    private var currentIdentity: NodeIdentity?
     private var task: URLSessionWebSocketTask?
     private var runLoop: Task<Void, Never>?
     private var pingLoop: Task<Void, Never>?
@@ -69,10 +104,24 @@ private actor TransportActor {
         stateCont: AsyncStream<ConnectionState>.Continuation
     ) {
         stopInternal()
+        currentIdentity = identity
         active = true
         runLoop = Task { [weak self] in
             await self?.connectionLoop(identity: identity, msgCont: msgCont, stateCont: stateCont)
         }
+    }
+
+    func fetchBlob(hash: String, thumb: Int?) async throws -> BlobPayload {
+        guard let id = currentIdentity,
+              let req = WebSocketTransport.makeBlobRequest(for: id, hash: hash, thumb: thumb) else {
+            throw BlobFetchError.invalidRequest
+        }
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            throw BlobFetchError.httpStatus(http.statusCode)
+        }
+        let ct = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+        return BlobPayload(data: data, contentType: ct)
     }
 
     func stop(stateCont: AsyncStream<ConnectionState>.Continuation) {

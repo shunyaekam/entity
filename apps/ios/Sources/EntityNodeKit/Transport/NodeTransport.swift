@@ -84,6 +84,23 @@ public enum BridgeOutbound: Equatable, Sendable {
     case hush
 }
 
+/// Content-addressed bytes fetched for a store hash (`GET /blob/{hash}` now, `iroh-blobs` later).
+public struct BlobPayload: Sendable {
+    public let data: Data
+    public let contentType: String
+
+    public init(data: Data, contentType: String) {
+        self.data = data
+        self.contentType = contentType
+    }
+}
+
+public enum BlobFetchError: Error, Sendable {
+    case unavailable
+    case invalidRequest
+    case httpStatus(Int)
+}
+
 /// Protocol boundary isolating all UI, SessionStore, Scene, and Voice logic from the network layer.
 /// Replace `WebSocketTransport` with `IrohTransport` (FFI/UniFFI over `crates/wire`) without touching any upper layer.
 public protocol NodeTransport: AnyObject, Sendable {
@@ -94,6 +111,13 @@ public protocol NodeTransport: AnyObject, Sendable {
     func connect(identity: NodeIdentity) async
     func disconnect() async
     func send(_ message: BridgeOutbound) async
+    func fetchBlob(hash: String, thumb: Int?) async throws -> BlobPayload
+}
+
+public extension NodeTransport {
+    func fetchBlob(hash: String, thumb: Int?) async throws -> BlobPayload {
+        throw BlobFetchError.unavailable
+    }
 }
 
 /// Wire-protocol JSON encoding/decoding shared by WebSocketTransport and tests.

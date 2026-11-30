@@ -43,6 +43,8 @@ public final class NodeController {
     private var messageTask: Task<Void, Never>?
     private var stateTask: Task<Void, Never>?
     private var thinkingTimeoutTask: Task<Void, Never>?
+    private var blobCache: [String: BlobPayload] = [:]
+    private var blobCacheOrder: [String] = []
 
     public init(
         transport: NodeTransport? = nil,
@@ -174,6 +176,35 @@ public final class NodeController {
     }
 
     // MARK: - Outbound actions
+
+    /// Extract a content-addressed store hash (`hash:b3:...`, `hash:q:...`, `b3:...`, `q:...`) from a thing's body.
+    nonisolated public static func extractBlobHash(from body: String?) -> String? {
+        guard let raw = body?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let firstLine = raw.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? raw
+        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("hash:") {
+            let h = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return h.isEmpty ? nil : h
+        }
+        if (trimmed.hasPrefix("b3:") || trimmed.hasPrefix("q:")), !trimmed.contains(" ") {
+            return trimmed
+        }
+        return nil
+    }
+
+    /// Fetch content-addressed bytes for a store hash (cached in memory for crisp 60fps canvas rendering).
+    public func fetchBlob(hash: String, thumb: Int? = nil) async -> BlobPayload? {
+        let key = "\(hash)|\(thumb ?? 0)"
+        if let cached = blobCache[key] { return cached }
+        guard let payload = try? await transport.fetchBlob(hash: hash, thumb: thumb) else { return nil }
+        blobCache[key] = payload
+        blobCacheOrder.append(key)
+        if blobCacheOrder.count > 64, let oldest = blobCacheOrder.first {
+            blobCacheOrder.removeFirst()
+            blobCache.removeValue(forKey: oldest)
+        }
+        return payload
+    }
 
     /// Send typed or spoken text (`you.said`).
     public func sendSaid(_ text: String) async {

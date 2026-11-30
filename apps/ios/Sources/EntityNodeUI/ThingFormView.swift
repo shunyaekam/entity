@@ -1,20 +1,35 @@
 import EntityNodeKit
 import SwiftUI
 import WebKit
+#if os(iOS)
+import PDFKit
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 /// Renders a `SceneThing` in its true visual form (`apps/shell/README.md`, `apps/shell/src/forms.js`):
-/// server/node, person, message, code/terminal, web, calendar, note/doc, photo, plan, variant, view (sandboxed WKWebView).
+/// server/node, person, message, code/terminal, photo (real blob), pdf/doc/note (real PDFKit/text blob),
+/// plan, variant, and view (sandboxed WKWebView).
 public struct ThingFormView: View {
     public let thing: SceneThing
     public let isFocused: Bool
     public let isDimmed: Bool
     public let stackCount: Int
+    public let fetchBlob: (@Sendable (String, Int?) async -> BlobPayload?)?
 
-    public init(thing: SceneThing, isFocused: Bool = false, isDimmed: Bool = false, stackCount: Int = 0) {
+    public init(
+        thing: SceneThing,
+        isFocused: Bool = false,
+        isDimmed: Bool = false,
+        stackCount: Int = 0,
+        fetchBlob: (@Sendable (String, Int?) async -> BlobPayload?)? = nil
+    ) {
         self.thing = thing
         self.isFocused = isFocused
         self.isDimmed = isDimmed
         self.stackCount = stackCount
+        self.fetchBlob = fetchBlob
     }
 
     private var accent: Color { EntityTheme.color(for: thing.state) }
@@ -65,14 +80,21 @@ public struct ThingFormView: View {
     }
 
     private var cardWidth: CGFloat {
-        if thing.kind == "view" {
+        let kind = thing.kind.lowercased()
+        if kind == "view" {
             if let sz = thing.size, sz.count == 2 {
-                return CGFloat(min(320, max(190, sz[0])))
+                return CGFloat(min(isOpen ? 460 : 340, max(210, sz[0])))
             }
-            return isOpen ? 268 : 210
+            return isOpen ? 360 : 270
         }
         if isPutAway { return 120 }
-        return isOpen ? 228 : 172
+        if kind == "photo" || kind == "image" {
+            return isOpen ? 280 : 196
+        }
+        if kind == "pdf" || kind == "doc" || kind == "note" || kind == "paper" {
+            return isOpen ? 272 : 192
+        }
+        return isOpen ? 240 : 178
     }
 
     @ViewBuilder
@@ -84,6 +106,10 @@ public struct ThingFormView: View {
             messageCard
         case "code", "terminal":
             codeCard
+        case "photo", "image":
+            photoCard
+        case "pdf", "doc", "note", "paper", "file":
+            artifactDocCard
         case "view":
             sandboxedViewCard
         case "variant":
@@ -284,14 +310,66 @@ public struct ThingFormView: View {
         .padding(10)
     }
 
+    /// Real photo rendered from content-addressed store blob (`GET /blob/{hash}?thumb=...`).
+    private var photoCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let hash = NodeController.extractBlobHash(from: thing.body), let fetchBlob {
+                BlobPhotoView(hash: hash, thumb: isOpen ? 960 : 480, height: isOpen ? 210 : 136, fetchBlob: fetchBlob)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(EntityTheme.elevated)
+                    Image(systemName: "photo")
+                        .font(.system(size: 24))
+                        .foregroundStyle(EntityTheme.inkDim)
+                }
+                .frame(height: isOpen ? 160 : 104)
+            }
+            headerStrip
+            if let sub = thing.sub, !sub.isEmpty {
+                Text(sub)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(EntityTheme.inkMuted)
+                    .lineLimit(1)
+            }
+        }
+        .padding(8)
+    }
+
+    /// Real PDF / note / document rendered from content-addressed blob or inline text.
+    private var artifactDocCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerStrip
+            if let sub = thing.sub, !sub.isEmpty {
+                Text(sub)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(EntityTheme.inkMuted)
+                    .lineLimit(1)
+            }
+            if let hash = NodeController.extractBlobHash(from: thing.body), let fetchBlob {
+                BlobDocumentView(hash: hash, isOpen: isOpen, fetchBlob: fetchBlob)
+            } else if let body = thing.body, !body.isEmpty {
+                Text(body)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(EntityTheme.ink.opacity(0.92))
+                    .lineLimit(isOpen ? 10 : 3)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(EntityTheme.elevated))
+            }
+        }
+        .padding(10)
+    }
+
     /// Model-written HTML/SVG `view` rendered in a sandboxed WKWebView (CSP `default-src 'none'`, no network)
     /// inside an 8pt grip frame so every gesture still works cleanly on the frame (`docs/interaction.md`).
     private var sandboxedViewCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             headerStrip
             let h: CGFloat = {
-                if let sz = thing.size, sz.count == 2 { return CGFloat(min(240, max(110, sz[1]))) }
-                return isOpen ? 180 : 120
+                if let sz = thing.size, sz.count == 2 { return CGFloat(min(isOpen ? 320 : 240, max(130, sz[1]))) }
+                return isOpen ? 240 : 168
             }()
             if let html = thing.body, !html.isEmpty {
                 SandboxedHTMLView(html: html)
@@ -388,4 +466,145 @@ private struct IOSWebView: UIViewRepresentable {
         uiView.loadHTMLString(html, baseURL: nil)
     }
 }
+
+private struct IOSPDFPageView: UIViewRepresentable {
+    let data: Data
+
+    func makeUIView(context: Context) -> PDFView {
+        let v = PDFView()
+        v.autoScales = true
+        v.displayMode = .singlePage
+        v.backgroundColor = .clear
+        v.document = PDFDocument(data: data)
+        return v
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        if uiView.document == nil {
+            uiView.document = PDFDocument(data: data)
+        }
+    }
+}
 #endif
+
+private struct BlobPhotoView: View {
+    let hash: String
+    let thumb: Int
+    let height: CGFloat
+    let fetchBlob: @Sendable (String, Int?) async -> BlobPayload?
+
+    @State private var payload: BlobPayload? = nil
+    @State private var failed = false
+
+    var body: some View {
+        ZStack {
+            EntityTheme.elevated
+            if let data = payload?.data, let img = decodeImage(data) {
+                img
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
+                    .clipped()
+            } else if failed {
+                Image(systemName: "photo.badge.exclamationmark")
+                    .font(.system(size: 18))
+                    .foregroundStyle(EntityTheme.inkDim)
+            } else {
+                ProgressView()
+                    .tint(EntityTheme.cyan)
+            }
+        }
+        .frame(height: height)
+        .task(id: "\(hash)|\(thumb)") {
+            failed = false
+            if let res = await fetchBlob(hash, thumb) {
+                payload = res
+            } else {
+                failed = true
+            }
+        }
+    }
+
+    private func decodeImage(_ data: Data) -> Image? {
+        #if os(iOS)
+        guard let ui = UIImage(data: data) else { return nil }
+        return Image(uiImage: ui)
+        #elseif os(macOS)
+        guard let ns = NSImage(data: data) else { return nil }
+        return Image(nsImage: ns)
+        #else
+        return nil
+        #endif
+    }
+}
+
+private struct BlobDocumentView: View {
+    let hash: String
+    let isOpen: Bool
+    let fetchBlob: @Sendable (String, Int?) async -> BlobPayload?
+
+    @State private var payload: BlobPayload? = nil
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let payload {
+                if payload.contentType.lowercased().contains("pdf") {
+                    #if os(iOS)
+                    IOSPDFPageView(data: payload.data)
+                        .frame(height: isOpen ? 210 : 120)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    #else
+                    pdfStub
+                    #endif
+                } else if payload.contentType.lowercased().hasPrefix("image/") {
+                    BlobPhotoView(hash: hash, thumb: isOpen ? 960 : 480, height: isOpen ? 180 : 110, fetchBlob: fetchBlob)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else {
+                    let preview = String(decoding: payload.data.prefix(2048), as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    Text(preview.isEmpty ? "(binary file · \(payload.data.count) B)" : preview)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(EntityTheme.ink.opacity(0.92))
+                        .lineLimit(isOpen ? 12 : 4)
+                        .padding(7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(EntityTheme.elevated))
+                }
+            } else if failed {
+                Text("Unavailable")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(EntityTheme.inkDim)
+            } else {
+                HStack(spacing: 6) {
+                    ProgressView().scaleEffect(0.7).tint(EntityTheme.cyan)
+                    Text("Loading…")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(EntityTheme.inkDim)
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .task(id: hash) {
+            failed = false
+            if let res = await fetchBlob(hash, nil) {
+                payload = res
+            } else {
+                failed = true
+            }
+        }
+    }
+
+    private var pdfStub: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "doc.richtext")
+                .foregroundStyle(EntityTheme.amber)
+            Text("PDF Document")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(EntityTheme.inkMuted)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 6).fill(EntityTheme.elevated))
+    }
+}

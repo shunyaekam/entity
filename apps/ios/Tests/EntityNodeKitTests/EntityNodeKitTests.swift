@@ -317,6 +317,14 @@ final class EntityNodeKitTests: XCTestCase {
 
         let badScheme = NodeIdentity(name: "iphone", endpointPublicKeyHex: "aa", bridgeURL: "https://example.com")
         XCTAssertNil(WebSocketTransport.makeRequest(for: badScheme))
+
+        let blobReq = WebSocketTransport.makeBlobRequest(for: withTok, hash: "b3:abc123", thumb: 480)
+        XCTAssertEqual(blobReq?.url?.absoluteString, "https://backdesk.example.ts.net/blob/b3:abc123?thumb=480")
+        XCTAssertEqual(blobReq?.value(forHTTPHeaderField: "Authorization"), "Bearer secret123")
+
+        XCTAssertEqual(NodeController.extractBlobHash(from: "hash:b3:deadbeef"), "b3:deadbeef")
+        XCTAssertEqual(NodeController.extractBlobHash(from: "q:123456\nCaption line"), "q:123456")
+        XCTAssertNil(NodeController.extractBlobHash(from: "Plain message text"))
     }
 
     @MainActor

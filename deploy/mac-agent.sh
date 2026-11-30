@@ -1,32 +1,30 @@
 #!/bin/sh
-# Optional: start the Mac half of entity at login (the mind; backdesk runs the rest 24/7).
+# Start the Mac node at login (`--no-mind --no-senses --no-depth --wire` by default because
+# backdesk owns the 24/7 mind). Streams live Mac coding-agent sessions (`session.seen`) over
+# entity-wire to backdesk/iOS and executes remote `session.continue` requests on this Mac.
 #   sh deploy/mac-agent.sh enable    write ~/Library/LaunchAgents/dev.entity.run.plist and load it
 #   sh deploy/mac-agent.sh disable   unload and remove it
 #   sh deploy/mac-agent.sh status
-# Off by default. Runs `entity run --wire` with depth from backdesk; logs to ~/.entity/entity.log.
-# Env at enable time: ENTITY_BIN (default ~/.cache/cargo-target/release/entity),
-# ENTITY_DEPTH_FROM (default ssh:user01@backdesk), ENTITY_CLAUDE (default: the `claude` on PATH).
+# Set ENTITY_MIND=on to run the mind locally instead.
 set -e
 label=dev.entity.run
 plist="$HOME/Library/LaunchAgents/$label.plist"
 case "$1" in
 enable)
   bin="${ENTITY_BIN:-$HOME/.cache/cargo-target/release/entity}"
-  [ -x "$bin" ] || { echo "no $bin: build it first (cargo build --release)"; exit 1; }
-  claude="${ENTITY_CLAUDE:-$(zsh -lic 'whence -p claude' 2>/dev/null | tail -1)}"
-  [ -n "$claude" ] || { echo "claude not found: set ENTITY_CLAUDE=/path/to/claude"; exit 1; }
+  [ -x "$bin" ] || { echo "no $bin: build it first (taskpolicy -b cargo gc build --release -j 2 -p entity-mind -p entity-wire)"; exit 1; }
+  mind_mode="${ENTITY_MIND:-off}"
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/.entity"
   cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key><array><string>$bin</string><string>run</string><string>--wire</string></array>
+  <key>ProgramArguments</key><array><string>$bin</string><string>run</string><string>--no-ws</string><string>--no-senses</string><string>--no-depth</string><string>--wire</string></array>
   <key>EnvironmentVariables</key><dict>
     <key>ENTITY_DATA</key><string>$HOME/.entity</string>
-    <key>ENTITY_DEPTH_FROM</key><string>${ENTITY_DEPTH_FROM:-ssh:user01@backdesk}</string>
-    <key>ENTITY_CLAUDE</key><string>$claude</string>
-    <key>PATH</key><string>$(dirname "$claude"):$(dirname "$bin"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>ENTITY_MIND</key><string>$mind_mode</string>
+    <key>PATH</key><string>$(dirname "$bin"):$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

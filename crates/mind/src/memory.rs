@@ -206,16 +206,16 @@ pub fn recall(data: &Path, query: &str) -> Option<String> {
     let mut hits: Vec<String> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
 
-    // 1. SQLite FTS5 index (if present).
+    // 1. SQLite FTS5 index (if present) — includes content hash so the mind can render real photos/PDFs/notes via `body: "hash:<hash>"`.
     let sqlite = data.join("index.sqlite");
     if sqlite.is_file() {
         if let Ok(ix) = StoreIndex::open(&sqlite) {
-            if let Ok(rows) = ix.fts_search(&kws, 5) {
-                for (name, path, snippet) in rows {
+            if let Ok(rows) = ix.fts_search(&kws, 6) {
+                for (hash, kind, name, path, snippet) in rows {
                     if seen_paths.insert(path.clone()) {
                         let shown_path = path.strip_prefix(&data.display().to_string()).unwrap_or(&path).trim_start_matches('/');
                         let body = if snippet.trim().is_empty() { name } else { clip_str(&snippet, 260) };
-                        hits.push(format!("- [index] {shown_path}: {body}"));
+                        hits.push(format!("- [{kind} hash:{hash}] {shown_path}: {body}"));
                     }
                 }
             }

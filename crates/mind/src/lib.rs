@@ -295,18 +295,56 @@ impl Mind {
         out
     }
 
-    /// One wake: one engine call, then act.
+    /// One wake: one engine call (plus optional parallel local draft via `ENTITY_DRAFT_MODEL`), then act.
     pub async fn handle(self: &Arc<Self>, ev: &Event) {
         let _ = self.k.emit(self.k.event("mind", "mind.thinking", json!({"for": ev.id, "kind": ev.kind})));
+        let ctx = self.context(ev);
+
+        // Optional local fast scene draft (`ENTITY_DRAFT_MODEL`, e.g. `local:qwen3-1.7b` on Mac MLX):
+        // races in parallel on `you.said`; never emits outward choices; cancelled the instant the main mind finishes.
+        let main_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let draft_handle = if ev.kind == "you.said" {
+            std::env::var("ENTITY_DRAFT_MODEL").ok().filter(|s| !s.trim().is_empty()).map(|model| {
+                let eng = (self.pick)(model.trim());
+                let me = self.clone();
+                let done_flag = main_done.clone();
+                let draft_ctx = ctx.clone();
+                let cwd = self.k.data.clone();
+                tokio::spawn(async move {
+                    let t = Task {
+                        agent: "draft".into(),
+                        brief: "Draft one fast visual Scene JSON line only (no spawn, no hand, no choices).".into(),
+                        context: draft_ctx,
+                        cwd: Some(cwd),
+                        ..Default::default()
+                    };
+                    if let Ok((text, _)) = finish(eng.run(t), |_| {}).await {
+                        if done_flag.load(std::sync::atomic::Ordering::SeqCst) { return; }
+                        for a in parse_actions(&text) {
+                            if let Action::Scene(mut s) = a {
+                                s.choices.clear();
+                                let _ = me.set_scene(s);
+                                break;
+                            }
+                        }
+                    }
+                })
+            })
+        } else {
+            None
+        };
+
         let task = Task {
             agent: "mind".into(),
             brief: "Respond to the event with action lines.".into(),
-            context: self.context(ev),
+            context: ctx,
             cwd: Some(self.k.data.clone()),
             ..Default::default()
         };
         let run = self.think.run(task);
         let result = finish(run, |l| { let _ = self.transcript.lock().unwrap().write(l); }).await;
+        main_done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = draft_handle { h.abort(); }
         let ok = result.is_ok();
         match result {
             Ok((text, _)) => {

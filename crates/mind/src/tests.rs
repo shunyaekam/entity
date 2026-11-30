@@ -351,6 +351,46 @@ async fn bridge_bearer_token_rejects_unauth_and_accepts_valid() {
     let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/?token=s3cr3t-tok"))
         .await.expect("valid query token should connect");
     let _ = ws2.close(None).await;
+
+    // 5. Content-addressed /blob/{hash}: 401 without auth, 200 with valid Bearer, 404 on miss
+    let sample = d.join("sample_note.md");
+    std::fs::write(&sample, b"# Yang-Mills\nMass gap bound.").unwrap();
+    let ix = entity_store::Index::open(&d.join("index.sqlite")).unwrap();
+    ix.put(&entity_store::db::Record {
+        node: "backdesk".into(),
+        path: sample.display().to_string(),
+        size: 28,
+        mtime: 100,
+        hash: "b3:deadbeef01".into(),
+        kind: "note".into(),
+        arrived: 100,
+        time: Some(100),
+        source: "icloud".into(),
+        made: true,
+        text: Some("Yang-Mills mass gap bound".into()),
+    }).unwrap();
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn raw_get(addr: std::net::SocketAddr, path: &str, auth: Option<&str>) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if let Some(a) = auth { req.push_str(&format!("Authorization: Bearer {a}\r\n")); }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    let r_unauth = raw_get(addr, "/blob/b3:deadbeef01", None).await;
+    assert!(r_unauth.starts_with("HTTP/1.1 401"), "expected 401, got {r_unauth}");
+
+    let r_ok = raw_get(addr, "/blob/hash:b3:deadbeef01", Some("s3cr3t-tok")).await;
+    assert!(r_ok.starts_with("HTTP/1.1 200"), "expected 200, got {r_ok}");
+    assert!(r_ok.contains("text/markdown") && r_ok.contains("Mass gap bound."));
+
+    let r_miss = raw_get(addr, "/blob/b3:nope", Some("s3cr3t-tok")).await;
+    assert!(r_miss.starts_with("HTTP/1.1 404"), "expected 404, got {r_miss}");
 }
 
 #[tokio::test]

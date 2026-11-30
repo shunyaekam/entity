@@ -71,7 +71,10 @@ public struct SceneCanvasView: View {
                                 thing: thing,
                                 isFocused: isFocused,
                                 isDimmed: isDimmed,
-                                stackCount: stackCount
+                                stackCount: stackCount,
+                                fetchBlob: { [controller] hash, thumb in
+                                    await controller.fetchBlob(hash: hash, thumb: thumb)
+                                }
                             )
                             .position(livePos)
                             .zIndex(zOrder(for: thing, isFocused: isFocused))

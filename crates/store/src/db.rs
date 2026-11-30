@@ -192,8 +192,8 @@ impl Index {
     }
 
     /// Fast FTS5 recall over `fts(name, path, text)` for any of `terms` (OR-joined prefix phrases).
-    /// Returns `(name, path, snippet)` ordered by BM25 rank.
-    pub fn fts_search(&self, terms: &[String], limit: usize) -> Result<Vec<(String, String, String)>> {
+    /// Returns `(hash, kind, name, path, snippet)` ordered by BM25 rank.
+    pub fn fts_search(&self, terms: &[String], limit: usize) -> Result<Vec<(String, String, String, String, String)>> {
         if terms.is_empty() || limit == 0 {
             return Ok(vec![]);
         }
@@ -203,16 +203,33 @@ impl Index {
             .collect::<Vec<_>>()
             .join(" OR ");
         let mut st = self.conn.prepare(
-            "SELECT name, path, snippet(fts, 2, '', '', '…', 28) FROM fts WHERE fts MATCH ?1 ORDER BY bm25(fts) LIMIT ?2",
+            "SELECT t.hash, t.kind, fts.name, l.path, coalesce(snippet(fts, 2, '', '', '…', 28), '')
+             FROM fts
+             JOIN locations l ON l.id = fts.rowid
+             JOIN things t ON t.hash = l.hash
+             WHERE fts MATCH ?1
+             ORDER BY bm25(fts)
+             LIMIT ?2",
         )?;
         let rows = st.query_map(params![match_expr, limit as i64], |r| {
             Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Resolve a content hash (`b3:...` or `q:...`) to a local file path and kind on `node`.
+    pub fn path_for_hash(&self, hash: &str, node: &str) -> Result<Option<(String, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT l.path, t.kind FROM locations l JOIN things t ON t.hash = l.hash
+             WHERE l.hash = ?1 ORDER BY (l.node = ?2) DESC, l.mtime DESC LIMIT 1",
+        )?;
+        Ok(st.query_row(params![hash, node], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
     /// Distinct values for a lens directory, e.g. years, kinds, sources.

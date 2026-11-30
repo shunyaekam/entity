@@ -1,39 +1,42 @@
-//! The bridge to shells and remote nodes: a websocket on 127.0.0.1:7878 (see apps/shell/README.md).
+//! The bridge to shells and remote nodes: WebSocket + content-addressed blob fetch on 127.0.0.1:7878.
 //!
-//! Out: every event as `{"event":…}`, every `scene.set` also as `{"scene":…}`, every `scene.patch` as `{"patch":…}`,
-//! every `depth.set` as `{"depth":…}`, every transcript line as `{"transcript":…}`, and on-demand session transcripts
-//! as `{"session_transcript":{"session":…,"lines":[…]}}`. On connect: recent transcripts, recent events, indexed
-//! sessions (as `session.seen` events), the last depth, and the current scene.
-//! In:
-//! - `{"hello":{"node":"ipad"}}` → identifies the client node (events emitted get `source: "node.<name>"`)
-//! - `{"said":"…"}` or `{"said":{"text":"…","audio_ms":…,"latency_ms":…,"barge_in":…,"heard":…}}` → `you.said`
-//! - `{"choice":{"id":"…"}}` → `you.chose`
-//! - `{"touch":{"thing","gesture"?,"patch"?,"quiet"?}}` → `you.touched` (hand-only fields)
-//! - `{"continue":{"session":"…","engine":"codex,agy","text":"…","node":"…","native":false}}` → `session.continue`
-//! - `{"hush":true}` → `face.hush`
-//! - `{"session_transcript":{"session":"<id or engine:id>"}}` → replies with `{"session_transcript":…}`
+//! WebSocket (`GET /`):
+//! - Out: `{"event":…}`, `{"scene":…}`, `{"patch":…}`, `{"depth":…}`, `{"transcript":…}`, `{"session_transcript":…}`.
+//! - In: `hello`, `said`, `choice`, `touch`, `continue`, `hush`, `session_transcript`.
+//!
+//! Blobs (`GET /blob/{hash}[?thumb=480]`):
+//! - Content-addressed bytes by store hash (`b3:…` / `q:…`), behind the same bearer-token auth.
+//! - Mirrors `iroh-blobs::fetch(hash)` over HTTP so iOS renders real photos, PDFs, and notes directly.
 use crate::Mind;
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path as AxumPath, Query, State,
+    },
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
 use entity_kernel::read_jsonl;
 use entity_proto::{Event, Scene, ScenePatch, TranscriptLine};
 use entity_sessions::{index, Index};
+use entity_store::Index as StoreIndex;
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-use tokio_tungstenite::tungstenite::{
-    handshake::server::{ErrorResponse, Request, Response},
-    http::StatusCode,
-    Message,
-};
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 const HISTORY: usize = 60;
 const INITIAL_SESSIONS: usize = 120;
+const MAX_BLOB_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Optional shared bearer token for remote bridge connections (e.g. Tailscale `wss://`).
 /// Checked from `ENTITY_BRIDGE_TOKEN` first, then `<data>/secrets/bridge_token`.
@@ -53,26 +56,19 @@ fn eq_const_time(a: &str, b: &str) -> bool {
     a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn request_token(req: &Request) -> Option<String> {
-    if let Some(h) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) {
+fn token_from_request(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
+    if let Some(h) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if let Some(tok) = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")) {
             let t = tok.trim();
             if !t.is_empty() { return Some(t.to_string()); }
         }
     }
-    let query = req.uri().query()?;
-    for pair in query.split('&') {
-        if let Some(v) = pair.strip_prefix("token=") {
-            let t = v.trim();
-            if !t.is_empty() { return Some(t.to_string()); }
-        }
-    }
-    None
+    query_token.map(str::trim).filter(|t| !t.is_empty()).map(String::from)
 }
 
-pub fn authorized(req: &Request, expected: Option<&str>) -> bool {
+fn is_authorized(headers: &HeaderMap, query_token: Option<&str>, expected: Option<&str>) -> bool {
     let Some(exp) = expected else { return true };
-    request_token(req).is_some_and(|got| eq_const_time(&got, exp))
+    token_from_request(headers, query_token).is_some_and(|got| eq_const_time(&got, exp))
 }
 
 /// Reads new complete lines from files as they grow.
@@ -142,8 +138,6 @@ pub fn inbound_for(mind: &Mind, m: &Value, client_node: Option<&str>) -> Option<
         return Some(k.event(&src, "you.chose", json!({"id": id, "label": label(id, &mind.scene())})));
     }
     if let Some(id) = m["touch"]["thing"].as_str() {
-        // A gesture from the shell's touch kernel also carries the hand patch it already applied on
-        // screen (docs/interaction.md). Only hand fields of known things are kept.
         let scene = mind.scene();
         let mut body = json!({"thing": id, "label": label(id, &scene)});
         if let Some(g) = m["touch"]["gesture"].as_str() { body["gesture"] = g.into(); }
@@ -228,7 +222,20 @@ async fn session_transcript_reply(data: PathBuf, query: String) -> String {
     }
 }
 
-/// Serve the shell on `addr` until the process ends.
+#[derive(Clone)]
+struct BridgeState {
+    mind: Arc<Mind>,
+    tx: broadcast::Sender<String>,
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AuthQuery {
+    token: Option<String>,
+    thumb: Option<u32>,
+}
+
+/// Serve the shell bridge (WebSocket `/` + content-addressed `/blob/{hash}`) on `addr`.
 pub async fn serve(mind: Arc<Mind>, addr: &str) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     let token = bridge_token(&mind.k.data);
@@ -244,7 +251,6 @@ pub async fn serve_on(mind: Arc<Mind>, listener: TcpListener, token: Option<Stri
             eprintln!("entity: warning: bridge bound to {local} without ENTITY_BRIDGE_TOKEN or secrets/bridge_token");
         }
     }
-    let token = Arc::new(token);
     let (tx, _) = broadcast::channel::<String>(1024);
 
     // events → shell
@@ -274,30 +280,38 @@ pub async fn serve_on(mind: Arc<Mind>, listener: TcpListener, token: Option<Stri
         }
     });
 
-    loop {
-        let (stream, _) = listener.accept().await?;
-        tokio::spawn(client(mind.clone(), stream, tx.subscribe(), token.clone()));
-    }
+    let state = BridgeState { mind, tx, token };
+    let app = Router::new()
+        .route("/", get(ws_handler))
+        .route("/blob/{hash}", get(blob_handler))
+        .with_state(state);
+
+    axum::serve(listener, app).await?;
+    Ok(())
 }
 
-async fn client(mind: Arc<Mind>, stream: TcpStream, mut rx: broadcast::Receiver<String>, token: Arc<Option<String>>) {
-    let expected = token.as_deref().map(String::from);
-    let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-        if authorized(req, expected.as_deref()) {
-            Ok(resp)
-        } else {
-            let mut err = ErrorResponse::new(Some("unauthorized".into()));
-            *err.status_mut() = StatusCode::UNAUTHORIZED;
-            Err(err)
-        }
-    }).await else { return };
-    let (mut sink, mut source) = ws.split();
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(st): State<BridgeState>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+) -> Response {
+    if !is_authorized(&headers, q.token.as_deref(), st.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    ws.on_upgrade(move |socket| ws_client(st.mind, socket, st.tx.subscribe()))
+}
+
+async fn ws_client(mind: Arc<Mind>, socket: WebSocket, mut rx: broadcast::Receiver<String>) {
+    let (mut sink, mut source) = socket.split();
     let mut client_node: Option<String> = None;
-    for m in hello(&mind) { if sink.send(Message::text(m)).await.is_err() { return; } }
+    for m in hello(&mind) {
+        if sink.send(Message::Text(m.into())).await.is_err() { return; }
+    }
     loop {
         tokio::select! {
             out = rx.recv() => match out {
-                Ok(m) => if sink.send(Message::text(m)).await.is_err() { return },
+                Ok(m) => if sink.send(Message::Text(m.into())).await.is_err() { return },
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => return,
             },
@@ -308,12 +322,12 @@ async fn client(mind: Arc<Mind>, stream: TcpStream, mut rx: broadcast::Receiver<
                         if let Some(node) = v["hello"]["node"].as_str().and_then(valid_node) {
                             client_node = Some(node);
                             let ack = json!({"hello": {"node": mind.k.node, "protocol": 1}}).to_string();
-                            if sink.send(Message::text(ack)).await.is_err() { return; }
+                            if sink.send(Message::Text(ack.into())).await.is_err() { return; }
                             continue;
                         }
                         if let Some(q) = v["session_transcript"]["session"].as_str() {
                             let reply = session_transcript_reply(mind.k.data.clone(), q.to_string()).await;
-                            if sink.send(Message::text(reply)).await.is_err() { return; }
+                            if sink.send(Message::Text(reply.into())).await.is_err() { return; }
                             continue;
                         }
                         if let Some(ev) = inbound_for(&mind, &v, client_node.as_deref()) {
@@ -326,5 +340,115 @@ async fn client(mind: Arc<Mind>, stream: TcpStream, mut rx: broadcast::Receiver<
                 Some(Ok(_)) => {}
             },
         }
+    }
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "heic" | "heif" => "image/heic",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "txt" | "log" | "rs" | "py" | "swift" | "js" | "ts" | "toml" | "yaml" | "yml" => "text/plain; charset=utf-8",
+        "json" | "jsonl" => "application/json; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_thumbable_image(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "heic" | "heif"
+    )
+}
+
+fn make_thumbnail(src: &Path, cache_dir: &Path, hash: &str, max_px: u32) -> Option<PathBuf> {
+    let safe: String = hash.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let dst = cache_dir.join(format!("{safe}_{max_px}.jpg"));
+    if dst.is_file() { return Some(dst); }
+    std::fs::create_dir_all(cache_dir).ok()?;
+    let tmp = cache_dir.join(format!("{safe}_{max_px}.{}.tmp.jpg", ulid::Ulid::new()));
+    let py = "import sys\nfrom PIL import Image, ImageOps\nim = Image.open(sys.argv[1])\nim = ImageOps.exif_transpose(im)\nif im.mode not in ('RGB', 'L'): im = im.convert('RGB')\ns = int(sys.argv[3])\nim.thumbnail((s, s))\nim.save(sys.argv[2], 'JPEG', quality=82, optimize=True)\n";
+    let status = std::process::Command::new("python3")
+        .args(["-c", py, &src.to_string_lossy(), &tmp.to_string_lossy(), &max_px.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    if status.success() && tmp.is_file() {
+        let _ = std::fs::rename(&tmp, &dst);
+        if dst.is_file() { return Some(dst); }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    None
+}
+
+async fn blob_handler(
+    AxumPath(raw_hash): AxumPath<String>,
+    State(st): State<BridgeState>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+) -> Response {
+    if !is_authorized(&headers, q.token.as_deref(), st.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let hash = raw_hash.strip_prefix("hash:").unwrap_or(&raw_hash).trim().to_string();
+    if hash.is_empty() || hash.len() > 160 {
+        return (StatusCode::BAD_REQUEST, "invalid hash").into_response();
+    }
+    let data = st.mind.k.data.clone();
+    let node = st.mind.k.node.clone();
+    let thumb = q.thumb.map(|px| px.clamp(64, 1600));
+
+    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str), StatusCode> {
+        let sqlite = data.join("index.sqlite");
+        if !sqlite.is_file() { return Err(StatusCode::NOT_FOUND); }
+        let ix = StoreIndex::open(&sqlite).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let Some((path_str, _kind)) = ix.path_for_hash(&hash, &node).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let p = PathBuf::from(&path_str);
+        let full = if p.is_absolute() { p } else { data.join(&p) };
+        if !full.is_file() { return Err(StatusCode::NOT_FOUND); }
+
+        if let Some(px) = thumb {
+            if is_thumbable_image(&full) {
+                if let Some(tpath) = make_thumbnail(&full, &data.join("cache/thumbs"), &hash, px) {
+                    if let Ok(bytes) = std::fs::read(&tpath) {
+                        return Ok((bytes, "image/jpeg"));
+                    }
+                }
+            }
+        }
+        let len = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+        if len > MAX_BLOB_BYTES { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
+        let bytes = std::fs::read(&full).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok((bytes, mime_for(&full)))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((bytes, mime))) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "private, max-age=86400"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(code)) => (code, "").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "").into_response(),
     }
 }

@@ -295,3 +295,27 @@ fn bridge_handles_remote_node_continue_and_voice_metadata() {
     let ev = bridge::inbound_for(&mind, &json!({"said": "hi"}), Some("../bad")).unwrap();
     assert_eq!(ev.source, "shell");
 }
+
+#[tokio::test]
+async fn malformed_action_lines_emit_mind_failed() {
+    let d = tmp("malformed");
+    let k = Kernel::open(&d, "n1").unwrap();
+    let think = Fake::new(|_: &Task| {
+        Ok("{\"say\":\"still works\"}\n{\"scene\":{\"things\":[{\"id\":\"broken\"}]}}\n{\"bogus\":1}\n<invoke name=\"spawn\">not-json</invoke>".into())
+    });
+    let pick: Picker = Arc::new(|_: &str| Fake::new(|_: &Task| Ok(String::new())));
+    let mind = Mind::new(k.clone(), think, pick, "fake").unwrap();
+    let ev = k.event("you", "you.said", json!({"text": "hi"}));
+    mind.handle(&ev).await;
+    let evs = k.events();
+    assert!(said(&evs, "still works"), "valid sibling action still runs");
+    let failed: Vec<_> = evs.iter().filter(|e| e.kind == "mind.failed").collect();
+    assert_eq!(failed.len(), 3, "every malformed action/invoke line emits mind.failed");
+    assert!(failed[0].body["error"].as_str().unwrap().contains("dropped malformed action line"));
+    assert!(failed[2].body["error"].as_str().unwrap().contains("dropped malformed invoke line"));
+
+    // A reply containing ONLY malformed JSON should not be spoken verbatim as Say.
+    let (acts, dropped) = parse_actions_checked("{\"scene\":\"bad\"}");
+    assert!(acts.is_empty());
+    assert_eq!(dropped.len(), 1);
+}

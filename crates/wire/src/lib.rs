@@ -530,13 +530,16 @@ impl Node {
     }
 
     /// Run forever: gossip our log size when it grows, pull when others' grow,
-    /// and catch up with every peer every 30 s (covers being offline).
+    /// and catch up with peers in a background loop with exponential backoff for offline peers.
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let ids: Vec<EndpointId> = self.peers().iter().map(|p| p.id).collect();
         let (sender, mut receiver) = self.gossip.subscribe(topic(), ids).await?.split();
         *self.sender.lock().await = Some(sender.clone());
 
+        let backoff = Arc::new(std::sync::Mutex::new(HashMap::<EndpointId, PeerBackoff>::new()));
+
         let me = self.clone();
+        let b_gossip = backoff.clone();
         tokio::spawn(async move {
             while let Ok(Some(ev)) = receiver.try_next().await {
                 if let GossipEvent::Received(msg) = ev {
@@ -545,11 +548,42 @@ impl Node {
                     let Ok(path) = log_path(&me.paths, node) else { continue };
                     if node != me.name && v["size"].as_u64().unwrap_or(0) > file_len(&path) {
                         match me.sync_from(msg.delivered_from).await {
-                            Ok(n) => eprintln!("pulled {n} bytes of {node}'s log"),
+                            Ok(n) => {
+                                b_gossip.lock().unwrap().entry(msg.delivered_from).or_default().on_ok(Instant::now());
+                                eprintln!("pulled {n} bytes of {node}'s log");
+                            }
                             Err(e) => eprintln!("pull from {}: {e}", msg.delivered_from.fmt_short()),
                         }
                     }
                 }
+            }
+        });
+
+        // Separate catch-up task so an offline peer's connect timeout never stalls gossip broadcasts.
+        let me_catchup = self.clone();
+        let b_catchup = backoff.clone();
+        tokio::spawn(async move {
+            loop {
+                let peers = me_catchup.peers();
+                for p in peers {
+                    let now = Instant::now();
+                    let due = b_catchup.lock().unwrap().get(&p.id).is_none_or(|s| s.is_due(now));
+                    if !due { continue; }
+                    match me_catchup.sync_from(p.id).await {
+                        Ok(n) => {
+                            let recovered = b_catchup.lock().unwrap().entry(p.id).or_default().on_ok(Instant::now());
+                            if recovered { eprintln!("peer {} back online", p.name); }
+                            if n > 0 { eprintln!("caught up {n} bytes from {}", p.name); }
+                        }
+                        Err(e) => {
+                            let (first, wait) = b_catchup.lock().unwrap().entry(p.id).or_default().on_err(Instant::now());
+                            if first {
+                                eprintln!("catch-up with {}: {e} (offline; backing off to {}s)", p.name, wait.as_secs());
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
 
@@ -563,18 +597,41 @@ impl Node {
                 let msg = json!({"node": self.name, "size": size});
                 sender.broadcast(serde_json::to_vec(&msg)?.into()).await.ok();
             }
-            if tick.is_multiple_of(30) {
-                for p in self.peers() {
-                    match self.sync_from(p.id).await {
-                        Ok(0) => {}
-                        Ok(n) => eprintln!("caught up {n} bytes from {}", p.name),
-                        Err(e) => eprintln!("catch-up with {}: {e}", p.name),
-                    }
-                }
-            }
             tick += 1;
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
+}
+
+/// Per-peer catch-up backoff: 30s when healthy, exponentially backing off up to 600s while offline.
+#[derive(Debug, Default)]
+struct PeerBackoff {
+    failures: u32,
+    next_try: Option<Instant>,
+}
+
+impl PeerBackoff {
+    const BASE_SECS: u64 = 30;
+    const MAX_SECS: u64 = 600;
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.next_try.is_none_or(|t| now >= t)
+    }
+
+    fn on_ok(&mut self, now: Instant) -> bool {
+        let was_offline = self.failures > 0;
+        self.failures = 0;
+        self.next_try = Some(now + Duration::from_secs(Self::BASE_SECS));
+        was_offline
+    }
+
+    fn on_err(&mut self, now: Instant) -> (bool, Duration) {
+        self.failures = self.failures.saturating_add(1);
+        let shift = self.failures.min(5); // 60, 120, 240, 480, 600
+        let secs = (Self::BASE_SECS << shift).min(Self::MAX_SECS);
+        let wait = Duration::from_secs(secs);
+        self.next_try = Some(now + wait);
+        (self.failures == 1, wait)
     }
 }
 
@@ -668,5 +725,25 @@ mod tests {
         b.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
+    }
+
+    #[test]
+    fn peer_backoff_grows_caps_and_resets() {
+        let mut b = PeerBackoff::default();
+        let t0 = Instant::now();
+        assert!(b.is_due(t0));
+        let (first, w1) = b.on_err(t0);
+        assert!(first && w1 == Duration::from_secs(60));
+        assert!(!b.is_due(t0 + Duration::from_secs(59)));
+        assert!(b.is_due(t0 + Duration::from_secs(60)));
+        let (first2, w2) = b.on_err(t0 + w1);
+        assert!(!first2 && w2 == Duration::from_secs(120));
+        for _ in 0..8 { b.on_err(t0); }
+        let (_, wmax) = b.on_err(t0);
+        assert_eq!(wmax, Duration::from_secs(600));
+        assert!(b.on_ok(t0), "recovery from offline reports true");
+        assert!(!b.on_ok(t0), "already-online peer reports false");
+        assert!(!b.is_due(t0 + Duration::from_secs(29)));
+        assert!(b.is_due(t0 + Duration::from_secs(30)));
     }
 }

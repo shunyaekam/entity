@@ -17,7 +17,10 @@ fn copy(from: &Path, to: &Path) {
 
 fn home() -> (tempfile::TempDir, Roots) {
     let d = tempfile::tempdir().unwrap();
-    copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/home"), d.path());
+    // Read CARGO_MANIFEST_DIR at runtime so test binaries cached in a shared target-dir
+    // across git worktrees never point at a deleted worktree's fixtures.
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
+    copy(&Path::new(&manifest).join("tests/fixtures/home"), d.path());
     let roots = Roots { home: d.path().to_path_buf() };
     (d, roots)
 }

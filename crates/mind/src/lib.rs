@@ -37,17 +37,38 @@ pub enum Action {
     Hand(Value),
 }
 
+/// Pull actions out of a reply, also returning errors for malformed JSON / `<invoke>` action lines
+/// so callers can log them instead of dropping them silently.
+/// Non-JSON prose lines are ignored; a plain-text reply with no action lines at all is said as-is.
+pub fn parse_actions_checked(text: &str) -> (Vec<Action>, Vec<String>) {
+    let mut acts = Vec::new();
+    let mut dropped = Vec::new();
+    for l in text.lines().map(str::trim) {
+        if l.starts_with('{') {
+            match serde_json::from_str::<Action>(l) {
+                Ok(a) => acts.push(a),
+                Err(e) => dropped.push(format!("dropped malformed action line: {e}: {}", clip(l, 200))),
+            }
+        } else if let Some(rest) = l.strip_prefix("<invoke name=\"") {
+            let parsed = rest.split_once("\">").and_then(|(name, json)| {
+                let v: Value = serde_json::from_str(json.trim().trim_end_matches("</invoke>").trim()).ok()?;
+                serde_json::from_value::<Action>(json!({ name: v })).ok()
+            });
+            match parsed {
+                Some(a) => acts.push(a),
+                None => dropped.push(format!("dropped malformed invoke line: {}", clip(l, 200))),
+            }
+        }
+    }
+    if acts.is_empty() && dropped.is_empty() && !text.trim().is_empty() {
+        acts.push(Action::Say(text.trim().into()));
+    }
+    (acts, dropped)
+}
+
 /// Pull actions out of a reply. Non-JSON lines are ignored; a reply with no actions at all is said as-is.
 pub fn parse_actions(text: &str) -> Vec<Action> {
-    let acts: Vec<Action> = text.lines().map(str::trim).filter_map(|l| {
-        if l.starts_with('{') { return serde_json::from_str(l).ok(); }
-        // Models sometimes write an action as a tool call: <invoke name="spawn">{…}</invoke>
-        let rest = l.strip_prefix("<invoke name=\"")?;
-        let (name, json) = rest.split_once("\">")?;
-        let v: Value = serde_json::from_str(json.trim().trim_end_matches("</invoke>").trim()).ok()?;
-        serde_json::from_value(json!({ name: v })).ok()
-    }).collect();
-    if acts.is_empty() && !text.trim().is_empty() { vec![Action::Say(text.trim().into())] } else { acts }
+    parse_actions_checked(text).0
 }
 
 /// Cheap rules: which events are worth a model call.
@@ -272,7 +293,13 @@ impl Mind {
         let run = self.think.run(task);
         let result = finish(run, |l| { let _ = self.transcript.lock().unwrap().write(l); }).await;
         match result {
-            Ok((text, _)) => for a in parse_actions(&text) { self.act_on(a, "mind", Some(ev)); },
+            Ok((text, _)) => {
+                let (acts, dropped) = parse_actions_checked(&text);
+                for err in dropped {
+                    let _ = self.k.emit(self.k.event("mind", "mind.failed", json!({"agent": "mind", "error": err})));
+                }
+                for a in acts { self.act_on(a, "mind", Some(ev)); }
+            }
             Err(e) => self.failed("mind", &e),
         }
     }

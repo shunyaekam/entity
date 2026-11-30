@@ -191,9 +191,16 @@ impl Index {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Fast FTS5 recall over `fts(name, path, text)` for any of `terms` (OR-joined prefix phrases).
+    /// Fast FTS5 recall over `fts(name, path, text)` for any of `terms` (OR-joined prefix phrases),
+    /// with optional `kind` (`photo`, `note`, `doc`, `mail`, ...) and `year` (`"2024"`) filters.
     /// Returns `(hash, kind, name, path, snippet)` ordered by BM25 rank.
-    pub fn fts_search(&self, terms: &[String], limit: usize) -> Result<Vec<(String, String, String, String, String)>> {
+    pub fn fts_search_filtered(
+        &self,
+        terms: &[String],
+        kind: Option<&str>,
+        year: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String, String, String)>> {
         if terms.is_empty() || limit == 0 {
             return Ok(vec![]);
         }
@@ -202,16 +209,31 @@ impl Index {
             .map(|t| crate::query::fts_phrase(t))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let mut st = self.conn.prepare(
+        let mut conds = vec!["fts MATCH ?1".to_string()];
+        let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(match_expr)];
+        if let Some(k) = kind {
+            conds.push(format!("t.kind = ?{}", vals.len() + 1));
+            vals.push(rusqlite::types::Value::Text(k.to_lowercase()));
+        }
+        if let Some(y) = year {
+            conds.push(format!("strftime('%Y', coalesce(t.time, t.arrived), 'unixepoch') = ?{}", vals.len() + 1));
+            vals.push(rusqlite::types::Value::Text(y.to_string()));
+        }
+        let lim_idx = vals.len() + 1;
+        vals.push(rusqlite::types::Value::Integer(limit as i64));
+        let sql = format!(
             "SELECT t.hash, t.kind, fts.name, l.path, coalesce(snippet(fts, 2, '', '', '…', 28), '')
              FROM fts
              JOIN locations l ON l.id = fts.rowid
              JOIN things t ON t.hash = l.hash
-             WHERE fts MATCH ?1
+             WHERE {}
              ORDER BY bm25(fts)
-             LIMIT ?2",
-        )?;
-        let rows = st.query_map(params![match_expr, limit as i64], |r| {
+             LIMIT ?{lim_idx}",
+            conds.join(" AND ")
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let refs: Vec<&dyn ToSql> = vals.iter().map(|v| v as &dyn ToSql).collect();
+        let rows = st.query_map(params_from_iter(refs.iter()), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -223,6 +245,10 @@ impl Index {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    pub fn fts_search(&self, terms: &[String], limit: usize) -> Result<Vec<(String, String, String, String, String)>> {
+        self.fts_search_filtered(terms, None, None, limit)
+    }
+
     /// Resolve a content hash (`b3:...` or `q:...`) to a local file path and kind on `node`.
     pub fn path_for_hash(&self, hash: &str, node: &str) -> Result<Option<(String, String)>> {
         let mut st = self.conn.prepare(
@@ -232,22 +258,50 @@ impl Index {
         Ok(st.query_row(params![hash, node], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
-    /// Sample renderable indexed photos `(hash, path)` for instant media recall.
-    pub fn sample_photos(&self, limit: usize) -> Result<Vec<(String, String)>> {
+    /// Sample indexed items `(hash, kind, path, date_iso)` filtered by optional `kinds` and `year`.
+    pub fn sample_items(&self, kinds: &[&str], year: Option<&str>, limit: usize) -> Result<Vec<(String, String, String, String)>> {
         if limit == 0 {
             return Ok(vec![]);
         }
-        let mut st = self.conn.prepare(
-            "SELECT t.hash, l.path
+        let mut conds: Vec<String> = vec!["1=1".into()];
+        let mut vals: Vec<rusqlite::types::Value> = vec![];
+        if !kinds.is_empty() {
+            let mut ph = Vec::new();
+            for k in kinds {
+                vals.push(rusqlite::types::Value::Text(k.to_lowercase()));
+                ph.push(format!("?{}", vals.len()));
+            }
+            conds.push(format!("t.kind IN ({})", ph.join(",")));
+            if kinds.len() == 1 && kinds[0] == "photo" {
+                conds.push("(lower(l.path) LIKE '%.jpg' OR lower(l.path) LIKE '%.jpeg' OR lower(l.path) LIKE '%.png')".into());
+            }
+        }
+        if let Some(y) = year {
+            vals.push(rusqlite::types::Value::Text(y.to_string()));
+            conds.push(format!("strftime('%Y', coalesce(t.time, t.arrived), 'unixepoch') = ?{}", vals.len()));
+        }
+        vals.push(rusqlite::types::Value::Integer(limit as i64));
+        let sql = format!(
+            "SELECT t.hash, t.kind, l.path, coalesce(strftime('%Y-%m-%d', coalesce(t.time, t.arrived), 'unixepoch'), '')
              FROM things t
              JOIN locations l ON l.hash = t.hash
-             WHERE t.kind = 'photo'
-               AND (lower(l.path) LIKE '%.jpg' OR lower(l.path) LIKE '%.jpeg' OR lower(l.path) LIKE '%.png')
+             WHERE {}
              ORDER BY RANDOM()
-             LIMIT ?1",
-        )?;
-        let rows = st.query_map(params![limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+             LIMIT ?{}",
+            conds.join(" AND "),
+            vals.len()
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let refs: Vec<&dyn ToSql> = vals.iter().map(|v| v as &dyn ToSql).collect();
+        let rows = st.query_map(params_from_iter(refs.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Sample renderable indexed photos `(hash, path)` for instant media recall.
+    pub fn sample_photos(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        Ok(self.sample_items(&["photo"], None, limit)?.into_iter().map(|(h, _, p, _)| (h, p)).collect())
     }
 
     /// Distinct values for a lens directory, e.g. years, kinds, sources.

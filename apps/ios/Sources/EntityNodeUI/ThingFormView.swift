@@ -17,19 +17,25 @@ public struct ThingFormView: View {
     public let isDimmed: Bool
     public let stackCount: Int
     public let fetchBlob: (@Sendable (String, Int?) async -> BlobPayload?)?
+    public let onHeaderTap: (() -> Void)?
+    public let headerDragGesture: AnyGesture<Void>?
 
     public init(
         thing: SceneThing,
         isFocused: Bool = false,
         isDimmed: Bool = false,
         stackCount: Int = 0,
-        fetchBlob: (@Sendable (String, Int?) async -> BlobPayload?)? = nil
+        fetchBlob: (@Sendable (String, Int?) async -> BlobPayload?)? = nil,
+        onHeaderTap: (() -> Void)? = nil,
+        headerDragGesture: AnyGesture<Void>? = nil
     ) {
         self.thing = thing
         self.isFocused = isFocused
         self.isDimmed = isDimmed
         self.stackCount = stackCount
         self.fetchBlob = fetchBlob
+        self.onHeaderTap = onHeaderTap
+        self.headerDragGesture = headerDragGesture
     }
 
     private var accent: Color { EntityTheme.color(for: thing.state) }
@@ -185,11 +191,19 @@ public struct ThingFormView: View {
                     .lineLimit(isOpen ? 4 : 1)
             }
             if isOpen, let body = thing.body, !body.isEmpty {
-                Divider().overlay(EntityTheme.hairline)
+                Divider().overlay(EntityTheme.hairline.opacity(0.6))
                 Text(body)
                     .font(.system(size: 11.5))
                     .foregroundStyle(EntityTheme.ink)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if isOpen && thing.state == .working {
+                HStack(spacing: 6) {
+                    ProgressView().scaleEffect(0.65).tint(EntityTheme.cyan)
+                    Text("Running…")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(EntityTheme.cyan)
+                }
+                .padding(.top, 2)
             }
         }
         .padding(10)
@@ -362,23 +376,26 @@ public struct ThingFormView: View {
         .padding(10)
     }
 
-    /// Model-written HTML/SVG `view` rendered in a sandboxed WKWebView (CSP `default-src 'none'`, no network)
-    /// inside an 8pt grip frame so every gesture still works cleanly on the frame (`docs/interaction.md`).
+    /// Model-written HTML/SVG `view` rendered in a sandboxed WKWebView (CSP `default-src 'none'`, no network).
+    /// Header strip handles card tap & drag so touches inside the interactive canvas pass straight through.
     private var sandboxedViewCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             headerStrip
+                .contentShape(Rectangle())
+                .onTapGesture { onHeaderTap?() }
+                .modifier(OptionalGestureModifier(gesture: headerDragGesture))
             let h: CGFloat = {
-                if let sz = thing.size, sz.count == 2 { return CGFloat(min(isOpen ? 320 : 240, max(130, sz[1]))) }
-                return isOpen ? 240 : 168
+                if let sz = thing.size, sz.count == 2 { return CGFloat(min(isOpen ? 340 : 240, max(140, sz[1]))) }
+                return isOpen ? 260 : 184
             }()
             if let html = thing.body, !html.isEmpty {
                 SandboxedHTMLView(html: html)
                     .frame(height: h)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(EntityTheme.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(EntityTheme.hairline.opacity(0.65), lineWidth: 0.75))
             }
         }
-        .padding(8) // 8pt frame grip around the sandboxed view
+        .padding(8)
     }
 
     private var sfSymbol: String {
@@ -606,5 +623,17 @@ private struct BlobDocumentView: View {
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 6).fill(EntityTheme.elevated))
+    }
+}
+
+private struct OptionalGestureModifier: ViewModifier {
+    let gesture: AnyGesture<Void>?
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let gesture {
+            content.gesture(gesture)
+        } else {
+            content
+        }
     }
 }

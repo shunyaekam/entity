@@ -24,6 +24,7 @@ const STOPWORDS: &[&str] = &[
     "work", "working", "today", "yesterday", "file", "files", "random", "image", "images",
     "photo", "photos", "picture", "pictures", "phone", "iphone", "document", "documents", "docs",
     "chat", "chats", "project", "projects", "anything", "something", "around", "really",
+    "note", "notes", "year", "years", "ago", "pull", "surface", "regards", "stop", "cancel",
 ];
 
 fn clip_str(s: &str, max_bytes: usize) -> String {
@@ -198,18 +199,63 @@ pub fn keywords(query: &str) -> Vec<String> {
     out
 }
 
-fn wants_photo(query: &str) -> bool {
+fn requested_year(query: &str) -> Option<String> {
+    use chrono::Datelike;
     let lc = query.to_ascii_lowercase();
-    ["photo", "image", "picture", "pic ", "pics", "camera", "snapshot", "screenshot"]
-        .iter()
-        .any(|k| lc.contains(k))
+    let now_y = chrono::Utc::now().year();
+    for tok in lc.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() == 4 {
+            if let Ok(y) = tok.parse::<i32>() {
+                if (2005..=now_y + 1).contains(&y) {
+                    return Some(y.to_string());
+                }
+            }
+        }
+    }
+    if lc.contains("last year") || lc.contains("one year ago") || lc.contains("1 year ago") {
+        return Some((now_y - 1).to_string());
+    }
+    if lc.contains("two years ago") || lc.contains("2 years ago") {
+        return Some((now_y - 2).to_string());
+    }
+    if lc.contains("three years ago") || lc.contains("3 years ago") {
+        return Some((now_y - 3).to_string());
+    }
+    if lc.contains("this year") {
+        return Some(now_y.to_string());
+    }
+    None
 }
 
-/// Fast keyword recall from `index.sqlite` FTS5 + instant photo sampling + mirrored Mac sessions & iCloud notes.
+fn requested_kinds(query: &str) -> Vec<&'static str> {
+    let lc = query.to_ascii_lowercase();
+    let mut out = Vec::new();
+    if ["photo", "image", "picture", "pic ", "pics", "camera", "snapshot", "screenshot"].iter().any(|k| lc.contains(k)) {
+        out.push("photo");
+    }
+    if ["note", "notes", "icloud note"].iter().any(|k| lc.contains(k)) {
+        out.push("note");
+    }
+    if ["document", "documents", "doc ", "docs", "pdf", "paper"].iter().any(|k| lc.contains(k)) {
+        out.push("doc");
+        if !out.contains(&"note") { out.push("note"); }
+    }
+    if ["mail", "email", "inbox"].iter().any(|k| lc.contains(k)) {
+        out.push("mail");
+    }
+    out
+}
+
+/// Fast keyword + kind + year recall from `index.sqlite` FTS5 + instant sampling + mirrored Mac sessions & iCloud notes.
 pub fn recall(data: &Path, query: &str) -> Option<String> {
     let kws = keywords(query);
-    let photo_req = wants_photo(query);
-    if kws.is_empty() && !photo_req {
+    let year = requested_year(query);
+    let kinds = requested_kinds(query);
+    let wants_random = {
+        let lc = query.to_ascii_lowercase();
+        lc.contains("random") || lc.contains("any ") || (kws.is_empty() && (!kinds.is_empty() || year.is_some()))
+    };
+    if kws.is_empty() && kinds.is_empty() && year.is_none() {
         return None;
     }
 
@@ -220,24 +266,30 @@ pub fn recall(data: &Path, query: &str) -> Option<String> {
     let sqlite = data.join("index.sqlite");
     if sqlite.is_file() {
         if let Ok(ix) = StoreIndex::open(&sqlite) {
-            if photo_req {
-                if let Ok(photos) = ix.sample_photos(5) {
-                    for (hash, path) in photos {
+            if wants_random || (kws.is_empty() && (!kinds.is_empty() || year.is_some())) {
+                if let Ok(samples) = ix.sample_items(&kinds, year.as_deref(), 6) {
+                    for (hash, kind, path, date) in samples {
                         if seen_paths.insert(path.clone()) {
                             let shown_path = path.strip_prefix(&data.display().to_string()).unwrap_or(&path).trim_start_matches('/');
-                            hits.push(format!("- [photo hash:{hash}] {shown_path}"));
+                            let when = if date.is_empty() { String::new() } else { format!(" ({date})") };
+                            hits.push(format!("- [{kind} hash:{hash}]{when} {shown_path}"));
                         }
                     }
                 }
             }
             if !kws.is_empty() {
-                if let Ok(rows) = ix.fts_search(&kws, 6) {
-                    for (hash, kind, name, path, snippet) in rows {
-                        if seen_paths.insert(path.clone()) {
-                            let shown_path = path.strip_prefix(&data.display().to_string()).unwrap_or(&path).trim_start_matches('/');
-                            let body = if snippet.trim().is_empty() { name } else { clip_str(&snippet, 260) };
-                            hits.push(format!("- [{kind} hash:{hash}] {shown_path}: {body}"));
-                        }
+                let primary_kind = (kinds.len() == 1).then_some(kinds[0]);
+                let mut rows = ix
+                    .fts_search_filtered(&kws, primary_kind, year.as_deref(), 10)
+                    .unwrap_or_default();
+                if rows.is_empty() && (primary_kind.is_some() || year.is_some()) {
+                    rows = ix.fts_search_filtered(&kws, None, None, 8).unwrap_or_default();
+                }
+                for (hash, kind, name, path, snippet) in rows {
+                    if seen_paths.insert(path.clone()) {
+                        let shown_path = path.strip_prefix(&data.display().to_string()).unwrap_or(&path).trim_start_matches('/');
+                        let body = if snippet.trim().is_empty() { name } else { clip_str(&snippet, 260) };
+                        hits.push(format!("- [{kind} hash:{hash}] {shown_path}: {body}"));
                     }
                 }
             }

@@ -36,10 +36,12 @@ impl Engine for Codex {
     }
 }
 
-/// Reasoning effort override for pure-thinking mind turns (`task.tools.is_empty()`).
-/// Set `ENTITY_MIND_EFFORT=default` (or `off`) to keep the CLI's default reasoning effort.
-fn mind_effort() -> Option<String> {
-    match std::env::var("ENTITY_MIND_EFFORT") {
+/// Reasoning effort override for Codex runs.
+/// Pure-thinking mind turns default to `"low"` (`ENTITY_MIND_EFFORT`); tool-using workers also
+/// default to `"low"` (`ENTITY_WORKER_EFFORT`) for fast responsiveness. Set `"default"`/`"off"` to omit.
+fn effort_for(is_mind: bool) -> Option<String> {
+    let key = if is_mind { "ENTITY_MIND_EFFORT" } else { "ENTITY_WORKER_EFFORT" };
+    match std::env::var(key) {
         Ok(v) => {
             let t = v.trim();
             if t.is_empty() || matches!(t.to_ascii_lowercase().as_str(), "default" | "off" | "none") {
@@ -59,10 +61,8 @@ pub(crate) fn args(model: Option<&str>, task: &Task) -> Vec<String> {
         // `resume` takes no --sandbox; a resumed thread keeps its own sandbox setting.
         a.extend(["--sandbox".into(), if task.tools.is_empty() { "read-only" } else { "workspace-write" }.into()]);
     }
-    if task.tools.is_empty() {
-        if let Some(effort) = mind_effort() {
-            a.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
-        }
+    if let Some(effort) = effort_for(task.tools.is_empty()) {
+        a.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
     }
     if let Some(m) = model { a.extend(["-m".into(), m.into()]); }
     if let Some(s) = &task.resume { a.extend(["resume".into(), s.clone()]); }
@@ -122,14 +122,20 @@ mod tests {
     #[test]
     fn args_new_and_resumed() {
         let t = Task { tools: vec!["Bash".into()], ..Default::default() };
-        assert_eq!(args(None, &t).join(" "), "exec --json --skip-git-repo-check --sandbox workspace-write -");
+        assert_eq!(
+            args(None, &t).join(" "),
+            "exec --json --skip-git-repo-check --sandbox workspace-write -c model_reasoning_effort=\"low\" -"
+        );
         let mind = Task::default();
         assert_eq!(
             args(None, &mind).join(" "),
             "exec --json --skip-git-repo-check --sandbox read-only -c model_reasoning_effort=\"low\" -"
         );
         let t = Task { resume: Some("th1".into()), tools: vec!["Bash".into()], ..Default::default() };
-        assert_eq!(args(Some("gpt-5"), &t).join(" "), "exec --json --skip-git-repo-check -m gpt-5 resume th1 -");
+        assert_eq!(
+            args(Some("gpt-5"), &t).join(" "),
+            "exec --json --skip-git-repo-check -c model_reasoning_effort=\"low\" -m gpt-5 resume th1 -"
+        );
     }
 
     #[test]

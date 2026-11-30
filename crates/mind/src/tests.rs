@@ -265,7 +265,8 @@ fn connector_health_wakes_only_when_the_owner_must_act() {
     let h = |state: &str| Event::new("n", "connectors", "connector.health", serde_json::json!({"connector": "takeout", "state": state}));
     assert!(!crate::wakes(&h("ok")) && !crate::wakes(&h("failing")));
     assert!(crate::wakes(&h("auth_needed")) && crate::wakes(&h("broken")));
-    assert!(crate::wakes(&Event::new("n", "connectors", "import.done", serde_json::json!({"count": 3}))));
+    // Routine background import.done syncs must stay silent and never waste a mind turn.
+    assert!(!crate::wakes(&Event::new("n", "connectors", "import.done", serde_json::json!({"count": 3}))));
 }
 
 #[test]
@@ -463,4 +464,24 @@ async fn context_injects_sessions_memory_and_emits_thinking_lifecycle() {
     }).unwrap();
     let mem_photo = memory::recall(&d, "show me a random image from my phone").expect("photo recall");
     assert!(mem_photo.contains("[photo hash:q:photo123]"));
+
+    // Year + doc recall pulls matching 2024 doc directly without spawning a worker
+    ix.put(&entity_store::db::Record {
+        node: "backdesk".into(),
+        path: "/home/u/Documents/Notes/2024-course.txt".into(),
+        size: 120,
+        mtime: 1715904000,
+        hash: "q:doc2024".into(),
+        kind: "note".into(),
+        arrived: 1715904000,
+        time: Some(1715904000), // 2024-05-17
+        source: "icloud".into(),
+        made: true,
+        text: Some("2024 course outline".into()),
+    }).unwrap();
+    let mem_2024 = memory::recall(&d, "pull up any random document from 2024").expect("2024 doc recall");
+    assert!(mem_2024.contains("[note hash:q:doc2024]"));
+
+    // Action::Cancel parses cleanly
+    assert_eq!(parse_actions(r#"{"cancel":"all"}"#), vec![Action::Cancel(Some("all".into()))]);
 }

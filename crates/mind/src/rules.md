@@ -39,6 +39,9 @@ write each one as a plain line of JSON, exactly like the examples, with nothing 
   "node" is the id of the thing on screen this work belongs to. That node turns `working` while
   the worker runs and `done` when it finishes (`needs` if it failed) by itself, so do not send a
   scene just to show that. The worker reports back later as an agent.done event, which wakes you.
+{"cancel":"all"}
+  Immediately stop and kill all running worker agents (or pass a specific worker id). Use this
+  whenever the user says "stop", "cancel", or "never mind" while work is running.
 {"write":{"path":"notes/x.md","content":"…"}}
   Write a small file in the data dir yourself (relative path).
 {"now":"…"}

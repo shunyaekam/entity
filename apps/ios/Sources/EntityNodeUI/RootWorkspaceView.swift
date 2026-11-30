@@ -1,11 +1,10 @@
 import EntityNodeKit
 import SwiftUI
 
-/// High-throughput, low-text, industrial-personal root surface:
-/// - Default view on both iPhone and iPad is the full-bleed living Presence + Spatial Canvas.
-/// - One tap opens the industrial Workbench (live coding-agent Sessions + raw Event Log):
-///   a collapsible left rail on iPad, or a dark obsidian sheet on iPhone.
-/// - Zero noisy bottom tab chrome.
+/// Minimal, full-bleed industrial-personal root surface:
+/// - Zero solid top/bottom bars, zero tab chrome, zero visual bloat.
+/// - Living Presence + Spatial Canvas owns 100% of the screen.
+/// - Two floating corner controls: status dot (top-left) and Sessions/Log workbench toggle (top-right).
 public struct RootWorkspaceView: View {
     @Bindable public var controller: NodeController
 
@@ -16,8 +15,8 @@ public struct RootWorkspaceView: View {
     public var body: some View {
         GeometryReader { geo in
             let wide = geo.size.width >= 780
-            VStack(spacing: 0) {
-                topHudBar(wide: wide)
+            ZStack {
+                EntityTheme.bg.ignoresSafeArea()
 
                 if wide {
                     iPadWorkbench
@@ -25,9 +24,18 @@ public struct RootWorkspaceView: View {
                     SceneCanvasView(controller: controller)
                 }
 
-                VoiceDockView(controller: controller)
+                // Floating corner micro-HUD (zero bar background)
+                VStack {
+                    floatingCornerHud(wide: wide)
+                    Spacer()
+                }
+
+                // Floating obsidian glass voice & command capsule
+                VStack {
+                    Spacer()
+                    VoiceDockView(controller: controller)
+                }
             }
-            .background(EntityTheme.bg)
             .preferredColorScheme(.dark)
             .sheet(isPresented: $controller.showingSettings) {
                 ConnectionSettingsView(controller: controller)
@@ -42,58 +50,42 @@ public struct RootWorkspaceView: View {
         }
     }
 
-    // MARK: - Minimal Industrial Top HUD
+    // MARK: - Whisper-Quiet Floating Corner Controls
 
-    private func topHudBar(wide: Bool) -> some View {
+    private func floatingCornerHud(wide: Bool) -> some View {
         HStack(spacing: 8) {
-            // Connection pulse + node name
+            // Top-left: single glowing status dot (shows short status only if not connected)
             Button {
                 controller.showingSettings = true
             } label: {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(connectionColor)
-                        .frame(width: 7, height: 7)
-                        .shadow(color: connectionColor.opacity(0.8), radius: 5)
-                    Text(controller.identity.name)
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(EntityTheme.ink)
+                        .frame(width: 7.5, height: 7.5)
+                        .shadow(color: connectionColor.opacity(0.85), radius: 5)
                     if !controller.connectionState.isConnected {
-                        Text("· \(controller.connectionState.label)")
-                            .font(.system(size: 10.5, design: .monospaced))
+                        Text(controller.connectionState.label)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(EntityTheme.inkMuted)
                             .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
+                .padding(.horizontal, controller.connectionState.isConnected ? 10 : 11)
+                .padding(.vertical, 9)
                 .background(
                     Capsule()
-                        .fill(EntityTheme.surface.opacity(0.85))
-                        .overlay(Capsule().stroke(EntityTheme.hairline.opacity(0.8), lineWidth: 1))
+                        .fill(EntityTheme.surface.opacity(0.72))
+                        .overlay(Capsule().stroke(EntityTheme.hairline.opacity(0.55), lineWidth: 0.75))
                 )
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("connection-status-button")
 
-            Spacer(minLength: 4)
+            Spacer()
 
-            // Earned-color telemetry pills (only shown when non-zero; 1 tap jumps to Sessions)
-            HStack(spacing: 5) {
-                if controller.sessions.runningCount > 0 {
-                    telemetryButton("▶ \(controller.sessions.runningCount)", color: EntityTheme.cyan)
-                }
-                if controller.sessions.waitingCount > 0 {
-                    telemetryButton("◆ \(controller.sessions.waitingCount)", color: EntityTheme.amber)
-                }
-                if controller.sessions.limitedCount + controller.sessions.failedCount > 0 {
-                    telemetryButton("■ \(controller.sessions.limitedCount + controller.sessions.failedCount)", color: EntityTheme.crimson)
-                }
-            }
-
-            // One-tap Industrial Workbench toggle (Sessions & Event Log)
+            // Top-right: single subtle workbench button (earned amber/crimson dot only when attention needed)
             Button {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                     if wide {
                         controller.showingWorkbench.toggle()
                         if !controller.showingWorkbench {
@@ -107,53 +99,31 @@ public struct RootWorkspaceView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 5) {
+                ZStack(alignment: .topTrailing) {
                     Image(systemName: "terminal")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    if wide {
-                        Text("Sessions")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    }
-                    if controller.sessions.needsYouCount > 0 {
-                        Text("\(controller.sessions.needsYouCount)")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(EntityTheme.bg)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(controller.sessions.limitedCount > 0 ? EntityTheme.crimson : EntityTheme.amber))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(controller.showingWorkbench ? EntityTheme.bg : EntityTheme.inkMuted)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            Circle()
+                                .fill(controller.showingWorkbench ? EntityTheme.cyan : EntityTheme.surface.opacity(0.72))
+                                .overlay(Circle().stroke(controller.showingWorkbench ? Color.clear : EntityTheme.hairline.opacity(0.55), lineWidth: 0.75))
+                        )
+
+                    if controller.sessions.needsYouCount > 0 && !controller.showingWorkbench {
+                        Circle()
+                            .fill(controller.sessions.limitedCount > 0 ? EntityTheme.crimson : EntityTheme.amber)
+                            .frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(EntityTheme.bg, lineWidth: 1.5))
+                            .offset(x: 1, y: -1)
                     }
                 }
-                .foregroundStyle(controller.showingWorkbench ? EntityTheme.bg : EntityTheme.inkMuted)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5.5)
-                .background(
-                    Capsule()
-                        .fill(controller.showingWorkbench ? EntityTheme.cyan : EntityTheme.surface.opacity(0.85))
-                        .overlay(Capsule().stroke(controller.showingWorkbench ? Color.clear : EntityTheme.hairline.opacity(0.8), lineWidth: 1))
-                )
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("workbench-toggle-button")
-
-            Button {
-                controller.showingSettings = true
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(EntityTheme.inkMuted)
-                    .padding(6.5)
-                    .background(
-                        Circle()
-                            .fill(EntityTheme.surface.opacity(0.85))
-                            .overlay(Circle().stroke(EntityTheme.hairline.opacity(0.8), lineWidth: 1))
-                    )
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("settings-button")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(EntityTheme.bg.opacity(0.92))
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
     }
 
     private var connectionColor: Color {
@@ -162,23 +132,6 @@ public struct RootWorkspaceView: View {
         case .connecting, .reconnecting: return EntityTheme.amber
         case .disconnected: return EntityTheme.crimson
         }
-    }
-
-    private func telemetryButton(_ text: String, color: Color) -> some View {
-        Button {
-            controller.selectedTab = .sessions
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                controller.showingWorkbench = true
-            }
-        } label: {
-            Text(text)
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(color)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3.5)
-                .background(Capsule().fill(color.opacity(0.14)))
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - iPad Collapsible Workbench
@@ -192,7 +145,7 @@ public struct RootWorkspaceView: View {
                         railModePill(.debug, title: "Log")
                         Spacer()
                         Button {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                                 controller.showingWorkbench = false
                                 controller.selectedTab = .scene
                             }
@@ -205,7 +158,8 @@ public struct RootWorkspaceView: View {
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.top, 52)
+                    .padding(.bottom, 7)
                     .background(EntityTheme.surface)
                     .overlay(alignment: .bottom) { Divider().overlay(EntityTheme.hairline) }
 
@@ -222,7 +176,6 @@ public struct RootWorkspaceView: View {
                 .transition(.move(edge: .leading).combined(with: .opacity))
             }
 
-            // Primary surface: full-bleed Scene canvas or active Session transcript
             Group {
                 if controller.showingWorkbench,
                    controller.selectedTab == .sessions,
@@ -256,7 +209,7 @@ public struct RootWorkspaceView: View {
     }
 }
 
-/// iPhone / compact industrial workbench drawer (Sessions + raw Event Log), 1 tap away from the living canvas.
+/// Compact industrial workbench drawer (Sessions + raw Event Log), 1 tap away from the living canvas.
 private struct CompactWorkbenchSheet: View {
     @Bindable var controller: NodeController
     @Environment(\.dismiss) private var dismiss

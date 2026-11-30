@@ -32,6 +32,8 @@ pub enum Action {
     /// `node`: the id of the scene thing this work belongs to. It goes `working` while the agent
     /// (and the agents it spawns) run, then `done` (or `needs` if it failed), with no model call.
     Spawn { brief: String, #[serde(default)] model: Option<String>, #[serde(default)] node: Option<String> },
+    /// Immediately abort a running worker (`"all"` or `null` cancels all active workers).
+    Cancel(#[serde(default)] Option<String>),
     Write { path: String, content: String },
     Now(String),
     /// One `entity-hands` action, e.g. a reply (`message.out`). Outward ones wait for the owner (see hand.rs).
@@ -77,6 +79,7 @@ pub fn wakes(ev: &Event) -> bool {
     if ev.source == "mind"
         || ev.kind == "agent.spawned"
         || ev.kind == "face.hush"
+        || ev.kind == "import.done"
         || ev.kind.ends_with(".tick")
         || ev.kind.ends_with(".set")
     {
@@ -137,6 +140,8 @@ pub struct Mind {
     scene: Mutex<Scene>,
     /// Scene node id -> number of agents running for it.
     busy: Mutex<HashMap<String, usize>>,
+    /// Active worker id -> (optional scene node id, abort handle) so `{"cancel":"all"}` stops them immediately.
+    workers: Mutex<HashMap<String, (Option<String>, tokio::task::AbortHandle)>>,
 }
 
 /// "2 agents working · 1 thing needs you", or None when nothing is active.
@@ -168,7 +173,16 @@ impl Mind {
         }
         for t in &mut scene.things { if t.state == ThingState::Working { t.state = ThingState::Idle; } }
         if scene.status.is_some() { scene.status = auto_status(&scene); }
-        Ok(Arc::new(Self { k, think, pick, worker_model: worker_model.into(), transcript, scene: Mutex::new(scene), busy: Mutex::default() }))
+        Ok(Arc::new(Self {
+            k,
+            think,
+            pick,
+            worker_model: worker_model.into(),
+            transcript,
+            scene: Mutex::new(scene),
+            busy: Mutex::default(),
+            workers: Mutex::default(),
+        }))
     }
 
     pub fn scene(&self) -> Scene { self.scene.lock().unwrap().clone() }
@@ -404,6 +418,7 @@ impl Mind {
             Action::Scene(s) => self.set_scene(s),
             Action::Patch(p) => self.patch_scene(p),
             Action::Spawn { brief, model, node } => { self.spawn_on(&brief, model.as_deref(), from, node.as_deref()); Ok(()) }
+            Action::Cancel(target) => { self.cancel_workers(target.as_deref()); Ok(()) }
             Action::Hand(h) => hand::run(self, h, None),
             Action::Now(text) => {
                 let tmp = k.data.join("now.md.tmp");
@@ -422,6 +437,30 @@ impl Mind {
     /// Start a child agent. Its transcript is its own file; its end becomes an `agent.done` event.
     pub fn spawn(self: &Arc<Self>, brief: &str, model: Option<&str>, parent: &str) -> String {
         self.spawn_on(brief, model, parent, None)
+    }
+
+    /// Abort one worker by id, or all active workers when `target` is None / `"all"` / `""`.
+    pub fn cancel_workers(&self, target: Option<&str>) -> usize {
+        let cancel_all = target.map(str::trim).is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("all"));
+        let killed: Vec<(String, Option<String>, tokio::task::AbortHandle)> = {
+            let mut w = self.workers.lock().unwrap();
+            let ids: Vec<String> = if cancel_all {
+                w.keys().cloned().collect()
+            } else if let Some(id) = target.map(str::trim) {
+                w.contains_key(id).then(|| vec![id.to_string()]).unwrap_or_default()
+            } else {
+                vec![]
+            };
+            ids.into_iter().filter_map(|id| w.remove(&id).map(|(n, h)| (id, n, h))).collect()
+        };
+        for (id, node, handle) in &killed {
+            handle.abort();
+            self.k.set_state(id, AgentState::Failed);
+            if let Some(n) = node {
+                self.mark(n, -1, true);
+            }
+        }
+        killed.len()
     }
 
     /// Spawn for a scene node: the node shows `working` until this agent and its children finish.
@@ -444,8 +483,8 @@ impl Mind {
         let _ = k.emit(k.event("mind", "agent.spawned", json!({"id": id, "parent": parent, "model": engine.name(), "brief": brief, "node": node})));
         if let Some(n) = node { self.mark(n, 1, true); }
         let me = self.clone();
-        let (id2, brief, parent, node) = (id.clone(), brief.to_string(), parent.to_string(), node.map(String::from));
-        tokio::spawn(async move {
+        let (id2, brief, parent, node2) = (id.clone(), brief.to_string(), parent.to_string(), node.map(String::from));
+        let jh = tokio::spawn(async move {
             let id = id2;
             let cwd = k.data.join("work");
             let mut tr = match Transcript::open(&k.data, &id) { Ok(t) => t, Err(e) => { me.failed(&id, &EngineError::Failed { engine: engine.name(), message: e.to_string() }); return; } };
@@ -461,7 +500,7 @@ impl Mind {
             let body = match &result {
                 Ok((text, session)) => {
                     for a in parse_actions(text) {
-                        if let Action::Spawn { brief, model, node: n } = a { me.spawn_on(&brief, model.as_deref(), &id, n.as_deref().or(node.as_deref())); }
+                        if let Action::Spawn { brief, model, node: n } = a { me.spawn_on(&brief, model.as_deref(), &id, n.as_deref().or(node2.as_deref())); }
                     }
                     json!({"id": id, "parent": parent, "ok": true, "result": clip(text, 4000), "session": session})
                 }
@@ -470,10 +509,12 @@ impl Mind {
                     json!({"id": id, "parent": parent, "ok": false, "error": e.to_string(), "limited": matches!(e, EngineError::Limited { .. })})
                 }
             };
+            me.workers.lock().unwrap().remove(&id);
             k.set_state(&id, if result.is_ok() { AgentState::Done } else { AgentState::Failed });
-            if let Some(n) = &node { me.mark(n, -1, result.is_ok()); }
+            if let Some(n) = &node2 { me.mark(n, -1, result.is_ok()); }
             let _ = k.emit(k.event(&format!("agent.{id}"), "agent.done", body));
         });
+        self.workers.lock().unwrap().insert(id.clone(), (node.map(String::from), jh.abort_handle()));
         id
     }
 }

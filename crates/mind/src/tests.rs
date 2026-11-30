@@ -319,3 +319,36 @@ async fn malformed_action_lines_emit_mind_failed() {
     assert!(acts.is_empty());
     assert_eq!(dropped.len(), 1);
 }
+
+#[tokio::test]
+async fn bridge_bearer_token_rejects_unauth_and_accepts_valid() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let d = tmp("bridge-auth");
+    let k = Kernel::open(&d, "backdesk").unwrap();
+    let mind = idle_mind(&k);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(bridge::serve_on(mind, listener, Some("s3cr3t-tok".into())));
+
+    // 1. Missing token -> rejected (401)
+    let err = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap_err();
+    assert!(err.to_string().contains("401"), "expected 401 without token, got {err}");
+
+    // 2. Wrong token -> rejected (401)
+    let mut bad = format!("ws://{addr}").into_client_request().unwrap();
+    bad.headers_mut().insert("Authorization", "Bearer wrong".parse().unwrap());
+    let err = tokio_tungstenite::connect_async(bad).await.unwrap_err();
+    assert!(err.to_string().contains("401"), "expected 401 with bad token, got {err}");
+
+    // 3. Valid Bearer header -> accepted
+    let mut ok = format!("ws://{addr}").into_client_request().unwrap();
+    ok.headers_mut().insert("Authorization", "Bearer s3cr3t-tok".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ok).await.expect("valid bearer should connect");
+    let _ = ws.close(None).await;
+
+    // 4. Valid query token -> accepted
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/?token=s3cr3t-tok"))
+        .await.expect("valid query token should connect");
+    let _ = ws2.close(None).await;
+}

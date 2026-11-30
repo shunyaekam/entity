@@ -10,17 +10,21 @@ public struct NodeIdentity: Codable, Equatable, Sendable {
     public var name: String
     public var endpointPublicKeyHex: String
     public var bridgeURL: String
+    public var bridgeToken: String?
     public var irohTicket: String?
 
     public init(
         name: String,
         endpointPublicKeyHex: String,
         bridgeURL: String = "ws://127.0.0.1:7878",
+        bridgeToken: String? = nil,
         irohTicket: String? = nil
     ) {
         self.name = Self.sanitize(name)
         self.endpointPublicKeyHex = endpointPublicKeyHex
         self.bridgeURL = bridgeURL
+        let trimmedTok = bridgeToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.bridgeToken = (trimmedTok?.isEmpty == false) ? trimmedTok : nil
         self.irohTicket = irohTicket
     }
 

@@ -9,6 +9,7 @@ public struct ConnectionSettingsView: View {
 
     @State private var nodeName: String = ""
     @State private var bridgeURL: String = ""
+    @State private var bridgeToken: String = ""
     @State private var transportKind: TransportKind = .directWebSocket
     @State private var irohTicket: String = ""
     @State private var notifStatus: String = "Local notifications enabled for needs-you"
@@ -43,8 +44,9 @@ public struct ConnectionSettingsView: View {
                         .pickerStyle(.segmented)
 
                         if transportKind == .directWebSocket {
-                            labeledField("Bridge URL (LAN or SSH tunnel)", text: $bridgeURL, placeholder: "ws://192.168.1.50:7878")
-                            Text("Tip: On a LAN or via `ssh -N -L 7878:127.0.0.1:7878 backdesk`, point to `ws://<host>:7878`.")
+                            labeledField("Bridge URL (Tailscale wss://, LAN, or SSH tunnel)", text: $bridgeURL, placeholder: "wss://backdesk.tailnet.ts.net")
+                            secureField("Bridge Token (optional; matches secrets/bridge_token)", text: $bridgeToken, placeholder: "bearer token")
+                            Text("Tip: Use `tailscale serve` (`wss://…`) with a bearer token for remote phone access, or `ws://127.0.0.1:7878` over SSH tunnel.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(EntityTheme.inkDim)
                         } else {
@@ -59,6 +61,7 @@ public struct ConnectionSettingsView: View {
                                 await controller.updateIdentityAndReconnect(
                                     name: nodeName,
                                     bridgeURL: bridgeURL,
+                                    bridgeToken: bridgeToken.isEmpty ? nil : bridgeToken,
                                     transportKind: transportKind,
                                     irohTicket: irohTicket.isEmpty ? nil : irohTicket
                                 )
@@ -160,6 +163,7 @@ public struct ConnectionSettingsView: View {
         .onAppear {
             nodeName = controller.identity.name
             bridgeURL = controller.identity.bridgeURL
+            bridgeToken = controller.identity.bridgeToken ?? ""
             transportKind = controller.transportKind
             irohTicket = controller.identity.irohTicket ?? ""
         }
@@ -184,6 +188,24 @@ public struct ConnectionSettingsView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(EntityTheme.inkMuted)
             TextField(placeholder, text: text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(EntityTheme.ink)
+                .padding(9)
+                .background(RoundedRectangle(cornerRadius: 8).fill(EntityTheme.elevated).overlay(RoundedRectangle(cornerRadius: 8).stroke(EntityTheme.hairline, lineWidth: 1)))
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                #endif
+        }
+    }
+
+    private func secureField(_ label: String, text: Binding<String>, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(EntityTheme.inkMuted)
+            SecureField(placeholder, text: text)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13, design: .monospaced))
                 .foregroundStyle(EntityTheme.ink)

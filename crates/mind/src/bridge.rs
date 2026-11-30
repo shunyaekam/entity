@@ -25,11 +25,55 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{
+    handshake::server::{ErrorResponse, Request, Response},
+    http::StatusCode,
+    Message,
+};
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 const HISTORY: usize = 60;
 const INITIAL_SESSIONS: usize = 120;
+
+/// Optional shared bearer token for remote bridge connections (e.g. Tailscale `wss://`).
+/// Checked from `ENTITY_BRIDGE_TOKEN` first, then `<data>/secrets/bridge_token`.
+pub fn bridge_token(data: &Path) -> Option<String> {
+    if let Ok(v) = std::env::var("ENTITY_BRIDGE_TOKEN") {
+        let t = v.trim();
+        if !t.is_empty() { return Some(t.to_string()); }
+    }
+    let s = std::fs::read_to_string(data.join("secrets").join("bridge_token")).ok()?;
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn eq_const_time(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() { return false; }
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn request_token(req: &Request) -> Option<String> {
+    if let Some(h) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")) {
+            let t = tok.trim();
+            if !t.is_empty() { return Some(t.to_string()); }
+        }
+    }
+    let query = req.uri().query()?;
+    for pair in query.split('&') {
+        if let Some(v) = pair.strip_prefix("token=") {
+            let t = v.trim();
+            if !t.is_empty() { return Some(t.to_string()); }
+        }
+    }
+    None
+}
+
+pub fn authorized(req: &Request, expected: Option<&str>) -> bool {
+    let Some(exp) = expected else { return true };
+    request_token(req).is_some_and(|got| eq_const_time(&got, exp))
+}
 
 /// Reads new complete lines from files as they grow.
 #[derive(Default)]
@@ -187,6 +231,20 @@ async fn session_transcript_reply(data: PathBuf, query: String) -> String {
 /// Serve the shell on `addr` until the process ends.
 pub async fn serve(mind: Arc<Mind>, addr: &str) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
+    let token = bridge_token(&mind.k.data);
+    serve_on(mind, listener, token).await
+}
+
+/// Serve the bridge on an already-bound listener with an explicit optional bearer token.
+pub async fn serve_on(mind: Arc<Mind>, listener: TcpListener, token: Option<String>) -> anyhow::Result<()> {
+    if token.is_some() {
+        eprintln!("entity: bridge bearer-token auth enabled");
+    } else if let Ok(local) = listener.local_addr() {
+        if !local.ip().is_loopback() {
+            eprintln!("entity: warning: bridge bound to {local} without ENTITY_BRIDGE_TOKEN or secrets/bridge_token");
+        }
+    }
+    let token = Arc::new(token);
     let (tx, _) = broadcast::channel::<String>(1024);
 
     // events → shell
@@ -218,12 +276,21 @@ pub async fn serve(mind: Arc<Mind>, addr: &str) -> anyhow::Result<()> {
 
     loop {
         let (stream, _) = listener.accept().await?;
-        tokio::spawn(client(mind.clone(), stream, tx.subscribe()));
+        tokio::spawn(client(mind.clone(), stream, tx.subscribe(), token.clone()));
     }
 }
 
-async fn client(mind: Arc<Mind>, stream: TcpStream, mut rx: broadcast::Receiver<String>) {
-    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { return };
+async fn client(mind: Arc<Mind>, stream: TcpStream, mut rx: broadcast::Receiver<String>, token: Arc<Option<String>>) {
+    let expected = token.as_deref().map(String::from);
+    let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        if authorized(req, expected.as_deref()) {
+            Ok(resp)
+        } else {
+            let mut err = ErrorResponse::new(Some("unauthorized".into()));
+            *err.status_mut() = StatusCode::UNAUTHORIZED;
+            Err(err)
+        }
+    }).await else { return };
     let (mut sink, mut source) = ws.split();
     let mut client_node: Option<String> = None;
     for m in hello(&mind) { if sink.send(Message::text(m)).await.is_err() { return; } }

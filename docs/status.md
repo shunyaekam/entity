@@ -4,7 +4,7 @@ Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain 
 
 What exists right now. **Update this whenever a part is built, changed or found broken.**
 
-_Last updated: 2026-11-30 (workspace test hygiene + parse_actions failure logging + wire catch-up backoff), 157 Rust tests (`cargo gc test --workspace`, 0 failed) + 8 Swift tests (`apps/ios` `swift test`)._
+_Last updated: 2026-11-30 (bridge bearer-token auth + iOS token support + OpenAI-compatible local/uncensored engine + workspace test/wire/parse fixes), 160 Rust tests (`cargo gc test --workspace`, 0 failed) + 9 Swift tests (`apps/ios` `swift test`)._
 _Last updated: 2026-11-30 (always-on services deployed on backdesk + Mac live relay + claude auth probe fix, branch `part/deploy-services`), 154 Rust tests (153 on Linux) (`cargo gc test --workspace`; +1 claude env/timeout probe, +1 connector `--live` filter)._
 _Last updated: 2026-11-30 (iOS/iPadOS node v1, branch `part/ios-node`), 155 Rust tests (`cargo test --workspace`) + 8 Swift tests (`apps/ios` `swift test`)._
 _Last updated: 2026-11-29 (connectors v1, branch `part/connectors`), 152 Rust tests (`cargo gc test --workspace`; +21 connectors, +1 mind wake rule)._
@@ -17,7 +17,7 @@ _Last updated: 2026-11-29 (face v1.5 native, branch `part/face-swift`), 105 Rust
 |---|---|---|
 | proto (shared shapes) | **built** | `crates/proto` |
 | kernel | **built** (event log, bus, timers, inbox, agent tree, transcripts) — **no scheduler, no budget tracker** | `crates/kernel` |
-| engines | **built**: ClaudeCli, **Codex (`codex exec --json`, live: a real Claude→Codex handoff ran 2026-11-29), Gemini CLI (`-o stream-json`, parser tested, not run live: Mac has 0.1.13), Antigravity `agy` (stream-json verified live)**; `first_ready` picks the first logged-in engine from a list; Fake for tests; limit detection | `crates/engines` |
+| engines | **built**: ClaudeCli, **Codex (`codex exec --json`, live: a real Claude→Codex handoff ran 2026-11-29), Gemini CLI (`-o stream-json`, parser tested, not run live: Mac has 0.1.13), Antigravity `agy` (stream-json verified live), OpenAI-compatible HTTP (`local:`, `ollama:`, `openai:` for local/uncensored endpoints via `/v1/chat/completions`)**; `first_ready` picks the first logged-in/reachable engine from a list; Fake for tests; limit detection | `crates/engines` |
 | mind | **built** (neuron loop, actions, workers, bridge to shell) + **body**: live depth, voice (face child), wire (entity-wire child + remote events on the bus), each behind a flag of `entity run` | `crates/mind` (binary `entity`), `crates/mind/src/body/` |
 | store | **built** (scan full/quick, watch, query, dups, FUSE lenses Linux-only, hash, depth) | `crates/store` |
 | wire | **built** (iroh pairing, blobs, event-log gossip sync, JSON RPC) | `crates/wire` |

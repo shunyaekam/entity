@@ -984,8 +984,11 @@ dependencies = [
 name = "entity-engines"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "chrono",
  "entity-proto",
+ "reqwest",
+ "rustls",
  "serde_json",
  "tokio",
 ]

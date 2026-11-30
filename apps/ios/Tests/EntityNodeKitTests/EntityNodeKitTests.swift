@@ -304,6 +304,20 @@ final class EntityNodeKitTests: XCTestCase {
         XCTAssertFalse(Choice(id: "skip", label: "Not Now", icon: "no").requiresOutwardGate)
         XCTAssertFalse(Choice(id: "revise", label: "Revise", icon: "talk").requiresOutwardGate)
     }
+
+    func testWebSocketTransportBearerTokenHeader() {
+        let withTok = NodeIdentity(name: "iphone", endpointPublicKeyHex: "aa", bridgeURL: "wss://backdesk.example.ts.net", bridgeToken: "  secret123  ")
+        let req1 = WebSocketTransport.makeRequest(for: withTok)
+        XCTAssertEqual(req1?.value(forHTTPHeaderField: "Authorization"), "Bearer secret123")
+
+        let noTok = NodeIdentity(name: "iphone", endpointPublicKeyHex: "aa", bridgeURL: "ws://127.0.0.1:7878", bridgeToken: "   ")
+        let req2 = WebSocketTransport.makeRequest(for: noTok)
+        XCTAssertNil(req2?.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(noTok.bridgeToken)
+
+        let badScheme = NodeIdentity(name: "iphone", endpointPublicKeyHex: "aa", bridgeURL: "https://example.com")
+        XCTAssertNil(WebSocketTransport.makeRequest(for: badScheme))
+    }
 }
 
 private final class RecordingNotificationCenter: NotificationDelivering, @unchecked Sendable {

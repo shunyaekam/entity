@@ -1,6 +1,6 @@
 [package]
 name = "entity-engines"
-description = "Drivers for model CLIs: claude -p, codex exec, gemini -p"
+description = "Drivers for model CLIs and OpenAI-compatible HTTP endpoints (claude, codex, gemini, agy, local/ollama/openai)"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -10,3 +10,8 @@ entity-proto.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 chrono.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[dev-dependencies]
+axum = "0.8"

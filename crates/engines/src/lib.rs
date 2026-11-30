@@ -16,10 +16,12 @@ mod claude;
 mod cmd;
 mod codex;
 mod gemini;
+mod openai;
 pub use claude::ClaudeCli;
 pub use cmd::Cmd;
 pub use codex::Codex;
 pub use gemini::{Agy, Gemini};
+pub use openai::OpenAiCompat;
 
 /// One piece of context. Stable parts (who you are, the rules) go first so the prefix is cacheable.
 #[derive(Debug, Clone)]
@@ -97,8 +99,9 @@ pub trait Engine: Send + Sync {
     fn ready(&self) -> Result<(), String> { Ok(()) }
 }
 
-/// Pick an engine by model name: "codex[:m]", "gemini[:m]", "agy[:m]" (Antigravity), "claude", a claude model ("haiku", "sonnet", "opus"),
-/// or "cmd:<shell command>" (the prompt goes in on stdin, stdout is the reply).
+/// Pick an engine by model name: "codex[:m]", "gemini[:m]", "agy[:m]" (Antigravity),
+/// "local[:m]" / "ollama[:m]" / "openai[:m]" (OpenAI-compatible HTTP endpoints for local/uncensored models),
+/// "claude", a claude model ("haiku", "sonnet", "opus"), or "cmd:<shell command>".
 pub fn by_name(model: &str) -> Arc<dyn Engine> {
     let (head, tail) = model.split_once(':').map(|(h, t)| (h, Some(t.to_string()))).unwrap_or((model, None));
     match head {
@@ -106,6 +109,7 @@ pub fn by_name(model: &str) -> Arc<dyn Engine> {
         "codex" => Arc::new(Codex { model: tail }),
         "gemini" => Arc::new(Gemini { model: tail }),
         "agy" | "antigravity" => Arc::new(Agy { model: tail }),
+        "openai" | "local" | "ollama" => Arc::new(OpenAiCompat::from_spec(head, tail)),
         "claude" | "" => Arc::new(ClaudeCli { model: tail }),
         m => Arc::new(ClaudeCli { model: Some(m.to_string()) }),
     }

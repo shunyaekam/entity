@@ -12,6 +12,19 @@ public final class WebSocketTransport: NodeTransport, @unchecked Sendable {
     private let stateCont: AsyncStream<ConnectionState>.Continuation
     private let actor = TransportActor()
 
+    /// Build the WebSocket `URLRequest`, attaching `Authorization: Bearer <token>` when configured.
+    public static func makeRequest(for identity: NodeIdentity) -> URLRequest? {
+        guard let url = URL(string: identity.bridgeURL),
+              url.scheme == "ws" || url.scheme == "wss" else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        if let tok = identity.bridgeToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            request.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
     public init() {
         var mc: AsyncStream<BridgeInbound>.Continuation!
         var sc: AsyncStream<ConnectionState>.Continuation!
@@ -106,8 +119,8 @@ private actor TransportActor {
         msgCont: AsyncStream<BridgeInbound>.Continuation,
         stateCont: AsyncStream<ConnectionState>.Continuation
     ) async {
-        guard let url = URL(string: identity.bridgeURL),
-              url.scheme == "ws" || url.scheme == "wss" else {
+        guard let request = WebSocketTransport.makeRequest(for: identity),
+              let url = request.url else {
             stateCont.yield(.reconnecting(attempt: 1, lastError: "Invalid WebSocket URL: \(identity.bridgeURL)"))
             return
         }
@@ -121,7 +134,7 @@ private actor TransportActor {
                 stateCont.yield(.reconnecting(attempt: attempt, lastError: nil))
             }
 
-            let ws = session.webSocketTask(with: url)
+            let ws = session.webSocketTask(with: request)
             self.task = ws
             ws.resume()
 

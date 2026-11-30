@@ -95,10 +95,18 @@ public final class NodeController {
         await transport.disconnect()
     }
 
-    public func updateIdentityAndReconnect(name: String, bridgeURL: String, transportKind: TransportKind, irohTicket: String?) async {
+    public func updateIdentityAndReconnect(
+        name: String,
+        bridgeURL: String,
+        bridgeToken: String? = nil,
+        transportKind: TransportKind,
+        irohTicket: String?
+    ) async {
         await disconnect()
         identity.name = NodeIdentity.sanitize(name)
         identity.bridgeURL = bridgeURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = bridgeToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        identity.bridgeToken = (cleanToken?.isEmpty == false) ? cleanToken : nil
         identity.irohTicket = irohTicket?.trimmingCharacters(in: .whitespacesAndNewlines)
         identityStore.save(identity)
         self.transportKind = transportKind

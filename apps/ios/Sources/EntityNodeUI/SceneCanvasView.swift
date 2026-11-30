@@ -54,15 +54,19 @@ public struct SceneCanvasView: View {
                     } else {
                         // Directed flow edges
                         Canvas { ctx, _ in
-                            drawEdges(in: &ctx, positions: positions)
+                            var livePositions = positions
+                            if let dragId = activeDragId, let base = positions[dragId] {
+                                livePositions[dragId] = CGPoint(x: base.x + activeDragOffset.width, y: base.y + activeDragOffset.height)
+                            }
+                            drawEdges(in: &ctx, positions: livePositions)
                         }
                         .allowsHitTesting(false)
 
                         // Things in true form, with TouchKernel gesture bindings
                         ForEach(orderedThings) { thing in
                             let basePos = positions[thing.id] ?? CGPoint(x: size.width / 2, y: size.height / 2)
-                            let dragDelta = activeDragId == thing.id ? activeDragOffset : .zero
-                            let livePos = CGPoint(x: basePos.x + dragDelta.width, y: basePos.y + dragDelta.height)
+                            let isDragging = activeDragId == thing.id
+                            let dragDelta = isDragging ? activeDragOffset : .zero
                             let stackCount = TouchKernel.pile(on: thing.id, in: scene).count
                             let isFocused = scene.focus == thing.id
                             let isDimmed = scene.focus != nil && !isFocused
@@ -76,20 +80,14 @@ public struct SceneCanvasView: View {
                                     await controller.fetchBlob(hash: hash, thumb: thumb)
                                 }
                             )
-                            .position(livePos)
+                            .position(basePos)
+                            .offset(dragDelta)
+                            .transaction { txn in
+                                if isDragging { txn.animation = nil }
+                            }
                             .zIndex(zOrder(for: thing, isFocused: isFocused))
-                            .highPriorityGesture(
-                                TapGesture().onEnded {
-                                    applyGesture(GestureInput(gesture: .tap, id: thing.id), label: "tap \(thing.label)")
-                                }
-                            )
-                            .simultaneousGesture(
-                                LongPressGesture(minimumDuration: 0.45).onEnded { _ in
-                                    applyGesture(GestureInput(gesture: .hold, id: thing.id), label: "focus \(thing.label)")
-                                }
-                            )
-                            .simultaneousGesture(
-                                DragGesture(minimumDistance: 8)
+                            .gesture(
+                                DragGesture(minimumDistance: 6)
                                     .onChanged { value in
                                         activeDragId = thing.id
                                         activeDragOffset = value.translation
@@ -111,6 +109,20 @@ public struct SceneCanvasView: View {
                                         activeDragOffset = .zero
                                         applyGesture(input, label: "\(input.gesture.rawValue) \(thing.label)")
                                     }
+                            )
+                            .simultaneousGesture(
+                                TapGesture().onEnded {
+                                    if activeDragId == nil {
+                                        applyGesture(GestureInput(gesture: .tap, id: thing.id), label: "tap \(thing.label)")
+                                    }
+                                }
+                            )
+                            .simultaneousGesture(
+                                LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                                    if activeDragId == nil {
+                                        applyGesture(GestureInput(gesture: .hold, id: thing.id), label: "focus \(thing.label)")
+                                    }
+                                }
                             )
                             .simultaneousGesture(
                                 MagnifyGesture()
@@ -257,7 +269,7 @@ public struct SceneCanvasView: View {
                 accent: primaryAccent,
                 isThinking: controller.isThinking,
                 isVoiceActive: isVoiceActive,
-                audioLevel: CGFloat(controller.voice.audioLevel),
+                voice: controller.voice,
                 isConnected: controller.connectionState.isConnected
             )
             .frame(width: 156, height: 156)
@@ -539,10 +551,11 @@ private struct PresenceCoreView: View {
     let accent: Color
     let isThinking: Bool
     let isVoiceActive: Bool
-    let audioLevel: CGFloat
+    let voice: VoiceController
     let isConnected: Bool
 
     var body: some View {
+        let audioLevel = CGFloat(voice.audioLevel)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let breathSpeed = isThinking ? 3.2 : (isVoiceActive ? 2.4 : 0.75)

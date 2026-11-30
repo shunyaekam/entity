@@ -74,7 +74,14 @@ pub fn parse_actions(text: &str) -> Vec<Action> {
 
 /// Cheap rules: which events are worth a model call.
 pub fn wakes(ev: &Event) -> bool {
-    if ev.source == "mind" || ev.kind == "agent.spawned" || ev.kind.ends_with(".tick") || ev.kind.ends_with(".set") { return false; }
+    if ev.source == "mind"
+        || ev.kind == "agent.spawned"
+        || ev.kind == "face.hush"
+        || ev.kind.ends_with(".tick")
+        || ev.kind.ends_with(".set")
+    {
+        return false;
+    }
     if let Some(w) = wake::hands_rule(ev) { return w; }
     if let Some(w) = wake::sessions_rule(ev) { return w; }
     // a connector's health matters to the owner only when they must act (log in) or it broke
@@ -229,13 +236,39 @@ impl Mind {
     pub async fn run(self: Arc<Self>) { let rx = self.k.subscribe(); self.run_from(rx).await }
 
     /// The loop on a receiver taken earlier (events published since then are handled too).
+    /// Drains queued waking events so stale rapid-fire taps or superseded fragments do not pile up.
     pub async fn run_from(self: Arc<Self>, mut rx: entity_kernel::Receiver<Event>) {
+        let mut pending: Vec<Event> = Vec::new();
         loop {
-            match rx.recv().await {
-                Ok(ev) if wakes(&ev) => self.handle(&ev).await,
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(_) => break,
+            if pending.is_empty() {
+                match rx.recv().await {
+                    Ok(ev) if wakes(&ev) => pending.push(ev),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
             }
+            // Non-blocking drain of any additional events that arrived while we were busy.
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) if wakes(&ev) => pending.push(ev),
+                    Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                }
+            }
+            // Drop superseded `you.touched` events if a newer `you.touched` or `you.said` is already queued.
+            let mut ev = pending.remove(0);
+            if ev.kind == "you.touched" && pending.iter().any(|p| p.kind == "you.touched" || p.kind == "you.said") {
+                continue;
+            }
+            // If another `you.said` is already queued right behind this one, keep the freshest user utterance
+            // (all earlier ones are already in `<recent>`).
+            if ev.kind == "you.said" {
+                while let Some(pos) = pending.iter().position(|p| p.kind == "you.said") {
+                    ev = pending.remove(pos);
+                }
+            }
+            self.handle(&ev).await;
         }
     }
 
@@ -394,8 +427,18 @@ impl Mind {
     /// Spawn for a scene node: the node shows `working` until this agent and its children finish.
     pub fn spawn_on(self: &Arc<Self>, brief: &str, model: Option<&str>, parent: &str, node: Option<&str>) -> String {
         let id = format!("a{}", ulid::Ulid::new().to_string()[18..].to_lowercase());
-        let model = model.unwrap_or(&self.worker_model).to_string();
-        let engine = (self.pick)(&model);
+        let requested = model.map(str::trim).filter(|m| !m.is_empty());
+        let engine = match requested {
+            Some(m) if m != self.worker_model => {
+                let candidate = (self.pick)(m);
+                if candidate.ready().is_ok() {
+                    candidate
+                } else {
+                    (self.pick)(&self.worker_model)
+                }
+            }
+            _ => (self.pick)(&self.worker_model),
+        };
         let k = self.k.clone();
         k.register(Agent { id: id.clone(), parent: Some(parent.into()), model: engine.name(), state: AgentState::Running });
         let _ = k.emit(k.event("mind", "agent.spawned", json!({"id": id, "parent": parent, "model": engine.name(), "brief": brief, "node": node})));

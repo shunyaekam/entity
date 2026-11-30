@@ -232,6 +232,24 @@ impl Index {
         Ok(st.query_row(params![hash, node], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
+    /// Sample renderable indexed photos `(hash, path)` for instant media recall.
+    pub fn sample_photos(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+        let mut st = self.conn.prepare(
+            "SELECT t.hash, l.path
+             FROM things t
+             JOIN locations l ON l.hash = t.hash
+             WHERE t.kind = 'photo'
+               AND (lower(l.path) LIKE '%.jpg' OR lower(l.path) LIKE '%.jpeg' OR lower(l.path) LIKE '%.png')
+             ORDER BY RANDOM()
+             LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     /// Distinct values for a lens directory, e.g. years, kinds, sources.
     pub fn distinct(&self, sql: &str, args: &[&dyn ToSql]) -> Result<Vec<String>> {
         let mut st = self.conn.prepare(sql)?;

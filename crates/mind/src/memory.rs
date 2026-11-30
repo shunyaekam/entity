@@ -21,7 +21,9 @@ const STOPWORDS: &[&str] = &[
     "doing", "right", "think", "check", "please", "thanks", "hello", "hey", "okay", "yeah",
     "tell", "show", "give", "find", "look", "need", "want", "help", "latest", "recent", "last",
     "current", "status", "update", "session", "sessions", "agent", "agents", "thing", "things",
-    "work", "working", "today", "yesterday", "file", "files",
+    "work", "working", "today", "yesterday", "file", "files", "random", "image", "images",
+    "photo", "photos", "picture", "pictures", "phone", "iphone", "document", "documents", "docs",
+    "chat", "chats", "project", "projects", "anything", "something", "around", "really",
 ];
 
 fn clip_str(s: &str, max_bytes: usize) -> String {
@@ -196,10 +198,18 @@ pub fn keywords(query: &str) -> Vec<String> {
     out
 }
 
-/// Fast keyword recall from `index.sqlite` FTS5 + mirrored Mac sessions & iCloud notes.
+fn wants_photo(query: &str) -> bool {
+    let lc = query.to_ascii_lowercase();
+    ["photo", "image", "picture", "pic ", "pics", "camera", "snapshot", "screenshot"]
+        .iter()
+        .any(|k| lc.contains(k))
+}
+
+/// Fast keyword recall from `index.sqlite` FTS5 + instant photo sampling + mirrored Mac sessions & iCloud notes.
 pub fn recall(data: &Path, query: &str) -> Option<String> {
     let kws = keywords(query);
-    if kws.is_empty() {
+    let photo_req = wants_photo(query);
+    if kws.is_empty() && !photo_req {
         return None;
     }
 
@@ -210,16 +220,32 @@ pub fn recall(data: &Path, query: &str) -> Option<String> {
     let sqlite = data.join("index.sqlite");
     if sqlite.is_file() {
         if let Ok(ix) = StoreIndex::open(&sqlite) {
-            if let Ok(rows) = ix.fts_search(&kws, 6) {
-                for (hash, kind, name, path, snippet) in rows {
-                    if seen_paths.insert(path.clone()) {
-                        let shown_path = path.strip_prefix(&data.display().to_string()).unwrap_or(&path).trim_start_matches('/');
-                        let body = if snippet.trim().is_empty() { name } else { clip_str(&snippet, 260) };
-                        hits.push(format!("- [{kind} hash:{hash}] {shown_path}: {body}"));
+            if photo_req {
+                if let Ok(photos) = ix.sample_photos(5) {
+                    for (hash, path) in photos {
+                        if seen_paths.insert(path.clone()) {
+                            let shown_path = path.strip_prefix(&data.display().to_string()).unwrap_or(&path).trim_start_matches('/');
+                            hits.push(format!("- [photo hash:{hash}] {shown_path}"));
+                        }
+                    }
+                }
+            }
+            if !kws.is_empty() {
+                if let Ok(rows) = ix.fts_search(&kws, 6) {
+                    for (hash, kind, name, path, snippet) in rows {
+                        if seen_paths.insert(path.clone()) {
+                            let shown_path = path.strip_prefix(&data.display().to_string()).unwrap_or(&path).trim_start_matches('/');
+                            let body = if snippet.trim().is_empty() { name } else { clip_str(&snippet, 260) };
+                            hits.push(format!("- [{kind} hash:{hash}] {shown_path}: {body}"));
+                        }
                     }
                 }
             }
         }
+    }
+
+    if kws.is_empty() {
+        return (!hits.is_empty()).then(|| hits.join("\n"));
     }
 
     // 2. Fast filename match across recent mirrored Mac sessions & iCloud notes.

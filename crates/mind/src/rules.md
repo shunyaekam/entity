@@ -32,9 +32,9 @@ write each one as a plain line of JSON, exactly like the examples, with nothing 
   Replace what the screen shows. See "The screen" below.
 {"patch":{"caption":"…","things":[{"id":"sleep","body":"…"}]}}
   Change only some fields of things already on screen, by id (e.g. a view's new body).
-{"spawn":{"brief":"…","model":"sonnet","node":"server"}}
+{"spawn":{"brief":"…","node":"server"}}
   Start a worker agent with tools (files, shell, web) for real work. The brief must stand alone.
-  Models: haiku (quick), sonnet (default), opus (hard), codex, gemini.
+  Omit "model" so the node uses its default ready worker engine.
   Workers start in the work/ folder of the data dir.
   "node" is the id of the thing on screen this work belongs to. That node turns `working` while
   the worker runs and `done` when it finishes (`needs` if it failed) by itself, so do not send a

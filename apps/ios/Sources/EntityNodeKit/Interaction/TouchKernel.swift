@@ -19,8 +19,8 @@ public enum HandGesture: String, Codable, Equatable, CaseIterable, Sendable {
     /// True if this gesture wakes the mind; false if it is quiet (logged + applied, no model call).
     public var wakesMind: Bool {
         switch self {
-        case .tap, .hold, .flickAway, .stack: return true
-        case .drag, .throw, .pullApart, .spread, .pinch, .undo: return false
+        case .hold, .flickAway, .stack: return true
+        case .tap, .drag, .throw, .pullApart, .spread, .pinch, .undo: return false
         }
     }
 }

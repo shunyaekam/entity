@@ -444,4 +444,23 @@ async fn context_injects_sessions_memory_and_emits_thinking_lifecycle() {
     // mind.thinking and mind.done must never wake the mind
     assert!(!wakes(evs.iter().find(|e| e.kind == "mind.thinking").unwrap()));
     assert!(!wakes(evs.iter().find(|e| e.kind == "mind.done").unwrap()));
+    // face.hush must never wake the mind
+    assert!(!wakes(&k.event("node.ipad", "face.hush", json!({}))));
+
+    // Photo recall injects real photo hashes directly into <memory> without needing a worker
+    ix.put(&entity_store::db::Record {
+        node: "backdesk".into(),
+        path: "/home/u/Media/2026/IMG_0001.jpg".into(),
+        size: 1024,
+        mtime: 200,
+        hash: "q:photo123".into(),
+        kind: "photo".into(),
+        arrived: 200,
+        time: Some(200),
+        source: "iphone".into(),
+        made: true,
+        text: None,
+    }).unwrap();
+    let mem_photo = memory::recall(&d, "show me a random image from my phone").expect("photo recall");
+    assert!(mem_photo.contains("[photo hash:q:photo123]"));
 }

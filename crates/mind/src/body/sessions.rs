@@ -12,13 +12,25 @@ use entity_kernel::Kernel;
 use entity_proto::{Event, SessionStatus};
 use entity_sessions::{index, Index, Roots};
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+fn is_internal_session(s: &entity_proto::Session) -> bool {
+    if s.parent.is_some() || s.headless() {
+        return true;
+    }
+    s.cwd.as_deref().is_some_and(|c| {
+        let t = c.trim_end_matches('/');
+        t.ends_with("/.entity") || t.ends_with("/.entity/work")
+    })
+}
 
 pub async fn run(k: Arc<Kernel>, every: Duration) {
     let path = Index::path(&k.data);
     let mut ix = Index::load(&path);
     let mut first = ix.is_empty();
+    let mut last_emitted: HashMap<String, (SessionStatus, u64, Option<String>)> = HashMap::new();
     let rx = k.subscribe();
     tokio::spawn(drive(k.clone(), rx));
     loop {
@@ -33,7 +45,11 @@ pub async fn run(k: Arc<Kernel>, every: Duration) {
         ix = back;
         let mut n = 0;
         for s in changed {
+            if is_internal_session(&s) { continue; }
             if first && s.status == SessionStatus::Done { continue; }
+            let sig = (s.status, s.turns, s.title.clone());
+            if last_emitted.get(&s.key()) == Some(&sig) { continue; }
+            last_emitted.insert(s.key(), sig);
             n += 1;
             let _ = k.emit(k.event("sessions", "session.seen", json!({"session": s, "thing": s.thing()})));
         }

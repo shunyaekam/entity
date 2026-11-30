@@ -158,7 +158,7 @@ public final class VoiceController {
             self.stt = loadedStt
             self.tts = loadedTts
             self.talker = makeTalker()
-            self.turns = Turns(smart: loadedSmart, checkMs: 160, endMs: useSmartTurn ? 1000 : 320)
+            self.turns = Turns(smart: loadedSmart, checkMs: 480, endMs: useSmartTurn ? 1400 : 600)
             refreshCacheStatus()
             state = .ready
         } catch {
@@ -286,7 +286,16 @@ public final class VoiceController {
     private func startAudioPipeline(handsFree: Bool) throws {
         guard let tts else { throw FaceError("TTS not loaded") }
         let io = try AudioIO(mic: true)
+        final class LevelGate: @unchecked Sendable {
+            var lastTime: CFAbsoluteTime = 0
+            var lastVal: Float = -1
+        }
+        let gate = LevelGate()
         io.onLevel = { [weak self] level in
+            let nowT = CFAbsoluteTimeGetCurrent()
+            guard nowT - gate.lastTime >= 0.08, abs(level - gate.lastVal) >= 0.03 || level == 0 else { return }
+            gate.lastTime = nowT
+            gate.lastVal = level
             Task { @MainActor [weak self] in
                 self?.audioLevel = level
             }

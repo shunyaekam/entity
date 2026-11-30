@@ -278,7 +278,7 @@ pub fn recall(data: &Path, query: &str) -> Option<String> {
                 }
             }
             if !kws.is_empty() {
-                let primary_kind = (kinds.len() == 1).then_some(kinds[0]);
+                let primary_kind = (kinds.len() == 1).then(|| kinds[0]);
                 let mut rows = ix
                     .fts_search_filtered(&kws, primary_kind, year.as_deref(), 10)
                     .unwrap_or_default();

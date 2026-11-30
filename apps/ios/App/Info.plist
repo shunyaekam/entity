@@ -23,7 +23,9 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>entity uses the microphone for on-device push-to-talk and hands-free voice (Parakeet STT + Smart Turn, processed locally).</string>
+	<string>entity uses the microphone for real-time on-device voice dictation and hands-free conversation.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>entity uses Apple on-device speech recognition for real-time streaming dictation processed locally.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>entity connects directly to your core node over LAN or SSH tunnel (ws://host:7878) and peer-to-peer iroh wire.</string>
 	<key>NSAppTransportSecurity</key>

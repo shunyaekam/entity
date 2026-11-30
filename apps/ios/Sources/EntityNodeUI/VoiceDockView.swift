@@ -96,11 +96,19 @@ public struct VoiceDockView: View {
                     )
                     .accessibilityIdentifier("voice-ptt-button")
 
-                TextField("Ask…", text: $typedCommand)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 14.5))
-                    .foregroundStyle(EntityTheme.ink)
-                    .onSubmit { submitText() }
+                if !voice.livePartialText.isEmpty {
+                    Text(voice.livePartialText)
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(EntityTheme.cyan)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    TextField(voice.isPushToTalkPressed ? "Listening…" : "Ask…", text: $typedCommand)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14.5))
+                        .foregroundStyle(EntityTheme.ink)
+                        .onSubmit { submitText() }
+                }
 
                 Button(action: submitText) {
                     Image(systemName: "arrow.up.circle.fill")

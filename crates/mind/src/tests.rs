@@ -482,6 +482,9 @@ async fn context_injects_sessions_memory_and_emits_thinking_lifecycle() {
     let mem_2024 = memory::recall(&d, "pull up any random document from 2024").expect("2024 doc recall");
     assert!(mem_2024.contains("[note hash:q:doc2024]"));
 
+    // Regression: keyword query with NO kind filter (`kinds.is_empty()`) must never panic
+    let _ = memory::recall(&d, "make a 3D model of something");
+
     // Action::Cancel parses cleanly
     assert_eq!(parse_actions(r#"{"cancel":"all"}"#), vec![Action::Cancel(Some("all".into()))]);
 }

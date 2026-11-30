@@ -77,12 +77,15 @@ enable)
   bin="$(find_bin)" || { echo "entity-connect not found: build with 'taskpolicy -b cargo gc build -j 2 -p entity-connectors'"; exit 1; }
   every="${ENTITY_RELAY_EVERY:-900}"
   mkdir -p "$HOME/Library/LaunchAgents" "$data"
+  # Copy outside ~/Documents so macOS launchd TCC never blocks /bin/sh from reading the script.
+  installed="$data/mac-relay.sh"
+  install -m 755 "$self_script" "$installed"
   cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key><array><string>/bin/sh</string><string>$self_script</string><string>run</string></array>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>$installed</string><string>run</string></array>
   <key>EnvironmentVariables</key><dict>
     <key>ENTITY_DATA</key><string>$data</string>
     <key>ENTITY_CONNECT_BIN</key><string>$bin</string>

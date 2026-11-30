@@ -78,18 +78,18 @@ public struct ConnectionSettingsView: View {
                         .buttonStyle(.plain)
                     }
 
-                    sectionCard("VOICE PIPELINE (ENTITY-FACE-CORE)") {
+                    sectionCard("VOICE PIPELINE (ON-DEVICE ANE)") {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Parakeet TDT v3 · Kokoro 82M ANE · Smart Turn v3.2")
+                                Text("Apple ANE Streaming STT · Gradium Phonon-31M TTS")
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(EntityTheme.ink)
-                                Text(controller.voice.state.label)
+                                Text("\(controller.voice.state.label) · \(controller.voice.ttsEngineStatus)")
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(EntityTheme.inkMuted)
                             }
                             Spacer()
-                            Button("Load Models") {
+                            Button("Warm TTS") {
                                 Task { await controller.voice.loadModels() }
                             }
                             .font(.system(size: 11.5, weight: .bold, design: .monospaced))
@@ -100,17 +100,20 @@ public struct ConnectionSettingsView: View {
                             .buttonStyle(.plain)
                         }
 
-                        Toggle("Speak mind.said replies (Kokoro)", isOn: Binding(
+                        Picker("Voice", selection: Binding(
+                            get: { controller.voice.voiceName },
+                            set: { controller.voice.voiceName = $0 }
+                        )) {
+                            Text("Zoey (US)").tag("en_us_Zoey")
+                            Text("Easton (US)").tag("en_us_Easton")
+                            Text("Maeve (UK)").tag("en_gb_Maeve")
+                            Text("Default").tag("default")
+                        }
+                        .pickerStyle(.segmented)
+
+                        Toggle("Speak replies (Phonon-31M neural)", isOn: Binding(
                             get: { controller.voice.speakReplies },
                             set: { controller.voice.speakReplies = $0 }
-                        ))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(EntityTheme.ink)
-                        .tint(EntityTheme.cyan)
-
-                        Toggle("Smart Turn v3.2 end-of-turn", isOn: Binding(
-                            get: { controller.voice.useSmartTurn },
-                            set: { controller.voice.useSmartTurn = $0 }
                         ))
                         .font(.system(size: 12.5))
                         .foregroundStyle(EntityTheme.ink)

@@ -98,6 +98,67 @@ public final class Tts: SpeechSynthesizer {
     }
 }
 
+/// Ultra-fast streaming neural TTS powered by Gradium Phonon-31M (31M params, Apache-2.0)
+/// via FluidAudio's CoreML ANE `MLState` + fp32 Mimi pipeline.
+/// Streams 24 kHz Float32 audio in 80 ms frames (~3.25 ms compute per 80 ms frame, ~25 ms TTFA).
+@available(macOS 15.0, iOS 18.0, *)
+public final class FastStreamingTts: SpeechSynthesizer {
+    public static let defaultVoice = "en_us_Zoey"
+    public static let cachedVoices = ["en_us_Zoey", "en_us_Easton", "en_gb_Maeve", "default"]
+
+    public let manager: PocketTtsSmallManager
+    public let voice: String
+
+    public init(_ manager: PocketTtsSmallManager, voice: String) {
+        self.manager = manager
+        self.voice = voice
+    }
+
+    public static func load(voice: String = defaultVoice) async throws -> FastStreamingTts {
+        let resolved = cachedVoices.contains(voice) ? voice : defaultVoice
+        let manager = PocketTtsSmallManager(
+            model: .phonon31m,
+            defaultVoice: resolved,
+            computeUnits: .cpuAndNeuralEngine,
+            mimiPrecision: .fp32
+        )
+        try await manager.initialize(directory: Models.fluid)
+        let tts = FastStreamingTts(manager, voice: resolved)
+        // Warm ANE graph + KV snapshot with a single short token so first reply starts immediately.
+        let warm = try await manager.synthesizeStreaming(text: "Hi.", voice: resolved)
+        for try await _ in warm {}
+        return tts
+    }
+
+    /// Stream 24 kHz mono Float32 PCM frames (80 ms / 1920 samples each) as they are generated.
+    public func stream(_ text: String, voice overrideVoice: String? = nil) async throws -> AsyncThrowingStream<[Float], Error> {
+        let chosen = overrideVoice.flatMap { Self.cachedVoices.contains($0) ? $0 : nil } ?? voice
+        let upstream = try await manager.synthesizeStreaming(text: text, voice: chosen)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await frame in upstream {
+                        if Task.isCancelled { break }
+                        if !frame.samples.isEmpty {
+                            continuation.yield(frame.samples)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    public func synth(_ text: String) async throws -> [Float] {
+        try await manager.synthesizeSamples(text: text, voice: voice, deEss: true)
+    }
+}
+
 public final class Speaker {
     private let tts: SpeechSynthesizer
     public let sink: Sink

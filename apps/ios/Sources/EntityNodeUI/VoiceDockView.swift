@@ -1,11 +1,9 @@
 import EntityNodeKit
 import SwiftUI
 
-/// Compact voice & command dock reusing `EntityFaceCore` (Parakeet TDT v3 STT + Kokoro 82M ANE TTS + Smart Turn v3.2):
-/// - Push-to-Talk button (hold to speak, release to send `you.said`, auto barge-in)
-/// - Hands-Free toggle (echo-cancelled continuous VAD + Smart Turn + automatic barge-in)
-/// - Hush button (immediate stop + `face.hush`)
-/// - Quiet text command field for silent typing
+/// Sleek, low-text voice & command dock reusing `EntityFaceCore` (Parakeet TDT v3 STT + Kokoro 82M ANE TTS + Smart Turn v3.2):
+/// - Hands-Free toggle (`waveform`), Push-to-Talk mic hold button, crisp text command input, and send action.
+/// - Voice telemetry strip appears ONLY while actively listening, transcribing, speaking, loading, or errored.
 public struct VoiceDockView: View {
     @Bindable public var controller: NodeController
     @State private var typedCommand: String = ""
@@ -16,13 +14,21 @@ public struct VoiceDockView: View {
 
     private var voice: VoiceController { controller.voice }
 
+    private var showVoiceStrip: Bool {
+        switch voice.state {
+        case .listening, .transcribing, .speaking, .loadingModels, .error:
+            return true
+        case .ready, .unloaded:
+            return voice.mode == .handsFree
+        }
+    }
+
     public var body: some View {
-        VStack(spacing: 8) {
-            // Live voice telemetry strip when active or loading
-            if voice.mode != .off || !voice.lastHeardText.isEmpty || isLoadingOrError {
+        VStack(spacing: 6) {
+            if showVoiceStrip {
                 HStack(spacing: 8) {
                     VoiceWaveformBars(level: voice.audioLevel, active: voice.state == .listening || voice.state == .speaking)
-                        .frame(width: 28, height: 14)
+                        .frame(width: 24, height: 13)
 
                     Text(statusLine)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -36,54 +42,43 @@ public struct VoiceDockView: View {
                             voice.hush(notifyCore: true)
                         } label: {
                             Text("HUSH")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                 .foregroundStyle(EntityTheme.bg)
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
+                                .padding(.vertical, 3)
                                 .background(Capsule().fill(EntityTheme.amber))
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("voice-hush-button")
                     }
                 }
+                .padding(.horizontal, 6)
             }
 
-            HStack(spacing: 8) {
-                // Hands-free toggle
+            HStack(spacing: 7) {
+                // Hands-free toggle (icon-first, low text)
                 Button {
                     Task {
                         await voice.setMode(voice.mode == .handsFree ? .off : .handsFree)
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: voice.mode == .handsFree ? "waveform.circle.fill" : "waveform")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("Live")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    }
-                    .foregroundStyle(voice.mode == .handsFree ? EntityTheme.bg : EntityTheme.inkMuted)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(voice.mode == .handsFree ? EntityTheme.cyan : EntityTheme.elevated))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(voice.mode == .handsFree ? Color.clear : EntityTheme.hairline, lineWidth: 1))
+                    Image(systemName: voice.mode == .handsFree ? "waveform.circle.fill" : "waveform")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(voice.mode == .handsFree ? EntityTheme.bg : EntityTheme.inkMuted)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(voice.mode == .handsFree ? EntityTheme.cyan : EntityTheme.elevated))
+                        .overlay(Circle().stroke(voice.mode == .handsFree ? Color.clear : EntityTheme.hairline, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("voice-handsfree-toggle")
 
-                // Push-to-Talk hold button
-                Text(voice.isPushToTalkPressed ? "Release to send…" : "Hold to Talk")
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                // Push-to-Talk hold mic button
+                Image(systemName: voice.isPushToTalkPressed ? "mic.fill" : "mic")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(voice.isPushToTalkPressed ? EntityTheme.bg : EntityTheme.ink)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(voice.isPushToTalkPressed ? EntityTheme.amber : EntityTheme.elevated)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(voice.mode == .pushToTalk ? EntityTheme.cyan : EntityTheme.hairline, lineWidth: 1)
-                    )
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(voice.isPushToTalkPressed ? EntityTheme.amber : EntityTheme.elevated))
+                    .overlay(Circle().stroke(voice.mode == .pushToTalk ? EntityTheme.cyan : EntityTheme.hairline, lineWidth: 1))
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { _ in
@@ -104,50 +99,54 @@ public struct VoiceDockView: View {
                     )
                     .accessibilityIdentifier("voice-ptt-button")
 
-                // Silent text command input
-                TextField("Say or command…", text: $typedCommand)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .foregroundStyle(EntityTheme.ink)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(EntityTheme.bg).overlay(RoundedRectangle(cornerRadius: 10).stroke(EntityTheme.hairline, lineWidth: 1)))
-                    .onSubmit { submitText() }
+                // Clean command input pill
+                HStack(spacing: 6) {
+                    TextField("Ask or command…", text: $typedCommand)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14))
+                        .foregroundStyle(EntityTheme.ink)
+                        .onSubmit { submitText() }
 
-                Button(action: submitText) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 24))
-                        .foregroundStyle(typedCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? EntityTheme.inkDim : EntityTheme.cyan)
+                    Button(action: submitText) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 24))
+                            .foregroundStyle(
+                                typedCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? (controller.isThinking ? EntityTheme.cyan.opacity(0.45) : EntityTheme.inkDim)
+                                    : EntityTheme.cyan
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(typedCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("command-send-button")
                 }
-                .buttonStyle(.plain)
-                .disabled(typedCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityIdentifier("command-send-button")
+                .padding(.leading, 13)
+                .padding(.trailing, 6)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(EntityTheme.surface)
+                        .overlay(
+                            Capsule()
+                                .stroke(controller.isThinking ? EntityTheme.cyan.opacity(0.45) : EntityTheme.hairline, lineWidth: 1)
+                        )
+                )
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(EntityTheme.surface)
-        .overlay(alignment: .top) { Divider().overlay(EntityTheme.hairline) }
-    }
-
-    private var isLoadingOrError: Bool {
-        switch voice.state {
-        case .loadingModels, .error: return true
-        default: return false
-        }
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .background(EntityTheme.bg.opacity(0.96))
     }
 
     private var statusLine: String {
         switch voice.state {
         case .loadingModels(let s): return s
         case .error(let e): return e
-        case .speaking: return "Kokoro speaking · \(voice.lastSpokenText)"
-        case .transcribing: return "Parakeet transcribing…"
-        case .listening:
-            return voice.mode == .handsFree ? "Hands-free · Silero VAD + Smart Turn (AEC)" : "Listening (PTT)…"
-        case .ready, .unloaded:
-            if !voice.lastHeardText.isEmpty { return "Heard: “\(voice.lastHeardText)”" }
-            return voice.modelsCachedOnDisk ? "On-device Parakeet + Kokoro cached" : "Parakeet + Kokoro ready to download (~0.86 GB)"
+        case .speaking: return voice.lastSpokenText.isEmpty ? "Speaking…" : voice.lastSpokenText
+        case .transcribing: return "Transcribing…"
+        case .listening: return voice.mode == .handsFree ? "Listening (live)" : "Listening…"
+        case .ready, .unloaded: return "Live voice ready"
         }
     }
 
@@ -179,7 +178,7 @@ private struct VoiceWaveformBars: View {
                 let scale = active ? max(0.2, min(1.0, Double(level) * [0.6, 1.0, 1.25, 0.9, 0.55][i] + 0.18)) : 0.2
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(active ? EntityTheme.cyan : EntityTheme.inkDim)
-                    .frame(width: 3, height: 14 * scale)
+                    .frame(width: 2.5, height: 13 * scale)
             }
         }
     }

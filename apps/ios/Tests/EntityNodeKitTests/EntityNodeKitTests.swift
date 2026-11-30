@@ -318,6 +318,58 @@ final class EntityNodeKitTests: XCTestCase {
         let badScheme = NodeIdentity(name: "iphone", endpointPublicKeyHex: "aa", bridgeURL: "https://example.com")
         XCTAssertNil(WebSocketTransport.makeRequest(for: badScheme))
     }
+
+    @MainActor
+    func testNodeControllerThinkingLifecycleAndLastSpokenReply() async {
+        let suiteName = "entity.thinking.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = NodeController(
+            identityStore: NodeIdentityStore(defaults: defaults, keychainAccount: suiteName, useKeychain: false),
+            notifier: NeedsYouNotifier(center: RecordingNotificationCenter()),
+            defaultNodeName: "iphone-test"
+        )
+        XCTAssertFalse(controller.isThinking)
+        XCTAssertNil(controller.lastSpokenReply)
+
+        await controller.sendSaid("what's running?")
+        XCTAssertTrue(controller.isThinking)
+
+        let saidEv = EntityEvent(
+            id: "ev1",
+            time: Date(),
+            node: "backdesk",
+            source: "mind",
+            kind: "mind.said",
+            body: .object(["text": .string("Two sessions active on Mac.")])
+        )
+        await controller.handleInbound(.event(saidEv))
+        XCTAssertFalse(controller.isThinking)
+        XCTAssertEqual(controller.lastSpokenReply, "Two sessions active on Mac.")
+
+        let thinkEv = EntityEvent(
+            id: "ev2",
+            time: Date(),
+            node: "backdesk",
+            source: "mind",
+            kind: "mind.thinking",
+            body: .object(["for": .string("ev0")])
+        )
+        await controller.handleInbound(.event(thinkEv))
+        XCTAssertTrue(controller.isThinking)
+
+        let doneEv = EntityEvent(
+            id: "ev3",
+            time: Date(),
+            node: "backdesk",
+            source: "mind",
+            kind: "mind.done",
+            body: .object(["for": .string("ev0"), "ok": .bool(true)])
+        )
+        await controller.handleInbound(.event(doneEv))
+        XCTAssertFalse(controller.isThinking)
+    }
 }
 
 private final class RecordingNotificationCenter: NotificationDelivering, @unchecked Sendable {

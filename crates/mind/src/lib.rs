@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 pub mod body;
 pub mod bridge;
 pub mod hand;
+pub mod memory;
 pub mod sessions;
 pub mod supervise;
 pub mod wake;
@@ -240,22 +241,35 @@ impl Mind {
 
     fn read(&self, name: &str) -> String { std::fs::read_to_string(self.k.data.join(name)).unwrap_or_default() }
 
-    /// [rules, you.md] are stable (cacheable prefix); [now.md, recent, event, related files] change.
+    /// [rules, you.md] are stable (cacheable prefix); [now.md, sessions, recent, scene, memory, event, related files] change.
     pub fn context(&self, ev: &Event) -> Vec<Part> {
         let recent: Vec<String> = self.k.events().iter().rev()
-            .filter(|e| e.id != ev.id && matches!(e.kind.as_str(), "you.said" | "you.chose" | "you.touched" | "mind.said" | "agent.done"))
-            .take(10).collect::<Vec<_>>().into_iter().rev()
-            .map(|e| format!("{} {}: {}", e.time.format("%H:%M"), e.kind, clip(&e.body.get("text").or(e.body.get("result")).unwrap_or(&e.body).to_string(), 300)))
+            .filter(|e| {
+                e.id != ev.id
+                    && matches!(e.kind.as_str(), "you.said" | "you.chose" | "you.touched" | "mind.said" | "agent.done")
+                    && !(e.kind == "you.touched" && e.body["quiet"] == true)
+            })
+            .take(24).collect::<Vec<_>>().into_iter().rev()
+            .map(|e| format!("{} {}: {}", e.time.format("%H:%M"), e.kind, clip(&e.body.get("text").or(e.body.get("result")).unwrap_or(&e.body).to_string(), 800)))
             .collect();
         let mut parts = vec![
             Part::stable("rules", RULES),
             Part::stable("you", self.read("you.md")),
             Part::live("now", self.read("now.md")),
         ];
+        if let Some(sess) = memory::sessions_snapshot(&self.k.data) {
+            parts.push(Part::live("sessions", sess));
+        }
         if !recent.is_empty() { parts.push(Part::live("recent", recent.join("\n"))); }
         let scene = self.scene();
         if scene != Scene::default() { parts.push(Part::live("scene", serde_json::to_string(&scene).unwrap_or_default())); }
         if let Some(p) = hand::messages(&self.k, ev) { parts.push(p); }
+        let query = ev.body["text"].as_str().or(ev.body["label"].as_str());
+        if let Some(q) = query {
+            if let Some(mem) = memory::recall(&self.k.data, q) {
+                parts.push(Part::live("memory", mem));
+            }
+        }
         parts.push(Part::live("event", serde_json::to_string(ev).unwrap_or_default()));
         for path in self.related(&ev.body) {
             if let Ok(text) = std::fs::read_to_string(self.k.data.join(&path)) {
@@ -283,6 +297,7 @@ impl Mind {
 
     /// One wake: one engine call, then act.
     pub async fn handle(self: &Arc<Self>, ev: &Event) {
+        let _ = self.k.emit(self.k.event("mind", "mind.thinking", json!({"for": ev.id, "kind": ev.kind})));
         let task = Task {
             agent: "mind".into(),
             brief: "Respond to the event with action lines.".into(),
@@ -292,6 +307,7 @@ impl Mind {
         };
         let run = self.think.run(task);
         let result = finish(run, |l| { let _ = self.transcript.lock().unwrap().write(l); }).await;
+        let ok = result.is_ok();
         match result {
             Ok((text, _)) => {
                 let (acts, dropped) = parse_actions_checked(&text);
@@ -302,6 +318,7 @@ impl Mind {
             }
             Err(e) => self.failed("mind", &e),
         }
+        let _ = self.k.emit(self.k.event("mind", "mind.done", json!({"for": ev.id, "ok": ok})));
     }
 
     fn failed(&self, who: &str, e: &EngineError) {

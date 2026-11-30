@@ -25,6 +25,8 @@ public final class NodeController {
     public private(set) var depth: Depth = Depth()
     public private(set) var recentEvents: [EntityEvent] = []
     public private(set) var lastMindError: String? = nil
+    public private(set) var isThinking: Bool = false
+    public private(set) var lastSpokenReply: String? = nil
 
     public let sessions = SessionStore()
     public let voice = VoiceController()
@@ -34,11 +36,13 @@ public final class NodeController {
     public var selectedTab: WorkspaceTab = .scene
     public var selectedSessionKey: String? = nil
     public var showingSettings: Bool = false
+    public var showingWorkbench: Bool = false
 
     private let identityStore: NodeIdentityStore
     private var transport: NodeTransport
     private var messageTask: Task<Void, Never>?
     private var stateTask: Task<Void, Never>?
+    private var thinkingTimeoutTask: Task<Void, Never>?
 
     public init(
         transport: NodeTransport? = nil,
@@ -142,11 +146,19 @@ public final class NodeController {
         case .event(let ev):
             recentEvents.append(ev)
             if recentEvents.count > 200 { recentEvents.removeFirst(recentEvents.count - 200) }
-            if ev.kind == "mind.said", let text = ev.body["text"]?.stringValue {
+            if ev.kind == "mind.thinking" {
+                setThinking(true)
+                lastMindError = nil
+            } else if ev.kind == "mind.done" {
+                setThinking(false)
+            } else if ev.kind == "mind.said", let text = ev.body["text"]?.stringValue {
+                setThinking(false)
+                lastSpokenReply = text
                 voice.speak(text)
             } else if ev.kind == "face.hush" {
                 voice.hush(notifyCore: false)
             } else if ev.kind == "mind.failed", let err = ev.body["error"]?.stringValue {
+                setThinking(false)
                 lastMindError = err
             }
             if let alert = sessions.ingest(event: ev) {
@@ -171,12 +183,29 @@ public final class NodeController {
     }
 
     public func sendSaid(_ payload: SaidPayload) async {
+        lastMindError = nil
+        setThinking(true)
         await transport.send(.said(payload))
     }
 
     /// Explicit outward choice (`you.chose`) — only invoked from the ✓ gate / choice buttons, never from a canvas gesture.
     public func choose(id: String) async {
+        lastMindError = nil
+        setThinking(true)
         await transport.send(.choice(id: id))
+    }
+
+    private func setThinking(_ active: Bool) {
+        thinkingTimeoutTask?.cancel()
+        thinkingTimeoutTask = nil
+        isThinking = active
+        if active {
+            thinkingTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(90))
+                guard !Task.isCancelled else { return }
+                self?.isThinking = false
+            }
+        }
     }
 
     /// Apply one deterministic hand gesture in the same frame, push onto undo stack, and send `you.touched`.
@@ -207,6 +236,7 @@ public final class NodeController {
     public func openSession(_ session: Session) {
         selectedSessionKey = session.key
         selectedTab = .sessions
+        showingWorkbench = true
         sessions.markLoadingTranscript(session.key)
         Task {
             await transport.send(.requestSessionTranscript(session: session.key))

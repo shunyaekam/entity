@@ -191,6 +191,30 @@ impl Index {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Fast FTS5 recall over `fts(name, path, text)` for any of `terms` (OR-joined prefix phrases).
+    /// Returns `(name, path, snippet)` ordered by BM25 rank.
+    pub fn fts_search(&self, terms: &[String], limit: usize) -> Result<Vec<(String, String, String)>> {
+        if terms.is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+        let match_expr = terms
+            .iter()
+            .map(|t| crate::query::fts_phrase(t))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut st = self.conn.prepare(
+            "SELECT name, path, snippet(fts, 2, '', '', '…', 28) FROM fts WHERE fts MATCH ?1 ORDER BY bm25(fts) LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![match_expr, limit as i64], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     /// Distinct values for a lens directory, e.g. years, kinds, sources.
     pub fn distinct(&self, sql: &str, args: &[&dyn ToSql]) -> Result<Vec<String>> {
         let mut st = self.conn.prepare(sql)?;

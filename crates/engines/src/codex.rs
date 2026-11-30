@@ -36,12 +36,33 @@ impl Engine for Codex {
     }
 }
 
+/// Reasoning effort override for pure-thinking mind turns (`task.tools.is_empty()`).
+/// Set `ENTITY_MIND_EFFORT=default` (or `off`) to keep the CLI's default reasoning effort.
+fn mind_effort() -> Option<String> {
+    match std::env::var("ENTITY_MIND_EFFORT") {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() || matches!(t.to_ascii_lowercase().as_str(), "default" | "off" | "none") {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Err(_) => Some("low".into()),
+    }
+}
+
 /// The argument list: exec options first, then `resume <id>` if continuing, then `-` (prompt on stdin).
 pub(crate) fn args(model: Option<&str>, task: &Task) -> Vec<String> {
     let mut a: Vec<String> = ["exec", "--json", "--skip-git-repo-check"].map(String::from).into();
     if task.resume.is_none() {
         // `resume` takes no --sandbox; a resumed thread keeps its own sandbox setting.
         a.extend(["--sandbox".into(), if task.tools.is_empty() { "read-only" } else { "workspace-write" }.into()]);
+    }
+    if task.tools.is_empty() {
+        if let Some(effort) = mind_effort() {
+            a.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
+        }
     }
     if let Some(m) = model { a.extend(["-m".into(), m.into()]); }
     if let Some(s) = &task.resume { a.extend(["resume".into(), s.clone()]); }
@@ -102,7 +123,12 @@ mod tests {
     fn args_new_and_resumed() {
         let t = Task { tools: vec!["Bash".into()], ..Default::default() };
         assert_eq!(args(None, &t).join(" "), "exec --json --skip-git-repo-check --sandbox workspace-write -");
-        let t = Task { resume: Some("th1".into()), ..Default::default() };
+        let mind = Task::default();
+        assert_eq!(
+            args(None, &mind).join(" "),
+            "exec --json --skip-git-repo-check --sandbox read-only -c model_reasoning_effort=\"low\" -"
+        );
+        let t = Task { resume: Some("th1".into()), tools: vec!["Bash".into()], ..Default::default() };
         assert_eq!(args(Some("gpt-5"), &t).join(" "), "exec --json --skip-git-repo-check -m gpt-5 resume th1 -");
     }
 

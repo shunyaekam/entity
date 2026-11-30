@@ -4,6 +4,7 @@ Part of the entity docs. Start at [../CLAUDE.md](../CLAUDE.md). [?] = uncertain 
 
 What exists right now. **Update this whenever a part is built, changed or found broken.**
 
+_Last updated: 2026-11-30 (fast Codex low-effort mind turns + instant FTS5/sessions/mac-live context recall + `mind.thinking`/`mind.done` lifecycle + redesigned iOS living presence canvas with 1-tap industrial workbench), 161 Rust tests + 10 Swift tests (`apps/ios` `swift test`)._
 _Last updated: 2026-11-30 (bridge bearer-token auth + iOS token support + OpenAI-compatible local/uncensored engine + workspace test/wire/parse fixes), 160 Rust tests (`cargo gc test --workspace`, 0 failed) + 9 Swift tests (`apps/ios` `swift test`)._
 _Last updated: 2026-11-30 (always-on services deployed on backdesk + Mac live relay + claude auth probe fix, branch `part/deploy-services`), 154 Rust tests (153 on Linux) (`cargo gc test --workspace`; +1 claude env/timeout probe, +1 connector `--live` filter)._
 _Last updated: 2026-11-30 (iOS/iPadOS node v1, branch `part/ios-node`), 155 Rust tests (`cargo test --workspace`) + 8 Swift tests (`apps/ios` `swift test`)._

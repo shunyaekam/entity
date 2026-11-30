@@ -352,3 +352,56 @@ async fn bridge_bearer_token_rejects_unauth_and_accepts_valid() {
         .await.expect("valid query token should connect");
     let _ = ws2.close(None).await;
 }
+
+#[tokio::test]
+async fn context_injects_sessions_memory_and_emits_thinking_lifecycle() {
+    let d = tmp("memory-ctx");
+    // Seed a mirrored Mac session file + an FTS5 store index entry.
+    let mac_dir = d.join("in/mac-live/self/codex/2026");
+    std::fs::create_dir_all(&mac_dir).unwrap();
+    std::fs::write(
+        mac_dir.join("2026-11-30 Lattice gauge simulation ~abc123.md"),
+        "# Lattice Gauge\nWorking on SU(3) Wilson loop mass gap test.\n",
+    ).unwrap();
+    let ix = entity_store::Index::open(&d.join("index.sqlite")).unwrap();
+    ix.put(&entity_store::db::Record {
+        node: "backdesk".into(),
+        path: "self/icloud/notes/2026/redshift.md".into(),
+        size: 64,
+        mtime: 100,
+        hash: "h1".into(),
+        kind: "note".into(),
+        arrived: 100,
+        time: Some(100),
+        source: "icloud".into(),
+        made: true,
+        text: Some("Redshift curvature derivation notes for cosmology.".into()),
+    }).unwrap();
+
+    let k = Kernel::open(&d, "backdesk").unwrap();
+    let seen_parts = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let sp2 = seen_parts.clone();
+    let think = Fake::new(move |t: &Task| {
+        *sp2.lock().unwrap() = t.context.iter().map(|p| (p.name.clone(), p.text.clone())).collect();
+        Ok(r#"{"say":"Got it."}"#.into())
+    });
+    let pick: Picker = Arc::new(|_: &str| Fake::new(|_: &Task| Ok(String::new())));
+    let mind = Mind::new(k.clone(), think, pick, "fake").unwrap();
+
+    let ev = k.event("you", "you.said", json!({"text": "Check my redshift and lattice notes"}));
+    mind.handle(&ev).await;
+
+    let parts = seen_parts.lock().unwrap().clone();
+    let sess = parts.iter().find(|(n, _)| n == "sessions").expect("<sessions> injected");
+    assert!(sess.1.contains("Lattice gauge simulation"));
+    let mem = parts.iter().find(|(n, _)| n == "memory").expect("<memory> injected");
+    assert!(mem.1.contains("redshift.md") && mem.1.contains("Lattice gauge simulation"));
+
+    let evs = k.events();
+    let ev_id = ev.id.to_string();
+    assert!(evs.iter().any(|e| e.kind == "mind.thinking" && e.body["for"] == ev_id));
+    assert!(evs.iter().any(|e| e.kind == "mind.done" && e.body["for"] == ev_id && e.body["ok"] == true));
+    // mind.thinking and mind.done must never wake the mind
+    assert!(!wakes(evs.iter().find(|e| e.kind == "mind.thinking").unwrap()));
+    assert!(!wakes(evs.iter().find(|e| e.kind == "mind.done").unwrap()));
+}

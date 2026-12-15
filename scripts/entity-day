@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""
+entity-day — Bitter-Lesson, zero-daemon chronological timeline over your live Mac databases.
+
+Queries live ground-truth sources on demand (<400ms, read-only, zero background daemon):
+  - apps   : macOS built-in knowledgeC.db (/app/usage — exact foreground app blocks)
+  - chrome : Active Chrome profiles (Default + Profile 12) History (lock-free temp copy)
+  - t3     : T3 Code user prompts across projects (statev2.sqlite)
+  - imsg   : iMessage sent/received (~/Library/Messages/chat.db, decodes attributedBody)
+  - notes  : Apple Notes modified/created (NoteStore.sqlite)
+  - cal    : Apple Calendar events (icalBuddy)
+  - git    : Git commits in active T3 project repos (skips Nextcloud dataless repos)
+
+Usage:
+  entity-day                             # Today's merged chronological timeline
+  entity-day yesterday                   # Yesterday
+  entity-day 2026-12-14                  # Specific date
+  entity-day 2026-12-14 14:00-17:00      # Narrow time window ("what was I doing 2-5pm?")
+  entity-day today 12:00-15:00           # Narrow window today
+  entity-day --sources apps,chrome,t3    # Subset of sources
+  entity-day --raw                       # Include <25s app flickers & ungrouped visits
+  entity-day --limit 120                 # Max timeline lines (default: 100)
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+APPLE_EPOCH_OFFSET = 978307200  # 2001-01-01 00:00:00 UTC
+CHROME_EPOCH_OFFSET = 11644473600  # 1601-01-01 to 1970-01-01 seconds
+SF_DATALESS = 0x40000000
+
+CHROME_PROFILES = ("Default", "Profile 12")  # raytureworld + aryan.s.shisodiya
+
+APP_NAMES = {
+    "com.t3tools.t3code": "T3 Code",
+    "com.google.Chrome": "Chrome",
+    "com.apple.finder": "Finder",
+    "com.apple.Terminal": "Terminal",
+    "com.mitchellh.ghostty": "Ghostty",
+    "com.apple.Notes": "Apple Notes",
+    "com.apple.MobileSMS": "Messages",
+    "com.apple.mail": "Mail",
+    "com.apple.iCal": "Calendar",
+    "com.apple.Safari": "Safari",
+    "com.microsoft.VSCode": "VS Code",
+    "com.todesktop.230313mzl4w4u92": "Cursor",
+    "com.apple.Preview": "Preview",
+    "com.apple.Photos": "Photos",
+    "com.nextcloud.desktopclient": "Nextcloud",
+    "com.apple.systempreferences": "System Settings",
+    "com.spotify.client": "Spotify",
+    "md.obsidian": "Obsidian",
+    "net.whatsapp.WhatsApp": "WhatsApp",
+    "com.tinyspeck.slackmacgap": "Slack",
+    "com.hnc.Discord": "Discord",
+    "com.apple.dt.Xcode": "Xcode",
+}
+
+
+def pretty_app(bundle: str) -> str:
+    if bundle in APP_NAMES:
+        return APP_NAMES[bundle]
+    parts = bundle.split(".")
+    return parts[-1] if parts else bundle
+
+
+def fmt_dur(secs: float) -> str:
+    s = int(round(secs))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
+def parse_date_and_window(date_arg: str, window_arg: str | None) -> tuple[datetime.datetime, datetime.datetime, str]:
+    local_tz = datetime.datetime.now().astimezone().tzinfo
+    today = datetime.datetime.now(local_tz).date()
+    low = date_arg.lower().strip()
+    if low == "today":
+        d = today
+    elif low == "yesterday":
+        d = today - datetime.timedelta(days=1)
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", low):
+        d = datetime.date.fromisoformat(low)
+    else:
+        sys.exit(f"Invalid date {date_arg!r}. Use today, yesterday, or YYYY-MM-DD.")
+
+    start = datetime.datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=local_tz)
+    end = start + datetime.timedelta(days=1)
+    label = d.isoformat()
+
+    if window_arg:
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})", window_arg.strip())
+        if not m:
+            sys.exit(f"Invalid time window {window_arg!r}. Use HH:MM-HH:MM (e.g. 14:00-17:30).")
+        h1, m1, h2, m2 = map(int, m.groups())
+        start = datetime.datetime(d.year, d.month, d.day, h1, m1, 0, tzinfo=local_tz)
+        end = datetime.datetime(d.year, d.month, d.day, h2, m2, 59, tzinfo=local_tz)
+        label += f" {h1:02d}:{m1:02d}-{h2:02d}:{m2:02d}"
+
+    return start, end, label
+
+
+def decode_attributed_body(blob: bytes | None) -> str:
+    if not blob:
+        return ""
+    try:
+        # Apple NSArchiver typedstream stores UTF-8 string after NSString marker
+        marker = b"NSString"
+        idx = blob.find(marker)
+        if idx == -1:
+            return ""
+        rest = blob[idx + len(marker):]
+        # Skip control bytes until length prefix after '+'
+        plus = rest.find(b"+")
+        if plus == -1:
+            return ""
+        tail = rest[plus + 1:]
+        if not tail:
+            return ""
+        first = tail[0]
+        if first < 0x80:
+            length = first
+            text_bytes = tail[1 : 1 + length]
+        elif first == 0x81 and len(tail) >= 3:
+            length = int.from_bytes(tail[1:3], "little")
+            text_bytes = tail[3 : 3 + length]
+        elif first == 0x82 and len(tail) >= 5:
+            length = int.from_bytes(tail[1:5], "little")
+            text_bytes = tail[5 : 5 + length]
+        else:
+            return ""
+        return text_bytes.decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def collect_apps(start_ts: float, end_ts: float, raw: bool) -> list[dict]:
+    kc = Path.home() / "Library/Application Support/Knowledge/knowledgeC.db"
+    if not kc.is_file() or not os.access(kc, os.R_OK):
+        return []
+    a_start = start_ts - APPLE_EPOCH_OFFSET
+    a_end = end_ts - APPLE_EPOCH_OFFSET
+    try:
+        con = sqlite3.connect(f"file:{kc}?mode=ro", uri=True, timeout=1.5)
+        rows = con.execute(
+            """
+            SELECT ZSTARTDATE + ?1, ZENDDATE + ?1, ZVALUESTRING
+            FROM ZOBJECT
+            WHERE ZSTREAMNAME = '/app/usage'
+              AND ZSTARTDATE >= ?2 AND ZSTARTDATE < ?3
+              AND ZVALUESTRING IS NOT NULL
+            ORDER BY ZSTARTDATE ASC
+            """,
+            (APPLE_EPOCH_OFFSET, a_start, a_end),
+        ).fetchall()
+        con.close()
+    except Exception:
+        return []
+
+    if raw:
+        return [
+            {"ts": s, "src": "app", "text": f"{pretty_app(b)} ({fmt_dur(max(0, e - s))})"}
+            for s, e, b in rows
+        ]
+
+    # Coalesce consecutive sessions of the same app within 60s and drop <25s flickers
+    merged: list[list] = []
+    for s, e, b in rows:
+        name = pretty_app(b)
+        if merged and merged[-1][2] == name and (s - merged[-1][1]) <= 60:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e, name])
+
+    out = []
+    for s, e, name in merged:
+        dur = e - s
+        if dur < 25:
+            continue
+        t_end = datetime.datetime.fromtimestamp(e).strftime("%H:%M")
+        out.append({"ts": s, "src": "app", "text": f"{name} ({fmt_dur(dur)} -> {t_end})"})
+    return out
+
+
+def collect_chrome(start_ts: float, end_ts: float, raw: bool) -> list[dict]:
+    chrome_root = Path.home() / "Library/Application Support/Google/Chrome"
+    c_start = int((start_ts + CHROME_EPOCH_OFFSET) * 1_000_000)
+    c_end = int((end_ts + CHROME_EPOCH_OFFSET) * 1_000_000)
+    events = []
+    seen_recent: dict[str, float] = {}
+
+    for prof in CHROME_PROFILES:
+        hist = chrome_root / prof / "History"
+        if not hist.is_file() or not os.access(hist, os.R_OK):
+            continue
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="entity-day-chrome-", suffix=".sqlite", delete=False) as tf:
+                tmp_path = tf.name
+            shutil.copy2(hist, tmp_path)
+            con = sqlite3.connect(f"file:{tmp_path}?mode=ro", uri=True, timeout=1.5)
+            rows = con.execute(
+                """
+                SELECT v.visit_time, u.url, COALESCE(u.title, '')
+                FROM visits v
+                JOIN urls u ON v.url = u.id
+                WHERE v.visit_time >= ?1 AND v.visit_time < ?2
+                ORDER BY v.visit_time ASC
+                """,
+                (c_start, c_end),
+            ).fetchall()
+            con.close()
+            for vt, url, title in rows:
+                ts = (vt / 1_000_000.0) - CHROME_EPOCH_OFFSET
+                if not raw:
+                    if url.startswith(("chrome://", "chrome-extension://", "about:")):
+                        continue
+                    key = f"{title[:40]}|{url.split('?')[0][:60]}"
+                    if key in seen_recent and (ts - seen_recent[key]) < 180:
+                        continue
+                    seen_recent[key] = ts
+                clean_title = title.replace("\n", " ").strip()[:65]
+                short_url = re.sub(r"^https?://(www\.)?", "", url).split("?")[0][:55]
+                label = f"{clean_title} ({short_url})" if clean_title else short_url
+                events.append({"ts": ts, "src": "chrome", "text": label})
+        except Exception:
+            pass
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    return events
+
+
+def collect_t3(start_ts: float, end_ts: float) -> list[dict]:
+    db = Path.home() / ".t3/userdata/statev2.sqlite"
+    if not db.is_file():
+        return []
+    iso_s = datetime.datetime.fromtimestamp(start_ts, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    iso_e = datetime.datetime.fromtimestamp(end_ts, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    out = []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+        rows = con.execute(
+            """
+            SELECT m.created_at, COALESCE(p.title, 'No project'), COALESCE(t.title, ''), m.search_text, t.thread_id
+            FROM orchestration_v2_projection_messages m
+            JOIN orchestration_v2_projection_threads t ON m.thread_id = t.thread_id
+            LEFT JOIN projection_projects p ON t.project_id = p.project_id
+            WHERE m.role = 'user'
+              AND m.created_at >= ?1 AND m.created_at < ?2
+              AND t.thread_id NOT LIKE 'thread:subagent:%'
+              AND COALESCE(p.title, '') NOT LIKE 'Automation%'
+            ORDER BY m.created_at ASC
+            """,
+            (iso_s, iso_e),
+        ).fetchall()
+        con.close()
+        for created_at, proj, title, txt, tid in rows:
+            dt = datetime.datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            snippet = (txt or title or "").replace("\n", " ").strip()
+            if snippet.startswith(("You are Entity's autonomous", "You are the conscious")):
+                continue
+            snippet = re.sub(r"\s+", " ", snippet)[:85]
+            out.append({"ts": dt.timestamp(), "src": f"t3:{proj}", "text": snippet})
+    except Exception:
+        pass
+    return out
+
+
+def collect_imsg(start_ts: float, end_ts: float) -> list[dict]:
+    db = Path.home() / "Library/Messages/chat.db"
+    if not db.is_file() or not os.access(db, os.R_OK):
+        return []
+    m_start = int((start_ts - APPLE_EPOCH_OFFSET) * 1_000_000_000)
+    m_end = int((end_ts - APPLE_EPOCH_OFFSET) * 1_000_000_000)
+    out = []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+        rows = con.execute(
+            """
+            SELECT m.date, m.is_from_me, COALESCE(h.id, 'unknown'), m.text, m.attributedBody
+            FROM message m
+            LEFT JOIN handle h ON m.handle_id = h.ROWID
+            WHERE m.date >= ?1 AND m.date < ?2
+              AND (m.associated_message_type IS NULL OR m.associated_message_type = 0)
+            ORDER BY m.date ASC
+            """,
+            (m_start, m_end),
+        ).fetchall()
+        con.close()
+        for mdate, is_me, who, txt, ab in rows:
+            ts = (mdate / 1_000_000_000.0) + APPLE_EPOCH_OFFSET
+            body = (txt or decode_attributed_body(ab) or "").replace("\ufffc", "[attachment]").replace("\n", " ").strip()
+            if not body:
+                continue
+            direction = f"to {who}" if is_me else f"from {who}"
+            out.append({"ts": ts, "src": "imsg", "text": f"{direction}: {body[:80]}"})
+    except Exception:
+        pass
+    return out
+
+
+def collect_notes(start_ts: float, end_ts: float) -> list[dict]:
+    db = Path.home() / "Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"
+    if not db.is_file() or not os.access(db, os.R_OK):
+        return []
+    a_start = start_ts - APPLE_EPOCH_OFFSET
+    a_end = end_ts - APPLE_EPOCH_OFFSET
+    out = []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+        rows = con.execute(
+            """
+            SELECT ZMODIFICATIONDATE1 + ?1, COALESCE(ZTITLE1, '(untitled)'), COALESCE(ZSNIPPET, '')
+            FROM ZICCLOUDSYNCINGOBJECT
+            WHERE ZTITLE1 IS NOT NULL
+              AND ZMARKEDFORDELETION != 1
+              AND ZMODIFICATIONDATE1 >= ?2 AND ZMODIFICATIONDATE1 < ?3
+            ORDER BY ZMODIFICATIONDATE1 ASC
+            """,
+            (APPLE_EPOCH_OFFSET, a_start, a_end),
+        ).fetchall()
+        con.close()
+        for ts, title, snip in rows:
+            s = re.sub(r"\s+", " ", snip).strip()[:75]
+            label = f"{title} — {s}" if s else title
+            out.append({"ts": ts, "src": "notes", "text": label})
+    except Exception:
+        pass
+    return out
+
+
+def collect_cal(start_dt: datetime.datetime, end_dt: datetime.datetime) -> list[dict]:
+    # Prefer direct read-only Calendar.sqlitedb (<5ms, zero EventKit TCC friction, includes Apple + synced Google calendars)
+    cal_db = Path.home() / "Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb"
+    if cal_db.is_file() and os.access(cal_db, os.R_OK):
+        a_start = start_dt.timestamp() - APPLE_EPOCH_OFFSET
+        a_end = end_dt.timestamp() - APPLE_EPOCH_OFFSET
+        out = []
+        seen = set()
+        try:
+            con = sqlite3.connect(f"file:{cal_db}?mode=ro", uri=True, timeout=1.5)
+            rows = con.execute(
+                """
+                SELECT ci.start_date + ?1, ci.end_date + ?1, COALESCE(ci.summary, '(untitled)'), COALESCE(c.title, '')
+                FROM CalendarItem ci
+                LEFT JOIN Calendar c ON ci.calendar_id = c.ROWID
+                WHERE ci.start_date >= ?2 AND ci.start_date < ?3
+                ORDER BY ci.start_date ASC
+                """,
+                (APPLE_EPOCH_OFFSET, a_start, a_end),
+            ).fetchall()
+            con.close()
+            for s_ts, e_ts, summary, cal_name in rows:
+                key = (int(s_ts), summary)
+                if key in seen:
+                    continue
+                seen.add(key)
+                tag = f" [{cal_name}]" if cal_name else ""
+                dur = f" ({fmt_dur(e_ts - s_ts)})" if (e_ts and e_ts > s_ts and (e_ts - s_ts) < 86400) else ""
+                out.append({"ts": s_ts, "src": "cal", "text": f"{summary}{dur}{tag}"})
+            return out
+        except Exception:
+            pass
+    if not shutil.which("icalBuddy"):
+        return []
+    s_arg = start_dt.strftime("%Y-%m-%d %H:%M:%S %z")
+    e_arg = end_dt.strftime("%Y-%m-%d %H:%M:%S %z")
+    out = []
+    try:
+        r = subprocess.run(
+            ["icalBuddy", "-f", "-nrd", "-nc", "-b", "ITEM::", "-iep", "title,datetime", f"eventsFrom:{s_arg}", f"to:{e_arg}"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return []
+        blocks = [b.strip() for b in r.stdout.split("ITEM::") if b.strip()]
+        for b in blocks:
+            lines = [l.strip() for l in b.splitlines() if l.strip()]
+            title = re.sub(r"\x1b\[[0-9;]*m", "", lines[0]) if lines else ""
+            when = re.sub(r"\x1b\[[0-9;]*m", "", lines[1]) if len(lines) > 1 else ""
+            ts = start_dt.timestamp()
+            m = re.search(r"(\d{1,2}):(\d{2})", when)
+            if m:
+                hh, mm = map(int, m.groups())
+                ts = start_dt.replace(hour=hh, minute=mm, second=0).timestamp()
+            out.append({"ts": ts, "src": "cal", "text": f"{title} ({when})" if when else title})
+    except Exception:
+        pass
+    return out
+
+
+def collect_git(start_ts: float, end_ts: float) -> list[dict]:
+    db = Path.home() / ".t3/userdata/statev2.sqlite"
+    if not db.is_file():
+        return []
+    out = []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+        projs = con.execute(
+            "SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL"
+        ).fetchall()
+        con.close()
+    except Exception:
+        return []
+
+    since_s = str(int(start_ts))
+    until_s = str(int(end_ts))
+    for title, root_str in projs:
+        if not root_str:
+            continue
+        try:
+            resolved = Path(root_str).expanduser().resolve()
+            gd = resolved / ".git"
+            if not gd.exists():
+                continue
+            idx = gd / "index"
+            if idx.exists() and (getattr(os.lstat(idx), "st_flags", 0) & SF_DATALESS):
+                continue
+            r = subprocess.run(
+                ["git", "-C", str(resolved), "log", f"--since=@{since_s}", f"--until=@{until_s}", "--format=%ct\t%h\t%s"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            )
+            if r.returncode != 0:
+                continue
+            for line in r.stdout.splitlines():
+                parts = line.split("\t", 2)
+                if len(parts) == 3:
+                    out.append({"ts": float(parts[0]), "src": f"git:{title}", "text": f"{parts[1]} {parts[2][:75]}"})
+        except Exception:
+            continue
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(prog="entity-day", description="Zero-daemon chronological timeline over live Mac databases.")
+    p.add_argument("date", nargs="?", default="today", help="today, yesterday, or YYYY-MM-DD")
+    p.add_argument("window", nargs="?", default=None, help="Optional time window HH:MM-HH:MM")
+    p.add_argument("--sources", default="apps,chrome,t3,imsg,notes,cal,git", help="Comma-separated sources")
+    p.add_argument("--raw", action="store_true", help="Do not coalesce short app flickers or repeat Chrome visits")
+    p.add_argument("--limit", "-n", type=int, default=100, help="Max events to print (default: 100)")
+    p.add_argument("--json", action="store_true", help="Output JSON")
+    args = p.parse_args()
+
+    start_dt, end_dt, label = parse_date_and_window(args.date, args.window)
+    start_ts, end_ts = start_dt.timestamp(), end_dt.timestamp()
+    wanted = {s.strip().lower() for s in args.sources.split(",") if s.strip()}
+
+    events: list[dict] = []
+    if "apps" in wanted:
+        events.extend(collect_apps(start_ts, end_ts, args.raw))
+    if "chrome" in wanted:
+        events.extend(collect_chrome(start_ts, end_ts, args.raw))
+    if "t3" in wanted:
+        events.extend(collect_t3(start_ts, end_ts))
+    if "imsg" in wanted:
+        events.extend(collect_imsg(start_ts, end_ts))
+    if "notes" in wanted:
+        events.extend(collect_notes(start_ts, end_ts))
+    if "cal" in wanted:
+        events.extend(collect_cal(start_dt, end_dt))
+    if "git" in wanted:
+        events.extend(collect_git(start_ts, end_ts))
+
+    events.sort(key=lambda e: e["ts"])
+
+    if args.json:
+        for e in events:
+            e["time"] = datetime.datetime.fromtimestamp(e["ts"]).strftime("%H:%M:%S")
+        print(json.dumps({"window": label, "count": len(events), "events": events[: args.limit]}, indent=2))
+        return
+
+    print(f"# Timeline: {label} ({len(events)} events)")
+    if not events:
+        print("- (no events recorded in this window)")
+        return
+    shown = events[-args.limit :] if len(events) > args.limit else events
+    if len(events) > args.limit:
+        print(f"_(showing latest {args.limit} of {len(events)}; pass a HH:MM-HH:MM window or --limit to expand)_")
+    for e in shown:
+        hhmm = datetime.datetime.fromtimestamp(e["ts"]).strftime("%H:%M")
+        print(f"- `{hhmm}` **[{e['src']}]** {e['text']}")
+
+
+if __name__ == "__main__":
+    main()

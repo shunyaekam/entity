@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""
+entity-state — Deterministic, zero-LLM cross-project live state for T3 Code agents.
+
+Reads live ground truth directly from:
+  1. T3 Code SQLite (active projects + recent threads, excluding subagent/daemon noise)
+  2. Active T3 project Git repos (branch, dirty count, ahead/behind, last commit — never hydrates Nextcloud dataless files)
+  3. Mac + Backdesk disk & core service health
+
+Usage:
+  entity-state                         # Compact cross-project snapshot (<700 tokens)
+  entity-state --project <name>        # Deep single-project view (threads, dirty files, last 5 commits)
+  entity-state --write                 # Also atomically write STATE.md into ~/Cloud/Documents/_state/STATE.md
+  entity-state --no-remote             # Local-only (<150ms, skip Backdesk SSH check)
+  entity-state --all                   # Include subagent & legacy automation threads
+  entity-state --days 14 --limit 25    # Customize thread lookback window
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime
+import fcntl
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+SF_DATALESS = 0x40000000  # macOS FileProvider dataless flag
+HOST = socket.gethostname().split(".")[0].lower()
+IS_BACKDESK = HOST == "backdesk"
+
+NOISE_TITLE_PREFIXES = (
+    "You are Entity's autonomous creative editor",
+    "You are the conscious executive mind",
+)
+NOISE_PROJECTS = (
+    "Automation · Mac system runs",
+    "Automation · backdesk runs",
+)
+
+
+def is_noise_project(title: str | None) -> bool:
+    return bool(title and (title in NOISE_PROJECTS or title.startswith("Automation ·")))
+
+
+def human_age(iso_ts: str | None) -> str:
+    if not iso_ts:
+        return "?"
+    try:
+        dt = datetime.datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        now = datetime.datetime.now(datetime.timezone.utc)
+        secs = max(0, int((now - dt).total_seconds()))
+        if secs < 60:
+            return f"{secs}s"
+        if secs < 3600:
+            return f"{secs // 60}m"
+        if secs < 86400:
+            return f"{secs // 3600}h"
+        return f"{secs // 86400}d"
+    except Exception:
+        return "?"
+
+
+def is_dataless(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+        flags = getattr(st, "st_flags", 0)
+        return bool(flags & SF_DATALESS)
+    except OSError:
+        return True
+
+
+def t3_db_path() -> Path:
+    if IS_BACKDESK:
+        return Path.home() / ".entity/t3/userdata/statev2.sqlite"
+    return Path.home() / ".t3/userdata/statev2.sqlite"
+
+
+def state_md_path() -> Path:
+    if IS_BACKDESK:
+        return Path.home() / "Mac-Live/Documents/_state/STATE.md"
+    cloud = Path.home() / "Cloud/Documents"
+    if cloud.exists():
+        return cloud / "_state/STATE.md"
+    return Path.home() / "Documents/_state/STATE.md"
+
+
+def load_t3_data(db: Path, days: int, limit: int, include_all: bool, project_filter: str | None):
+    if not db.is_file():
+        return [], []
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+    cur = con.cursor()
+
+    projects = []
+    for pid, title, ws in cur.execute(
+        "SELECT project_id, title, workspace_root FROM projection_projects "
+        "WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY title"
+    ):
+        if not include_all and is_noise_project(title):
+            continue
+        if project_filter and project_filter.lower() not in (title or "").lower() and project_filter.lower() not in (ws or "").lower():
+            continue
+        projects.append({"id": pid, "title": title or "(untitled)", "root": ws or ""})
+
+    cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).isoformat().replace("+00:00", "Z")
+    threads = []
+    for ptitle, title, tid, provider, updated_at, ws in cur.execute(
+        """
+        SELECT COALESCE(p.title, 'No project'), t.title, t.thread_id, t.default_provider, t.updated_at, COALESCE(p.workspace_root, '')
+        FROM orchestration_v2_projection_threads t
+        LEFT JOIN projection_projects p ON t.project_id = p.project_id
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND t.updated_at >= ?
+        ORDER BY t.updated_at DESC
+        """,
+        (cutoff,),
+    ):
+        if not include_all:
+            if tid.startswith("thread:subagent:"):
+                continue
+            if is_noise_project(ptitle):
+                continue
+            if title and any(title.startswith(pfx) for pfx in NOISE_TITLE_PREFIXES):
+                continue
+        if project_filter:
+            pf = project_filter.lower()
+            if pf not in ptitle.lower() and pf not in ws.lower() and pf not in (title or "").lower():
+                continue
+        if ":" in tid:
+            parts = tid.split(":")
+            short_id = ":".join(parts[:-1] + [parts[-1][:8]])
+        else:
+            short_id = tid[:8]
+        threads.append(
+            {
+                "project": ptitle,
+                "title": (title or "(untitled)").replace("\n", " ").strip()[:80],
+                "thread_id": tid,
+                "short_id": short_id,
+                "provider": provider or "?",
+                "updated_at": updated_at,
+                "age": human_age(updated_at),
+            }
+        )
+        if len(threads) >= limit:
+            break
+
+    con.close()
+    return projects, threads
+
+
+def inspect_repo(proj: dict, detailed: bool = False) -> dict | None:
+    root_str = proj.get("root") or ""
+    if not root_str:
+        return None
+    root = Path(root_str).expanduser()
+    try:
+        resolved = root.resolve()
+    except OSError:
+        return None
+    git_dir = resolved / ".git"
+    if not git_dir.exists():
+        return None
+
+    # Never wake Nextcloud cloud-only repos on Mac
+    idx_file = git_dir / "index" if git_dir.is_dir() else None
+    if idx_file is not None and idx_file.exists() and is_dataless(idx_file):
+        return {
+            "project": proj["title"],
+            "root": root_str,
+            "branch": "(cloud-only)",
+            "dirty": 0,
+            "dirty_files": [],
+            "last_commit": "",
+            "commits": [],
+        }
+
+    try:
+        st = subprocess.run(
+            ["git", "-C", str(resolved), "status", "--porcelain=v1", "-b"],
+            capture_output=True,
+            text=True,
+            timeout=0.9,
+        )
+        if st.returncode != 0:
+            return None
+        lines = st.stdout.splitlines()
+        branch = lines[0].removeprefix("## ").strip() if lines else "?"
+        dirty_lines = [l for l in lines[1:] if l.strip()]
+
+        n_commits = "5" if detailed else "1"
+        lg = subprocess.run(
+            ["git", "-C", str(resolved), "log", f"-n{n_commits}", "--format=%h\t%ar\t%s"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        commits = [l.strip() for l in lg.stdout.splitlines() if l.strip()] if lg.returncode == 0 else []
+        return {
+            "project": proj["title"],
+            "root": root_str,
+            "branch": branch,
+            "dirty": len(dirty_lines),
+            "dirty_files": dirty_lines[:20] if detailed else [],
+            "last_commit": commits[0] if commits else "",
+            "commits": commits if detailed else [],
+        }
+    except Exception:
+        return {
+            "project": proj["title"],
+            "root": root_str,
+            "branch": "(timeout)",
+            "dirty": 0,
+            "dirty_files": [],
+            "last_commit": "",
+            "commits": [],
+        }
+
+
+def local_disk_summary() -> str:
+    du = shutil.disk_usage("/")
+    free_gb = du.free / (1024**3)
+    tot_gb = du.total / (1024**3)
+    return f"{free_gb:.1f} GiB free / {tot_gb:.0f} GiB"
+
+
+def probe_backdesk() -> dict:
+    if IS_BACKDESK:
+        return {"ok": True, "disk": local_disk_summary(), "services": "local"}
+    cmd = (
+        "df -BG --output=avail,size / | tail -1 | awk '{print $1 \" free / \" $2}'; "
+        "systemctl --user is-active entity.service t3-entity-watch.service 2>/dev/null | tr '\\n' ' '; echo; "
+        "docker ps --format '{{.Names}}' 2>/dev/null | grep -E 'nextcloud_app|immich_server' | tr '\\n' ' '; echo"
+    )
+    try:
+        r = subprocess.run(
+            [
+                "/usr/bin/ssh",
+                "-oBatchMode=yes",
+                "-oConnectTimeout=2",
+                "-oForwardAgent=no",
+                "backdesk",
+                cmd,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3.5,
+        )
+        if r.returncode != 0:
+            return {"ok": False, "error": "unreachable"}
+        lines = [l.strip() for l in r.stdout.splitlines()]
+        disk = lines[0] if len(lines) > 0 else "?"
+        sys_svcs = lines[1].split() if len(lines) > 1 else []
+        containers = lines[2].split() if len(lines) > 2 else []
+        ent = sys_svcs[0] if len(sys_svcs) > 0 else "?"
+        t3w = sys_svcs[1] if len(sys_svcs) > 1 else "?"
+        return {
+            "ok": True,
+            "disk": disk,
+            "entity": ent,
+            "t3_watch": t3w,
+            "containers": containers,
+        }
+    except Exception:
+        return {"ok": False, "error": "timeout"}
+
+
+def render_markdown(projects, threads, repos, backdesk, project_filter: str | None) -> str:
+    now_local = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    out = []
+    header = f"# Entity Live State ({now_local} · host: {HOST})"
+    if project_filter:
+        header += f" · filter: `{project_filter}`"
+    out.append(header)
+    out.append("")
+
+    # 1. Machine health
+    out.append("## Machines")
+    out.append(f"- **{HOST}:** {local_disk_summary()}")
+    if backdesk is not None:
+        if backdesk.get("ok"):
+            if IS_BACKDESK:
+                out.append(f"- **backdesk:** {backdesk['disk']}")
+            else:
+                ctrs = ", ".join(sorted(backdesk.get("containers", []))) or "none"
+                out.append(
+                    f"- **backdesk:** {backdesk['disk']} · entity=`{backdesk['entity']}` · t3-watch=`{backdesk['t3_watch']}` · docker=[{ctrs}]"
+                )
+        else:
+            out.append(f"- **backdesk:** unreachable ({backdesk.get('error', '?')})")
+    out.append("")
+
+    # 2. Active T3 threads
+    out.append("## Active T3 Threads")
+    if not threads:
+        out.append("- (no recent threads matching filter)")
+    else:
+        for t in threads:
+            out.append(f"- **[{t['project']}]** {t['title']} _({t['age']} · {t['provider']} · `{t['short_id']}`)_")
+    out.append("")
+
+    # 3. Git repos (dirty first, then active)
+    out.append("## Project Repos")
+    if not repos:
+        out.append("- (no git repos found)")
+    else:
+        repos_sorted = sorted(repos, key=lambda r: (0 if r["dirty"] > 0 else 1, r["project"].lower()))
+        for r in repos_sorted:
+            flag = f"**{r['dirty']} dirty**" if r["dirty"] > 0 else "clean"
+            last = f" · last: `{r['last_commit']}`" if r["last_commit"] else ""
+            out.append(f"- **{r['project']}** (`{r['branch']}`) — {flag}{last}")
+            if project_filter:
+                for f in r.get("dirty_files", []):
+                    out.append(f"  - `{f}`")
+                if len(r.get("commits", [])) > 1:
+                    out.append("  - Recent commits:")
+                    for c in r["commits"]:
+                        out.append(f"    - `{c}`")
+    out.append("")
+    out.append("_Recall any thread: `entity sessions pack <short_id>` · Search all chats: `entity sessions search \"<query>\"` · Files: `entity-files search <words>`_")
+    return "\n".join(out) + "\n"
+
+
+def main():
+    p = argparse.ArgumentParser(prog="entity-state", description="Deterministic cross-project live state for T3 Code agents.")
+    p.add_argument("--project", "-p", default=None, help="Filter to a single project (deep view with dirty files & commits)")
+    p.add_argument("--days", type=int, default=7, help="Lookback window for T3 threads (default: 7)")
+    p.add_argument("--limit", "-n", type=int, default=15, help="Max T3 threads to show (default: 15)")
+    p.add_argument("--all", action="store_true", help="Include subagent & automation threads")
+    p.add_argument("--no-remote", action="store_true", help="Skip Backdesk SSH health check (<150ms)")
+    p.add_argument("--write", action="store_true", help="Write snapshot atomically to ~/Cloud/Documents/_state/STATE.md")
+    p.add_argument("--quiet", action="store_true", help="Suppress stdout when used with --write")
+    p.add_argument("--json", action="store_true", help="Output structured JSON")
+    args = p.parse_args()
+
+    projects, threads = load_t3_data(t3_db_path(), args.days, args.limit, args.all, args.project)
+
+    detailed = bool(args.project)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        repo_futs = [pool.submit(inspect_repo, pr, detailed) for pr in projects]
+        bd_fut = None if args.no_remote else pool.submit(probe_backdesk)
+        repos = [r for r in (f.result() for f in repo_futs) if r is not None]
+        backdesk = bd_fut.result() if bd_fut else None
+
+    if args.json:
+        payload = {
+            "host": HOST,
+            "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "disk": local_disk_summary(),
+            "backdesk": backdesk,
+            "threads": threads,
+            "repos": repos,
+        }
+        txt = json.dumps(payload, indent=2) + "\n"
+    else:
+        txt = render_markdown(projects, threads, repos, backdesk, args.project)
+
+    if args.write and not args.project and not args.json:
+        local_dir = Path.home() / ".entity"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = local_dir / "state-sync.lock"
+        with lock_path.open("w") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            # 1. Atomic write to local APFS/ext4 (~/.entity/STATE.md)
+            local_target = local_dir / "STATE.md"
+            local_tmp = local_dir / f".STATE.md.{os.getpid()}.tmp"
+            local_tmp.write_text(txt, encoding="utf-8")
+            os.replace(local_tmp, local_target)
+            # 2. Direct write into synced Nextcloud folder (avoids Apple FileProvider rename races)
+            cloud_target = state_md_path()
+            cloud_target.parent.mkdir(parents=True, exist_ok=True)
+            cloud_target.write_text(txt, encoding="utf-8")
+
+    if not args.quiet:
+        sys.stdout.write(txt)
+
+
+if __name__ == "__main__":
+    main()

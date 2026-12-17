@@ -24,6 +24,7 @@ import datetime
 import fcntl
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -33,6 +34,14 @@ import sys
 from pathlib import Path
 
 SF_DATALESS = 0x40000000  # macOS FileProvider dataless flag
+APPLE_EPOCH_OFFSET = 978307200  # 2001-01-01 00:00:00 UTC
+SENSITIVE_NOTE_TITLE_RE = re.compile(
+    r"\b(api\s*key|password|passcode|secret|token|oauth|google\s*auth|seed\s*phrase|recovery|credential|private\s*key)\b",
+    re.IGNORECASE,
+)
+SENSITIVE_SNIPPET_RE = re.compile(
+    r"(AQ\.[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|\.apps\.googleusercontent\.com)"
+)
 HOST = socket.gethostname().split(".")[0].lower()
 IS_BACKDESK = HOST == "backdesk"
 
@@ -327,6 +336,193 @@ def render_markdown(projects, threads, repos, backdesk, project_filter: str | No
     return "\n".join(out) + "\n"
 
 
+def _parse_dur_secs(text: str) -> int:
+    m = re.search(r"\((?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\s*->", text)
+    if not m:
+        return 0
+    return int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+
+
+def _fmt_dur(secs: int) -> str:
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m"
+    return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
+
+
+def _collect_upcoming_cal(days: int = 7, limit: int = 20) -> list[str]:
+    cal_db = Path.home() / "Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb"
+    if not cal_db.is_file() or not os.access(cal_db, os.R_OK):
+        return []
+    now = datetime.datetime.now().astimezone()
+    a_now = now.timestamp() - APPLE_EPOCH_OFFSET
+    a_end = (now + datetime.timedelta(days=days)).timestamp() - APPLE_EPOCH_OFFSET
+    lines: list[str] = []
+    seen: set[tuple[int, str]] = set()
+    try:
+        con = sqlite3.connect(f"file:{cal_db}?mode=ro", uri=True, timeout=1.5)
+        rows = con.execute(
+            """
+            SELECT ci.start_date + ?, COALESCE(ci.end_date, ci.start_date) + ?,
+                   COALESCE(ci.summary, '(untitled)'), COALESCE(c.title, '')
+            FROM CalendarItem ci
+            LEFT JOIN Calendar c ON ci.calendar_id = c.ROWID
+            WHERE COALESCE(ci.end_date, ci.start_date) >= ?
+              AND ci.start_date < ?
+            ORDER BY ci.start_date ASC
+            """,
+            (APPLE_EPOCH_OFFSET, APPLE_EPOCH_OFFSET, a_now, a_end),
+        ).fetchall()
+        con.close()
+        for s_ts, _e_ts, summary, cal_name in rows:
+            clean_sum = re.sub(r"\s+", " ", summary).strip()
+            key = (int(s_ts), clean_sum.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            dt = datetime.datetime.fromtimestamp(s_ts)
+            d_str = dt.strftime("%Y-%m-%d")
+            t_str = dt.strftime("%H:%M")
+            cal_tag = f"cal:{cal_name.strip()}" if cal_name.strip() else "cal"
+            lines.append(f"- **{d_str} {t_str}** — {clean_sum} `[{cal_tag} · {d_str}]`")
+            if len(lines) >= limit:
+                break
+    except Exception:
+        return []
+    return lines
+
+
+def _collect_recent_notes(days: int = 14, limit: int = 12) -> list[str]:
+    notes_db = Path.home() / "Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"
+    if not notes_db.is_file() or not os.access(notes_db, os.R_OK):
+        return []
+    cutoff = (datetime.datetime.now().astimezone() - datetime.timedelta(days=days)).timestamp() - APPLE_EPOCH_OFFSET
+    lines: list[str] = []
+    try:
+        con = sqlite3.connect(f"file:{notes_db}?mode=ro", uri=True, timeout=1.5)
+        rows = con.execute(
+            """
+            SELECT ZMODIFICATIONDATE1 + ?, COALESCE(ZTITLE1, '(untitled)'), COALESCE(ZSNIPPET, '')
+            FROM ZICCLOUDSYNCINGOBJECT
+            WHERE ZTITLE1 IS NOT NULL
+              AND ZMARKEDFORDELETION != 1
+              AND ZMODIFICATIONDATE1 >= ?
+            ORDER BY ZMODIFICATIONDATE1 DESC
+            LIMIT 30
+            """,
+            (APPLE_EPOCH_OFFSET, cutoff),
+        ).fetchall()
+        con.close()
+        for ts, title, snip in rows:
+            clean_title = re.sub(r"[\s\u2028\u2029]+", " ", title).strip()[:70]
+            clean_snip = re.sub(r"[\s\u2028\u2029]+", " ", snip).strip()[:90]
+            if SENSITIVE_NOTE_TITLE_RE.search(clean_title) or SENSITIVE_SNIPPET_RE.search(clean_snip):
+                continue
+            d_str = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+            desc = f" — {clean_snip}" if clean_snip else ""
+            lines.append(f"- **{clean_title}**{desc} `[note:apple · {d_str}]`")
+            if len(lines) >= limit:
+                break
+    except Exception:
+        return []
+    return lines
+
+
+def _collect_48h_activity() -> tuple[list[str], list[str], list[str], list[str]]:
+    entity_day_bin = shutil.which("entity-day") or str(Path.home() / ".local/bin/entity-day")
+    if not Path(entity_day_bin).is_file():
+        return [], [], [], []
+    events: list[dict] = []
+    for day_arg in ("yesterday", "today"):
+        try:
+            r = subprocess.run(
+                [entity_day_bin, day_arg, "--sources", "apps,t3,imsg,git,bookmarks", "--json", "--limit", "500"],
+                capture_output=True,
+                text=True,
+                timeout=3.5,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                data = json.loads(r.stdout)
+                events.extend(data.get("events") or [])
+        except Exception:
+            continue
+
+    app_secs: dict[str, int] = {}
+    t3_lines: list[str] = []
+    git_lines: list[str] = []
+    signal_lines: list[str] = []
+    seen_t3: set[tuple[str, str]] = set()
+    seen_git: set[str] = set()
+    seen_sig: set[str] = set()
+
+    for ev in sorted(events, key=lambda e: e.get("ts", 0), reverse=True):
+        src = ev.get("src", "")
+        txt = re.sub(r"\s+", " ", ev.get("text", "")).strip()
+        ts = ev.get("ts", 0)
+        d_str = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts else ""
+        if src == "app":
+            name = txt.split(" (", 1)[0].strip()
+            app_secs[name] = app_secs.get(name, 0) + _parse_dur_secs(txt)
+        elif src.startswith("t3:"):
+            key = (src, txt[:45].lower())
+            if txt and key not in seen_t3 and len(t3_lines) < 14:
+                seen_t3.add(key)
+                t3_lines.append(f"- `{src}`: {txt[:90]} `[{src} · {d_str}]`")
+        elif src.startswith("git:"):
+            key = f"{src}:{txt[:50]}"
+            if txt and key not in seen_git and len(git_lines) < 10:
+                seen_git.add(key)
+                git_lines.append(f"- `{src}`: {txt[:90]} `[{src} · {d_str}]`")
+        elif src in ("x:bookmark", "imsg"):
+            if len(txt) < 12 or SENSITIVE_SNIPPET_RE.search(txt):
+                continue
+            key = f"{src}:{txt[:45].lower()}"
+            if key not in seen_sig and len(signal_lines) < 12:
+                seen_sig.add(key)
+                signal_lines.append(f"- `{src}`: {txt[:95]} `[{src} · {d_str}]`")
+
+    top_apps = sorted(app_secs.items(), key=lambda kv: kv[1], reverse=True)[:6]
+    app_summary = [", ".join(f"{n} ({_fmt_dur(s)})" for n, s in top_apps if s > 0)] if top_apps else []
+    return app_summary, t3_lines, git_lines, signal_lines
+
+
+def build_day_delta() -> str:
+    now_local = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    today_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    out = [f"# Mac Live Delta Snapshot ({now_local} · host: {HOST})", ""]
+
+    cal_lines = _collect_upcoming_cal(days=7, limit=18)
+    out.append("## Upcoming Calendar (Next 7 Days)")
+    out.extend(cal_lines or [f"- (no upcoming events in next 7 days) `[cal · {today_str}]`"])
+    out.append("")
+
+    app_summary, t3_lines, git_lines, signal_lines = _collect_48h_activity()
+    out.append("## Last 48h Activity Summary")
+    if app_summary and app_summary[0]:
+        out.append(f"- **Foreground apps:** {app_summary[0]} `[apps · {today_str}]`")
+    if t3_lines:
+        out.append("### Recent T3 Prompts")
+        out.extend(t3_lines)
+    if git_lines:
+        out.append("### Recent Git Commits")
+        out.extend(git_lines)
+    if signal_lines:
+        out.append("### Recent X Bookmarks & Messages")
+        out.extend(signal_lines)
+    if not (app_summary or t3_lines or git_lines or signal_lines):
+        out.append(f"- (no recent activity collected) `[entity-day · {today_str}]`")
+    out.append("")
+
+    note_lines = _collect_recent_notes(days=14, limit=12)
+    out.append("## Recently Touched Apple Notes")
+    out.extend(note_lines or [f"- (no recently modified notes) `[note:apple · {today_str}]`"])
+
+    if len(out) > 120:
+        out = out[:119] + ["_(truncated to 120-line bound)_"]
+    return "\n".join(out) + "\n"
+
+
 def main():
     p = argparse.ArgumentParser(prog="entity-state", description="Deterministic cross-project live state for T3 Code agents.")
     p.add_argument("--project", "-p", default=None, help="Filter to a single project (deep view with dirty files & commits)")
@@ -334,10 +530,15 @@ def main():
     p.add_argument("--limit", "-n", type=int, default=15, help="Max T3 threads to show (default: 15)")
     p.add_argument("--all", action="store_true", help="Include subagent & automation threads")
     p.add_argument("--no-remote", action="store_true", help="Skip Backdesk SSH health check (<150ms)")
-    p.add_argument("--write", action="store_true", help="Write snapshot atomically to ~/Cloud/Documents/_state/STATE.md")
+    p.add_argument("--write", action="store_true", help="Write snapshot atomically to ~/Cloud/Documents/_state/STATE.md (and day-delta.md on Mac)")
+    p.add_argument("--day-delta", action="store_true", help="Print Mac live day-delta.md snapshot to stdout")
     p.add_argument("--quiet", action="store_true", help="Suppress stdout when used with --write")
     p.add_argument("--json", action="store_true", help="Output structured JSON")
     args = p.parse_args()
+
+    if args.day_delta:
+        sys.stdout.write(build_day_delta())
+        return
 
     projects, threads = load_t3_data(t3_db_path(), args.days, args.limit, args.all, args.project)
 
@@ -376,6 +577,13 @@ def main():
             cloud_target = state_md_path()
             cloud_target.parent.mkdir(parents=True, exist_ok=True)
             cloud_target.write_text(txt, encoding="utf-8")
+            # 3. On Mac, also refresh bounded day-delta.md so Backdesk has fresh Calendar/Notes/48h context
+            if not IS_BACKDESK:
+                delta_txt = build_day_delta()
+                delta_local_tmp = local_dir / f".day-delta.md.{os.getpid()}.tmp"
+                delta_local_tmp.write_text(delta_txt, encoding="utf-8")
+                os.replace(delta_local_tmp, local_dir / "day-delta.md")
+                (cloud_target.parent / "day-delta.md").write_text(delta_txt, encoding="utf-8")
 
     if not args.quiet:
         sys.stdout.write(txt)

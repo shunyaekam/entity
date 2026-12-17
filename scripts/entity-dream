@@ -1,0 +1,779 @@
+#!/usr/bin/env python3
+"""
+entity-dream — Provenance-gated automated Living Model refresher (docs/cybernetic-core.md §5).
+
+Reads deterministic bounded inputs (STATE.md, day-delta.md, last 48h Backdesk recall.sqlite
+& sessions/search.sqlite, prior MODEL.md, and dream-log.jsonl), synthesizes a <=120-line
+Living Model via Codex CLI ($0 API credits) or Gemini API fallback, and runs a strict
+deterministic promotion gate before backing up and updating MODEL.md.
+
+Usage:
+  entity-dream                              # Run refresher (default backend: auto -> codex, fallback gemini-api)
+  entity-dream --dry-run                    # Synthesize & validate without writing MODEL.md
+  entity-dream --backend codex|gemini-api   # Force specific backend
+  entity-dream --check                      # Validate current MODEL.md against promotion gate
+  entity-dream --dismiss-question [TEXT]    # Dismiss current (or given) question in dream-log.jsonl
+  entity-dream --history [-n 15]            # Show recent dream-log.jsonl runs
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import difflib
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HOST = socket.gethostname().split(".")[0].lower()
+IS_BACKDESK = HOST == "backdesk"
+ENTITY_DIR = Path.home() / ".entity"
+DREAM_LOG = ENTITY_DIR / "dream-log.jsonl"
+DREAM_BACKUPS = ENTITY_DIR / "dream-backups"
+DREAM_LOCK = ENTITY_DIR / "dream.lock"
+MAX_LINES = 120
+QUESTION_TTL_HOURS = 48.0
+QUESTION_SIM_THRESHOLD = 0.80
+
+REQUIRED_SECTIONS = (
+    ("attractors", re.compile(r"^##\s+(?:\d+\.\s*)?active attractors\b", re.IGNORECASE)),
+    ("deadlines", re.compile(r"^##\s+(?:\d+\.\s*)?hard deadlines\b", re.IGNORECASE)),
+    ("tensions", re.compile(r"^##\s+(?:\d+\.\s*)?(?:observed cross-source tensions|active tensions)\b", re.IGNORECASE)),
+    ("trajectory", re.compile(r"^##\s+(?:\d+\.\s*)?recent trajectory\b", re.IGNORECASE)),
+    ("question", re.compile(r"^##\s+(?:\d+\.\s*)?high(?:est)?-epistemic-value question\b", re.IGNORECASE)),
+)
+PROVENANCE_RE = re.compile(r"\[[^\]\n]+·\s*\d{4}-\d{2}-\d{2}[^\]\n]*\]")
+ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})(?:\s+(\d{1,2}):(\d{2}))?\b")
+TOP_ITEM_RE = re.compile(r"^(?:[-*]\s+|\d+\.\s+)")
+NONE_QUESTION_RE = re.compile(r"^(?:none\.?|\(none\)|no question\.?|n/?a|-)$", re.IGNORECASE)
+
+
+def state_dir() -> Path:
+    if IS_BACKDESK:
+        return Path.home() / "Mac-Live/Documents/_state"
+    cloud = Path.home() / "Cloud/Documents/_state"
+    if cloud.parent.exists():
+        return cloud
+    return Path.home() / "Documents/_state"
+
+
+def model_md_path() -> Path:
+    return state_dir() / "MODEL.md"
+
+
+def normalize_question(q: str) -> str:
+    s = re.sub(r"[`*_>#\[\]()\"'“”‘’]+", " ", q.lower())
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def question_similarity(a: str, b: str) -> float:
+    na, nb = normalize_question(a), normalize_question(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
+def parse_iso_ts(ts_str: str | None) -> float | None:
+    if not ts_str:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def load_dream_log(log_path: Path = DREAM_LOG) -> list[dict]:
+    if not log_path.is_file():
+        return []
+    entries: list[dict] = []
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                entries.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return entries
+
+
+def append_dream_log(record: dict, log_path: Path = DREAM_LOG) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def extract_markdown(raw: str) -> str:
+    txt = raw.strip()
+    m = re.match(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", txt, re.DOTALL | re.IGNORECASE)
+    if m:
+        txt = m.group(1).strip()
+    return txt + "\n" if txt else ""
+
+
+def parse_sections(text: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            matched = None
+            for key, pat in REQUIRED_SECTIONS:
+                if pat.match(line.strip()):
+                    matched = key
+                    break
+            current = matched
+            if current is not None and current not in sections:
+                sections[current] = []
+        elif current is not None:
+            sections[current].append(line)
+    return sections
+
+
+def extract_top_items(lines: list[str]) -> list[str]:
+    """Group each top-level bullet/numbered item with any indented continuation lines."""
+    items: list[str] = []
+    for line in lines:
+        if TOP_ITEM_RE.match(line):
+            items.append(line.strip())
+        elif items and (line.startswith("  ") or line.startswith("\t")) and line.strip():
+            items[-1] += " " + line.strip()
+    return items
+
+
+def extract_question_from_section(lines: list[str]) -> str:
+    cleaned = []
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        s = re.sub(r"^(?:>\s*|[-*]\s+)", "", s).strip()
+        if s:
+            cleaned.append(s)
+    q = " ".join(cleaned).strip()
+    q_plain = re.sub(r"^[*_`]+|[*_`]+$", "", q).strip()
+    if not q_plain or NONE_QUESTION_RE.match(q_plain):
+        return ""
+    return q_plain
+
+
+def extract_question(text: str) -> str:
+    sections = parse_sections(text)
+    return extract_question_from_section(sections.get("question", []))
+
+
+def compute_blocked_questions(
+    log_entries: list[dict],
+    now_ts: float | None = None,
+    ttl_hours: float = QUESTION_TTL_HOURS,
+) -> list[dict]:
+    """Return list of {question, reason} blocked by explicit dismissal or expired >48h TTL."""
+    now = time.time() if now_ts is None else now_ts
+    ttl_secs = ttl_hours * 3600.0
+    blocked: list[dict] = []
+    asked_clusters: list[dict] = []  # {question, first_ts}
+
+    for entry in log_entries:
+        q = (entry.get("question") or "").strip()
+        if not q or NONE_QUESTION_RE.match(q):
+            continue
+        ev = entry.get("event") or "dream"
+        if ev == "dismiss":
+            blocked.append({"question": q, "reason": "dismissed"})
+            continue
+        if ev == "dream" and entry.get("status") == "promoted":
+            ts = parse_iso_ts(entry.get("ts"))
+            if ts is None:
+                continue
+            matched = None
+            for cl in asked_clusters:
+                if question_similarity(q, cl["question"]) >= QUESTION_SIM_THRESHOLD:
+                    matched = cl
+                    break
+            if matched is None:
+                asked_clusters.append({"question": q, "first_ts": ts})
+            else:
+                matched["first_ts"] = min(matched["first_ts"], ts)
+
+    for cl in asked_clusters:
+        age = now - cl["first_ts"]
+        if age > ttl_secs:
+            if not any(question_similarity(cl["question"], b["question"]) >= QUESTION_SIM_THRESHOLD for b in blocked):
+                blocked.append({"question": cl["question"], "reason": f"expired >{int(ttl_hours)}h TTL"})
+
+    return blocked
+
+
+def validate_candidate(
+    text: str,
+    today: datetime.date | None = None,
+    log_entries: list[dict] | None = None,
+    now_ts: float | None = None,
+    now_dt: datetime.datetime | None = None,
+) -> tuple[bool, list[str], dict]:
+    """Hard deterministic promotion gate. Returns (ok, reasons, meta)."""
+    now_local = now_dt or datetime.datetime.now()
+    today = today or now_local.date()
+    log_entries = log_entries or []
+    reasons: list[str] = []
+
+    cleaned = extract_markdown(text)
+    lines = cleaned.splitlines()
+    line_count = len(lines)
+    if line_count < 10:
+        reasons.append(f"too short ({line_count} lines < 10)")
+    if line_count > MAX_LINES:
+        reasons.append(f"exceeds line cap ({line_count} > {MAX_LINES} lines)")
+
+    sections = parse_sections(cleaned)
+    for key, _pat in REQUIRED_SECTIONS:
+        if key not in sections:
+            reasons.append(f"missing required section: {key}")
+
+    # Attractors count & provenance
+    if "attractors" in sections:
+        att_items = extract_top_items(sections["attractors"])
+        if not (3 <= len(att_items) <= 6):
+            reasons.append(f"Active Attractors must have 3-6 bullets (got {len(att_items)})")
+        for idx, item in enumerate(att_items, 1):
+            if not PROVENANCE_RE.search(item):
+                reasons.append(f"Active Attractor #{idx} missing [source · YYYY-MM-DD] provenance")
+
+    # Tensions provenance
+    if "tensions" in sections:
+        ten_items = extract_top_items(sections["tensions"])
+        if not ten_items:
+            reasons.append("Observed Cross-Source Tensions has no items")
+        for idx, item in enumerate(ten_items, 1):
+            if not PROVENANCE_RE.search(item):
+                reasons.append(f"Tension #{idx} missing [source · YYYY-MM-DD] provenance")
+
+    # Hard Deadlines: zero expired past dates (YYYY-MM-DD < today, or earlier non-all-day timestamp today)
+    if "deadlines" in sections:
+        dl_text = "\n".join(sections["deadlines"])
+        for m in ISO_DATE_RE.finditer(dl_text):
+            d_str, hh_s, mm_s = m.group(1), m.group(2), m.group(3)
+            try:
+                d = datetime.date.fromisoformat(d_str)
+            except ValueError:
+                continue
+            if d < today:
+                reasons.append(f"expired past date in Hard Deadlines: {d_str} < {today.isoformat()}")
+            elif d == today and hh_s is not None and mm_s is not None:
+                hh, mm = int(hh_s), int(mm_s)
+                if (hh, mm) != (0, 0) and (hh, mm) < (now_local.hour, now_local.minute):
+                    reasons.append(
+                        f"expired past time in Hard Deadlines: {d_str} {hh:02d}:{mm:02d} < {now_local.strftime('%H:%M')}"
+                    )
+
+    # Anti-nag 48h TTL + dismissed question check
+    question = extract_question_from_section(sections.get("question", []))
+    if question:
+        blocked = compute_blocked_questions(log_entries, now_ts=now_ts)
+        for b in blocked:
+            sim = question_similarity(question, b["question"])
+            if sim >= QUESTION_SIM_THRESHOLD:
+                reasons.append(
+                    f"blocked question ({b['reason']}, sim={sim:.2f}): matches {b['question'][:70]!r}"
+                )
+                break
+
+    meta = {
+        "lines": line_count,
+        "question": question,
+        "sha256": hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16],
+    }
+    return (len(reasons) == 0), reasons, meta
+
+
+# ---------------------------------------------------------------------------
+# Bounded Input Collectors
+# ---------------------------------------------------------------------------
+def _read_bounded(path: Path, max_lines: int = 120) -> str:
+    if not path.is_file():
+        return "(missing)"
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if len(lines) > max_lines:
+        lines = lines[:max_lines] + [f"_(truncated at {max_lines} lines)_"]
+    return "\n".join(lines).strip() or "(empty)"
+
+
+def _collect_recall_48h(limit: int = 24) -> str:
+    db = ENTITY_DIR / "recall.sqlite"
+    if not db.is_file():
+        return "(recall.sqlite not local on this host)"
+    cutoff = int(time.time()) - 48 * 3600
+    rows_out: list[str] = []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)
+        # High-signal non-file sources first, then recent non-bulk files
+        q1 = """
+            SELECT uri, source, subsource, title, event_ts, substr(body, 1, 140)
+            FROM items
+            WHERE superseded_at IS NULL
+              AND event_ts >= ?
+              AND source IN ('note', 'chat', 'pdf', 'mail', 'imsg', 'x')
+            ORDER BY event_ts DESC
+            LIMIT 14
+        """
+        q2 = """
+            SELECT uri, source, subsource, title, event_ts, substr(body, 1, 120)
+            FROM items
+            WHERE superseded_at IS NULL
+              AND event_ts >= ?
+              AND source = 'file'
+              AND subsource NOT IN ('_state')
+              AND path NOT LIKE '%.mbox'
+            ORDER BY event_ts DESC
+            LIMIT 10
+        """
+        seen: set[str] = set()
+        for q in (q1, q2):
+            for uri, src, sub, title, ets, body in con.execute(q, (cutoff,)):
+                if uri in seen:
+                    continue
+                seen.add(uri)
+                d_str = datetime.datetime.fromtimestamp(ets).strftime("%Y-%m-%d") if ets else ""
+                snip = re.sub(r"\s+", " ", (body or "")).strip()[:100]
+                t_clean = re.sub(r"\s+", " ", (title or "")).strip()[:70]
+                desc = f"{t_clean} — {snip}" if snip else t_clean
+                rows_out.append(f"- ({src}/{sub}) {desc} `[{uri} · {d_str}]`")
+                if len(rows_out) >= limit:
+                    break
+        con.close()
+    except Exception as e:
+        return f"(recall.sqlite read error: {e})"
+    return "\n".join(rows_out) if rows_out else "(no recall items in last 48h)"
+
+
+def _collect_sessions_48h(limit: int = 20) -> str:
+    db = ENTITY_DIR / "sessions/search.sqlite"
+    if not db.is_file():
+        return "(sessions/search.sqlite not local on this host)"
+    cutoff = int(time.time()) - 48 * 3600
+    rows_out: list[str] = []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)
+        for skey, lts, eng, node, proj, title, turns in con.execute(
+            """
+            SELECT session_key, last_ts, engine, node, project, title, turns
+            FROM meta
+            WHERE is_subagent = 0
+              AND headless = 0
+              AND last_ts >= ?
+              AND session_key NOT LIKE '%:subagent:%'
+              AND title NOT LIKE '<session_context>%'
+              AND COALESCE(project, '') NOT LIKE 'Automation%'
+            ORDER BY last_ts DESC
+            LIMIT ?
+            """,
+            (cutoff, limit),
+        ):
+            ts = lts // 1000 if lts > 10**12 else lts
+            d_str = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts else ""
+            t_clean = re.sub(r"\s+", " ", (title or "")).strip()[:85]
+            short_key = skey[:48]
+            rows_out.append(f"- **[{proj or eng}]** {t_clean} ({turns} turns, {eng}@{node}) `[{short_key} · {d_str}]`")
+        con.close()
+    except Exception as e:
+        return f"(sessions/search.sqlite read error: {e})"
+    return "\n".join(rows_out) if rows_out else "(no sessions in last 48h)"
+
+
+def build_prompt(log_entries: list[dict], today: datetime.date) -> str:
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    end_7d = (today + datetime.timedelta(days=7)).isoformat()
+    sdir = state_dir()
+
+    state_txt = _read_bounded(sdir / "STATE.md", max_lines=90)
+    delta_txt = _read_bounded(sdir / "day-delta.md", max_lines=120)
+    prior_model = _read_bounded(sdir / "MODEL.md", max_lines=120)
+    recall_txt = _collect_recall_48h(limit=24)
+    sessions_txt = _collect_sessions_48h(limit=20)
+
+    blocked = compute_blocked_questions(log_entries)
+    blocked_txt = "\n".join(f"- [{b['reason']}] {b['question']}" for b in blocked) if blocked else "(none)"
+    recent_log = "\n".join(
+        f"- {e.get('ts','?')[:16]} status={e.get('status', e.get('event','?'))} q={str(e.get('question',''))[:70]}"
+        for e in log_entries[-6:]
+    ) or "(none)"
+
+    return f"""You are updating Aryan's Living Model (`MODEL.md`) per `docs/cybernetic-core.md` §5.
+Current local time: {now_str} (today = {today.isoformat()}, 7-day deadline window = {today.isoformat()} through {end_7d}).
+
+STRICT HARD RULES (a deterministic gate will REJECT output if any rule is violated):
+1. Output ONLY raw Markdown (no code fences, no preamble, no commentary). Total length MUST be <= 115 lines (hard max 120).
+2. Use EXACTLY these 5 level-2 headings in order:
+   - `## 1. Active Attractors (Emergent Eigenforms)` — 3 to 6 top-level bullets (`- **Name** ...`).
+   - `## 2. Hard Deadlines (Next 7 Days)` — ONLY upcoming items within {today.isoformat()} through {end_7d}. NEVER include any date before {today.isoformat()} OR any timed event from earlier today whose clock time has already passed (current local time is {now_str}; drop already-passed events like earlier today's TMA02). If none, write `- None in the next 7 days.`
+   - `## 3. Observed Cross-Source Tensions` — 1 to 4 bullets/numbered items observed across >=2 sources.
+   - `## 4. Recent Trajectory (7d)` — 2 to 5 bullets: what visibly shifted this week vs what stalled.
+   - `## 5. Highest-Epistemic-Value Question (0 or 1)` — 0 or 1 single high-leverage question (`> **...**`), OR `- None.` if no single question resolves major uncertainty across attractors.
+3. PROVENANCE INVARIANT: Every top-level bullet in Active Attractors and Observed Cross-Source Tensions (and deadlines/trajectory) MUST contain at least one explicit dated citation in the exact format `[source · YYYY-MM-DD]` grounded ONLY in the input bundle below (e.g. `[t3:Entity · 2026-12-16]`, `[cal:Home · 2026-12-19]`, `[note:apple · 2026-12-14]`, `[entity-state · 2026-12-16]`). Never invent dates or sources.
+4. SALIENCE OVER VOLUME: Weight high-stakes, deadline-bound, or irreversible deltas over chatty routine noise.
+5. ANTI-MIRROR RULE: The Prior MODEL.md below is for continuity ONLY, NOT ground truth. Drop any claim, completed task, or expired deadline not supported by current reality.
+6. ANTI-NAG RULE: NEVER ask or paraphrase any question in the BLOCKED QUESTIONS list below.
+
+Start with:
+# Living Model (Grounded Snapshot · {now_str})
+
+> Derived lens over raw immutable traces. Never canonical over source files. Edit or delete any line freely.
+
+---
+### INPUT 1: LIVE STATE (`STATE.md`)
+{state_txt}
+
+---
+### INPUT 2: MAC LIVE DELTA (`day-delta.md`: Next 7d Calendar, 48h Activity, Recent Notes)
+{delta_txt}
+
+---
+### INPUT 3: BACKDESK RECALL ITEMS (Last 48h)
+{recall_txt}
+
+---
+### INPUT 4: BACKDESK SESSIONS (Last 48h)
+{sessions_txt}
+
+---
+### INPUT 5: BLOCKED QUESTIONS (48h TTL expired or dismissed — DO NOT REPEAT)
+{blocked_txt}
+
+### RECENT DREAM LOG
+{recent_log}
+
+---
+### INPUT 6: PRIOR `MODEL.md` (CONTINUITY ONLY — NOT GROUND TRUTH; DROP EXPIRED/UNSUPPORTED ITEMS)
+{prior_model}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Backends (Codex CLI primary, Gemini API fallback)
+# ---------------------------------------------------------------------------
+def find_codex() -> str | None:
+    found = shutil.which("codex")
+    if found:
+        return found
+    candidates = sorted(
+        glob.glob(str(Path.home() / ".nvm/versions/node/*/bin/codex")),
+        reverse=True,
+    )
+    candidates += [
+        str(Path.home() / ".local/bin/codex"),
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+    ]
+    for c in candidates:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def run_codex(prompt: str, timeout: int = 180) -> str:
+    codex_bin = find_codex()
+    if not codex_bin:
+        raise RuntimeError("codex binary not found")
+    env = os.environ.copy()
+    codex_dir = str(Path(codex_bin).parent)
+    env["PATH"] = f"{codex_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+
+    out_path = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="entity-dream-out-", suffix=".md", delete=False) as tf:
+            out_path = tf.name
+        cmd = [
+            codex_bin,
+            "exec",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "-s",
+            "read-only",
+            "-C",
+            "/tmp",
+            "-o",
+            out_path,
+            "-",
+        ]
+        r = subprocess.run(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout,
+        )
+        out_txt = Path(out_path).read_text(encoding="utf-8", errors="replace").strip() if os.path.isfile(out_path) else ""
+        if r.returncode != 0:
+            raise RuntimeError(f"codex exec rc={r.returncode}: {(r.stderr or r.stdout)[-300:]}")
+        if not out_txt:
+            raise RuntimeError("codex exec returned empty output")
+        return out_txt
+    finally:
+        if out_path and os.path.exists(out_path):
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+
+
+def load_gemini_key() -> str:
+    k = os.environ.get("GEMINI_API_KEY", "").strip()
+    if k:
+        return k
+    p = ENTITY_DIR / "secrets/gemini_key"
+    if p.is_file():
+        return p.read_text(encoding="utf-8").strip()
+    raise RuntimeError("Missing GEMINI_API_KEY (env or ~/.entity/secrets/gemini_key)")
+
+
+def run_gemini_api(prompt: str, timeout: int = 90) -> str:
+    api_key = load_gemini_key()
+    model = os.environ.get("ENTITY_DREAM_GEMINI_MODEL", "gemini-2.5-flash")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err = e.read().decode(errors="replace")[:300]
+        raise RuntimeError(f"Gemini API HTTP {e.code}: {err}")
+    cands = data.get("candidates") or []
+    if not cands:
+        raise RuntimeError(f"Gemini API returned no candidates: {str(data)[:200]}")
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+    if not text:
+        raise RuntimeError("Gemini API returned empty text")
+    return text
+
+
+def synthesize(prompt: str, backend: str) -> tuple[str, str]:
+    if backend == "codex":
+        return run_codex(prompt), "codex"
+    if backend == "gemini-api":
+        return run_gemini_api(prompt), "gemini-api"
+    # auto: Codex first ($0 API credits), clean fallback to Gemini API
+    try:
+        return run_codex(prompt), "codex"
+    except Exception as codex_err:
+        sys.stderr.write(f"[entity-dream] codex failed ({codex_err}); falling back to gemini-api\n")
+        return run_gemini_api(prompt), "gemini-api"
+
+
+def promote_model(cleaned: str) -> Path | None:
+    """Back up prior MODEL.md and write safely under fcntl.flock (no FileProvider os.replace)."""
+    ENTITY_DIR.mkdir(parents=True, exist_ok=True)
+    DREAM_BACKUPS.mkdir(parents=True, exist_ok=True)
+    target = model_md_path()
+    backup_path: Path | None = None
+
+    with DREAM_LOCK.open("w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        if target.is_file():
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup_path = DREAM_BACKUPS / f"MODEL-{stamp}.md"
+            backup_path.write_text(target.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+            # Prune old backups beyond latest 30
+            baks = sorted(DREAM_BACKUPS.glob("MODEL-*.md"))
+            for old in baks[:-30]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        # 1. Atomic write to local APFS/ext4 copy
+        local_tmp = ENTITY_DIR / f".MODEL.md.{os.getpid()}.tmp"
+        local_tmp.write_text(cleaned, encoding="utf-8")
+        os.replace(local_tmp, ENTITY_DIR / "MODEL.md")
+        # 2. Direct write into synced Nextcloud/Mac-Live _state folder (avoids FileProvider rename races)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(cleaned, encoding="utf-8")
+
+    # 3. On Backdesk, nudge Nextcloud so Mac FileProvider sees the updated MODEL.md immediately
+    if IS_BACKDESK and shutil.which("docker"):
+        try:
+            subprocess.run(
+                ["docker", "exec", "nextcloud_app", "occ", "files:scan", "--path=aryan/files/Documents/_state"],
+                capture_output=True,
+                timeout=15,
+            )
+        except Exception:
+            pass
+    return backup_path
+
+
+# ---------------------------------------------------------------------------
+# CLI Commands
+# ---------------------------------------------------------------------------
+def cmd_check() -> int:
+    target = model_md_path()
+    if not target.is_file():
+        print(f"FAIL: {target} does not exist")
+        return 1
+    txt = target.read_text(encoding="utf-8", errors="replace")
+    ok, reasons, meta = validate_candidate(txt, today=datetime.date.today(), log_entries=load_dream_log())
+    if ok:
+        print(f"PASS: {target} ({meta['lines']} lines, sha256={meta['sha256']})")
+        return 0
+    print(f"FAIL: {target} ({meta['lines']} lines)")
+    for r in reasons:
+        print(f"  - {r}")
+    return 1
+
+
+def cmd_dismiss(question_arg: str) -> int:
+    q = question_arg
+    if q == "__CURRENT__":
+        target = model_md_path()
+        if not target.is_file():
+            sys.exit(f"No {target} found to read current question from.")
+        q = extract_question(target.read_text(encoding="utf-8", errors="replace"))
+        if not q:
+            print("No active question found in current MODEL.md.")
+            return 0
+    rec = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "event": "dismiss",
+        "backend": "manual",
+        "status": "dismissed",
+        "reason": "user dismissed",
+        "lines": 0,
+        "question": q,
+        "sha256": hashlib.sha256(q.encode("utf-8")).hexdigest()[:16],
+        "host": HOST,
+    }
+    append_dream_log(rec)
+    print(f"Dismissed question in {DREAM_LOG}:\n  {q}")
+    return 0
+
+
+def cmd_history(limit: int) -> int:
+    entries = load_dream_log()
+    if not entries:
+        print(f"No entries in {DREAM_LOG}")
+        return 0
+    for e in entries[-limit:]:
+        ts = str(e.get("ts", "?"))[:19].replace("T", " ")
+        st = e.get("status", e.get("event", "?"))
+        bk = e.get("backend", "?")
+        ln = e.get("lines", 0)
+        rs = e.get("reason", "")
+        q = str(e.get("question", ""))[:65]
+        extra = f" | reason={rs}" if rs and st not in ("promoted", "dismissed") else ""
+        q_part = f" | q={q!r}" if q else ""
+        print(f"{ts}  {st:<10}  {bk:<10}  {ln:>3}L{extra}{q_part}")
+    return 0
+
+
+def cmd_run(backend: str, dry_run: bool) -> int:
+    today = datetime.date.today()
+    log_entries = load_dream_log()
+    prompt = build_prompt(log_entries, today)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    try:
+        raw, used_backend = synthesize(prompt, backend)
+    except Exception as e:
+        if not dry_run:
+            append_dream_log(
+                {
+                    "ts": now_iso,
+                    "event": "dream",
+                    "backend": backend,
+                    "status": "error",
+                    "reason": str(e)[:300],
+                    "lines": 0,
+                    "question": "",
+                    "sha256": "",
+                    "host": HOST,
+                }
+            )
+        sys.stderr.write(f"ERROR: synthesis failed ({e})\n")
+        return 1
+
+    cleaned = extract_markdown(raw)
+    ok, reasons, meta = validate_candidate(cleaned, today=today, log_entries=log_entries)
+
+    if dry_run:
+        print(cleaned)
+        print(f"--- DRY RUN ({used_backend}) | lines={meta['lines']} | sha256={meta['sha256']} | gate={'PASS' if ok else 'REJECT'} ---")
+        for r in reasons:
+            print(f"  REJECT REASON: {r}")
+        return 0 if ok else 1
+
+    rec = {
+        "ts": now_iso,
+        "event": "dream",
+        "backend": used_backend,
+        "status": "promoted" if ok else "rejected",
+        "reason": "; ".join(reasons) if reasons else "ok",
+        "lines": meta["lines"],
+        "question": meta["question"],
+        "sha256": meta["sha256"],
+        "host": HOST,
+    }
+
+    if not ok:
+        append_dream_log(rec)
+        sys.stderr.write(f"REJECTED by promotion gate ({used_backend}): {rec['reason']}\n")
+        return 1
+
+    backup = promote_model(cleaned)
+    append_dream_log(rec)
+    bak_msg = f" (backup: {backup.name})" if backup else ""
+    print(f"PROMOTED {model_md_path()} via {used_backend} ({meta['lines']} lines, sha256={meta['sha256']}){bak_msg}")
+    return 0
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="entity-dream", description="Provenance-gated automated Living Model refresher.")
+    p.add_argument("--dry-run", action="store_true", help="Synthesize and validate without overwriting MODEL.md")
+    p.add_argument("--backend", choices=("auto", "codex", "gemini-api"), default="auto", help="LLM backend (default: auto)")
+    p.add_argument("--check", action="store_true", help="Run promotion gate on current MODEL.md")
+    p.add_argument(
+        "--dismiss-question",
+        nargs="?",
+        const="__CURRENT__",
+        default=None,
+        metavar="TEXT",
+        help="Dismiss current MODEL.md question (or explicit TEXT) so future runs never repeat it",
+    )
+    p.add_argument("--history", action="store_true", help="Show recent dream-log.jsonl runs")
+    p.add_argument("--limit", "-n", type=int, default=15, help="Rows to show for --history (default: 15)")
+    args = p.parse_args()
+
+    if args.check:
+        sys.exit(cmd_check())
+    if args.dismiss_question is not None:
+        sys.exit(cmd_dismiss(args.dismiss_question))
+    if args.history:
+        sys.exit(cmd_history(args.limit))
+    sys.exit(cmd_run(args.backend, args.dry_run))
+
+
+if __name__ == "__main__":
+    main()

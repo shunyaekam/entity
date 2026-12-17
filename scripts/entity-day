@@ -9,7 +9,8 @@ Queries live ground-truth sources on demand (<400ms, read-only, zero background 
   - imsg   : iMessage sent/received (~/Library/Messages/chat.db, decodes attributedBody)
   - notes  : Apple Notes modified/created (NoteStore.sqlite)
   - cal    : Apple Calendar events (icalBuddy)
-  - git    : Git commits in active T3 project repos (skips Nextcloud dataless repos)
+  - git       : Git commits in active T3 project repos (skips Nextcloud dataless repos)
+  - bookmarks : Synced X/Twitter bookmarks (~/.birdclaw/birdclaw.sqlite, read-only)
 
 Usage:
   entity-day                             # Today's merged chronological timeline
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import html
 import json
 import os
 import re
@@ -451,11 +453,48 @@ def collect_git(start_ts: float, end_ts: float) -> list[dict]:
     return out
 
 
+def collect_bookmarks(start_ts: float, end_ts: float) -> list[dict]:
+    db = Path.home() / ".birdclaw/birdclaw.sqlite"
+    if not db.is_file() or not os.access(db, os.R_OK):
+        return []
+    iso_s = datetime.datetime.fromtimestamp(start_ts, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    iso_e = datetime.datetime.fromtimestamp(end_ts, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    out = []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+        rows = con.execute(
+            """
+            SELECT COALESCE(tc.collected_at, t.created_at) AS ts_iso,
+                   COALESCE(p.handle, 'unknown'),
+                   t.text
+            FROM tweet_collections tc
+            JOIN tweets t ON tc.tweet_id = t.id
+            LEFT JOIN profiles p ON t.author_profile_id = p.id
+            WHERE tc.kind = 'bookmarks'
+              AND COALESCE(tc.collected_at, t.created_at) >= ?1
+              AND COALESCE(tc.collected_at, t.created_at) < ?2
+            ORDER BY ts_iso ASC
+            """,
+            (iso_s, iso_e),
+        ).fetchall()
+        con.close()
+        for ts_iso, handle, text in rows:
+            if not ts_iso:
+                continue
+            dt = datetime.datetime.fromisoformat(ts_iso.replace("Z", "+00:00"))
+            h = handle if handle.startswith("@") else f"@{handle}"
+            snippet = re.sub(r"\s+", " ", html.unescape(text or "")).strip()[:90]
+            out.append({"ts": dt.timestamp(), "src": "x:bookmark", "text": f"{h}: {snippet}"})
+    except Exception:
+        pass
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(prog="entity-day", description="Zero-daemon chronological timeline over live Mac databases.")
     p.add_argument("date", nargs="?", default="today", help="today, yesterday, or YYYY-MM-DD")
     p.add_argument("window", nargs="?", default=None, help="Optional time window HH:MM-HH:MM")
-    p.add_argument("--sources", default="apps,chrome,t3,imsg,notes,cal,git", help="Comma-separated sources")
+    p.add_argument("--sources", default="apps,chrome,t3,imsg,notes,cal,git,bookmarks", help="Comma-separated sources")
     p.add_argument("--raw", action="store_true", help="Do not coalesce short app flickers or repeat Chrome visits")
     p.add_argument("--limit", "-n", type=int, default=100, help="Max events to print (default: 100)")
     p.add_argument("--json", action="store_true", help="Output JSON")
@@ -480,6 +519,8 @@ def main():
         events.extend(collect_cal(start_dt, end_dt))
     if "git" in wanted:
         events.extend(collect_git(start_ts, end_ts))
+    if "bookmarks" in wanted:
+        events.extend(collect_bookmarks(start_ts, end_ts))
 
     events.sort(key=lambda e: e["ts"])
 

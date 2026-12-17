@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""
+entity-files — Fast zero-MCP vault recall & iPad/iPhone Inbox bridge for Mac + Backdesk.
+
+Commands:
+  entity-files search <query...> [--ext pdf,md] [--scope all|inbox|mac|projects|media] [-n 25]
+  entity-files list [inbox|mac|projects|media] [-n 30]
+  entity-files pull <remote_path> [local_dest]
+  entity-files cat <remote_path> [--max-chars 24000]
+  entity-files push <local_file> [inbox_relpath]
+  entity-files index
+"""
+import argparse
+import os
+import shlex
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+IS_BACKDESK = socket.gethostname().split(".")[0].lower() == "backdesk"
+SSH = [
+    "/usr/bin/ssh",
+    "-oBatchMode=yes",
+    "-oStrictHostKeyChecking=yes",
+    "-oConnectTimeout=6",
+    "-oForwardAgent=no",
+    "backdesk",
+]
+
+REMOTE_INDEX_SH = r"""
+set -euo pipefail
+mkdir -p ~/.entity
+tmp=~/.entity/vault-files.tsv.tmp
+: > "$tmp"
+for dir in "$HOME/Vault-Inbox" "$HOME/Mac-Live" "$HOME/Projects"; do
+  [ -d "$dir" ] || continue
+  nice -n 19 ionice -c3 find "$dir" \( -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name __pycache__ -o -name .next -o -name .cache \) -prune -o \
+    -type f ! -name '._*' ! -name '.DS_Store' -printf '%s\t%T@\t%p\n' >> "$tmp" 2>/dev/null || true
+done
+mv "$tmp" ~/.entity/vault-files.tsv
+wc -l ~/.entity/vault-files.tsv
+"""
+
+REMOTE_SEARCH_PY = r"""
+import os, sys, json, sqlite3, datetime
+terms = [t.lower() for t in json.loads(sys.argv[1]) if t.strip()]
+exts = set(e.lower().lstrip('.') for e in json.loads(sys.argv[2]) if e.strip())
+scope = sys.argv[3]
+limit = int(sys.argv[4])
+mode = sys.argv[5]  # search | list
+
+home = os.path.expanduser("~")
+
+def build_prefixes():
+    proj_prefixes = [os.path.join(home, "Projects") + "/"]
+    proj_dir = os.path.join(home, "Projects")
+    if os.path.isdir(proj_dir):
+        try:
+            for entry in os.scandir(proj_dir):
+                rp = os.path.realpath(entry.path)
+                if os.path.isdir(rp):
+                    rp_s = rp.rstrip("/") + "/"
+                    if rp_s not in proj_prefixes:
+                        proj_prefixes.append(rp_s)
+        except OSError:
+            pass
+    media_prefixes = [os.path.join(home, "Mac-Live", "Documents", "01_Media") + "/"]
+    legacy_media = os.path.join(home, "Media")
+    if os.path.isdir(legacy_media):
+        media_prefixes.append(legacy_media + "/")
+    return {
+        "inbox": [os.path.join(home, "Vault-Inbox") + "/"],
+        "mac": [os.path.join(home, "Mac-Live") + "/"],
+        "projects": proj_prefixes,
+        "media": media_prefixes,
+    }
+
+prefixes_map = build_prefixes()
+want_prefixes = prefixes_map.get(scope) if scope != "all" else None
+hits = {}
+
+def matches_scope(path):
+    if not want_prefixes:
+        return True
+    return any(path.startswith(pre) for pre in want_prefixes)
+
+def consider(path, size, mtime, bonus=0, verify_exists=False):
+    if not matches_scope(path):
+        return
+    base = os.path.basename(path)
+    if not base or base.startswith("._") or base == ".DS_Store":
+        return
+    ext = os.path.splitext(base)[1].lower().lstrip(".")
+    if exts and ext not in exts:
+        return
+    if mode == "search":
+        pl = path.lower()
+        bl = base.lower()
+        if bonus == 0 and not all(t in pl for t in terms):
+            return
+        score = (bonus + (3 if all(t in bl for t in terms) else 1), mtime)
+    else:
+        score = (1, mtime)
+    if verify_exists and not os.path.exists(path):
+        return
+    prev = hits.get(path)
+    if prev is None or score > prev[0]:
+        hits[path] = (score, size, mtime)
+
+# 1. Always live-scan ~/Vault-Inbox (tiny, <2ms — catches iPad/iPhone drops immediately)
+inbox = os.path.join(home, "Vault-Inbox")
+if scope in ("all", "inbox") and os.path.isdir(inbox):
+    for cur, _, files in os.walk(inbox):
+        for f in files:
+            p = os.path.join(cur, f)
+            try:
+                st = os.stat(p)
+                consider(p, st.st_size, st.st_mtime)
+            except OSError:
+                pass
+
+# 2. Fast flat index (~/.entity/vault-files.tsv) for ~/Mac-Live & ~/Projects (~10-40ms)
+tsv = os.path.join(home, ".entity", "vault-files.tsv")
+if os.path.isfile(tsv):
+    with open(tsv, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t", 2)
+            if len(parts) != 3:
+                continue
+            p = parts[2]
+            if want_prefixes and not any(p.startswith(pre) for pre in want_prefixes):
+                continue
+            if mode == "search" and terms:
+                pl = p.lower()
+                if not all(t in pl for t in terms):
+                    continue
+            try:
+                sz = int(parts[0])
+                mt = float(parts[1])
+            except ValueError:
+                continue
+            consider(p, sz, mt)
+
+# 3. Unified recall.sqlite FTS5 (if built — covers PDFs, Office docs, text files)
+recall_db = os.path.join(home, ".entity", "recall.sqlite")
+if os.path.isfile(recall_db) and mode == "search" and terms:
+    try:
+        con = sqlite3.connect(f"file:{recall_db}?mode=ro", uri=True, timeout=1.5)
+        fts_q = " ".join('"' + t.replace('"', '') + '"' for t in terms if t)
+        if fts_q:
+            rows = con.execute(
+                '''
+                SELECT i.path, i.size, COALESCE(i.event_ts, i.valid_from)
+                FROM items_fts f
+                JOIN items i ON f.rowid = i.id
+                WHERE items_fts MATCH ?
+                  AND i.superseded_at IS NULL
+                  AND i.path != ''
+                ORDER BY bm25(items_fts)
+                LIMIT 80
+                ''',
+                (fts_q,),
+            ).fetchall()
+            for p, sz, mt in rows:
+                abs_p = os.path.join(home, p[2:]) if p.startswith("~/") else p
+                consider(abs_p, int(sz or 0), float(mt or 0), bonus=3, verify_exists=True)
+        con.close()
+    except Exception:
+        pass
+
+# 4. Legacy index.sqlite fallback (only live existing paths)
+idx = os.path.join(home, ".entity", "index.sqlite")
+if os.path.isfile(idx) and mode == "search" and terms:
+    try:
+        con = sqlite3.connect(f"file:{idx}?mode=ro", uri=True, timeout=1.5)
+        like_clauses = " AND ".join(["path LIKE ?" for _ in terms])
+        params = [f"%{t}%" for t in terms]
+        for p, sz, mt in con.execute(f"SELECT path, size, mtime FROM locations WHERE {like_clauses} ORDER BY mtime DESC LIMIT 120", params):
+            consider(p, int(sz or 0), float(mt or 0), verify_exists=True)
+        fts_q = " ".join('"' + t.replace('"', '') + '"' for t in terms if t)
+        if fts_q:
+            try:
+                for (path,) in con.execute("SELECT path FROM fts WHERE fts MATCH ? LIMIT 60", (fts_q,)):
+                    row = con.execute("SELECT size, mtime FROM locations WHERE path = ? LIMIT 1", (path,)).fetchone()
+                    sz, mt = (row[0], row[1]) if row else (0, 0)
+                    consider(path, int(sz or 0), float(mt or 0), bonus=2, verify_exists=True)
+            except Exception:
+                pass
+        con.close()
+    except Exception:
+        pass
+
+def fmt_ts(mt):
+    try:
+        if mt > 1e14:
+            mt = mt / 1e9
+        elif mt > 1e11:
+            mt = mt / 1e3
+        if 0 < mt < 4e9:
+            return datetime.datetime.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        pass
+    return "—"
+
+ranked = sorted(hits.items(), key=lambda kv: kv[1][0], reverse=True)
+out = []
+for p, (_, sz, mt) in ranked:
+    if not os.path.exists(p):
+        continue
+    rel = p.replace(home + "/", "~/") if p.startswith(home + "/") else p
+    out.append({"path": rel, "abs": p, "size": sz, "mtime": fmt_ts(mt)})
+    if len(out) >= limit:
+        break
+print(json.dumps(out))
+"""
+
+
+def fmt_size(b: int) -> str:
+    if b < 1024:
+        return f"{b}B"
+    if b < 1024**2:
+        return f"{b/1024:.1f}K"
+    if b < 1024**3:
+        return f"{b/1024**2:.1f}M"
+    return f"{b/1024**3:.2f}G"
+
+
+def run_remote_py(script: str, args: list[str]) -> str:
+    if IS_BACKDESK:
+        return subprocess.check_output([sys.executable, "-c", script, *args], text=True)
+    remote = "python3 -c " + shlex.quote(script) + " " + " ".join(shlex.quote(a) for a in args)
+    return subprocess.check_output(SSH + [remote], text=True, timeout=25)
+
+
+def normalize_remote_path(p: str) -> str:
+    p = p.strip()
+    if p.startswith("~/"):
+        return "/home/user01/" + p[2:]
+    if not p.startswith("/"):
+        return "/home/user01/" + p
+    return p
+
+
+def cmd_index(bg: bool = False) -> int:
+    if bg:
+        if IS_BACKDESK:
+            subprocess.Popen(["bash", "-c", REMOTE_INDEX_SH], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(SSH + ["nohup bash -c " + shlex.quote(REMOTE_INDEX_SH) + " >/dev/null 2>&1 </dev/null &"], check=True, timeout=15)
+        print("Vault index refresh started in background on backdesk.")
+        return 0
+    if IS_BACKDESK:
+        out = subprocess.check_output(["bash", "-c", REMOTE_INDEX_SH], text=True)
+    else:
+        out = subprocess.check_output(SSH + [REMOTE_INDEX_SH], text=True, timeout=180)
+    print("Indexed:", out.strip())
+    return 0
+
+
+def cmd_search_or_list(args, mode: str) -> int:
+    import json
+    terms = args.query if mode == "search" else []
+    exts = [e for e in (getattr(args, "ext", "") or "").split(",") if e.strip()]
+    raw = run_remote_py(REMOTE_SEARCH_PY, [json.dumps(terms), json.dumps(exts), args.scope, str(args.limit), mode])
+    rows = json.loads(raw)
+    if not rows:
+        print("No matching files found.")
+        return 0
+    for r in rows:
+        print(f"{fmt_size(r['size']):>7}  {r['mtime']:16}  {r['path']}")
+    print(f"\n{len(rows)} file(s) shown. Pull with: entity-files pull '<path>'", file=sys.stderr)
+    return 0
+
+
+def cmd_pull(args) -> int:
+    rpath = normalize_remote_path(args.remote_path)
+    if not rpath.startswith("/home/user01/") or ".." in Path(rpath).parts:
+        sys.exit("Refusing path outside /home/user01/")
+    out_dir = Path("/tmp/entity-vault-pull")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = Path(args.dest).expanduser() if args.dest else (out_dir / Path(rpath).name)
+    if dest.is_dir():
+        dest = dest / Path(rpath).name
+    if IS_BACKDESK:
+        import shutil
+        shutil.copy2(rpath, dest)
+    else:
+        with dest.open("wb") as f:
+            proc = subprocess.run(SSH + [f"cat -- {shlex.quote(rpath)}"], stdout=f)
+            if proc.returncode != 0:
+                dest.unlink(missing_ok=True)
+                sys.exit(f"Failed to pull {rpath}")
+    print(str(dest.resolve()))
+    return 0
+
+
+def cmd_cat(args) -> int:
+    rpath = normalize_remote_path(args.remote_path)
+    if not rpath.startswith("/home/user01/") or ".." in Path(rpath).parts:
+        sys.exit("Refusing path outside /home/user01/")
+    py = r"""
+import os, sys, subprocess, zipfile, xml.etree.ElementTree as ET, re
+p, max_c = sys.argv[1], int(sys.argv[2])
+if not os.path.isfile(p):
+    sys.exit("Not found: " + p)
+ext = os.path.splitext(p)[1].lower()
+if ext == ".pdf":
+    try:
+        out = subprocess.check_output(["pdftotext", p, "-"], stderr=subprocess.DEVNULL, text=True)
+        print(out[:max_c])
+        sys.exit(0)
+    except Exception:
+        sys.exit("PDF text extractor unavailable; use `entity-files pull` to inspect locally.")
+if ext in (".docx", ".xlsx", ".pptx", ".epub", ".odt"):
+    try:
+        chunks = []
+        with zipfile.ZipFile(p) as z:
+            names = z.namelist()
+            if ext == ".docx":
+                targets = [n for n in names if n.startswith("word/") and n.endswith(".xml") and any(k in n for k in ("document", "header", "footer", "footnote"))]
+            elif ext == ".pptx":
+                targets = sorted(n for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml"))
+            elif ext == ".xlsx":
+                targets = [n for n in ("xl/sharedStrings.xml",) if n in names] + sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+            elif ext == ".epub":
+                targets = sorted(n for n in names if n.lower().endswith((".xhtml", ".html", ".htm")))
+            else:
+                targets = [n for n in ("content.xml",) if n in names]
+            for name in targets:
+                data = z.read(name)
+                try:
+                    root = ET.fromstring(data)
+                    txt = " ".join(t.strip() for t in root.itertext() if t and t.strip())
+                except Exception:
+                    txt = re.sub(r"<[^>]+>", " ", data.decode("utf-8", errors="replace"))
+                if txt:
+                    chunks.append(txt)
+                if sum(len(c) for c in chunks) >= max_c:
+                    break
+        print("\n\n".join(chunks)[:max_c])
+        sys.exit(0)
+    except Exception as e:
+        sys.exit(f"Office extraction failed: {e}")
+if ext == ".rtf":
+    raw = open(p, "rb").read(max_c * 4).decode("latin-1", errors="replace")
+    txt = re.sub(r"\{\\[^{}]*\}", "", raw)
+    txt = re.sub(r"\\[a-z]+-?\d* ?", "", txt)
+    txt = re.sub(r"[{}]", "", txt)
+    print(re.sub(r"\s+", " ", txt).strip()[:max_c])
+    sys.exit(0)
+with open(p, "rb") as f:
+    raw = f.read(max_c * 2)
+print(raw.decode("utf-8", errors="replace")[:max_c])
+"""
+    sys.stdout.write(run_remote_py(py, [rpath, str(args.max_chars)]))
+    return 0
+
+
+def cmd_push(args) -> int:
+    src = Path(args.local_file).expanduser().resolve()
+    if not src.is_file():
+        sys.exit(f"Local file not found: {src}")
+    rel = args.inbox_relpath.strip("/") if args.inbox_relpath else src.name
+    if ".." in Path(rel).parts:
+        sys.exit("Invalid inbox path")
+    dest_abs = f"/home/user01/Vault-Inbox/{rel}"
+    dest_dir = os.path.dirname(dest_abs)
+    if IS_BACKDESK:
+        import shutil
+        os.makedirs(dest_dir, exist_ok=True)
+        shutil.copy2(src, dest_abs)
+    else:
+        with src.open("rb") as f:
+            cmd = f"mkdir -p -- {shlex.quote(dest_dir)} && cat > {shlex.quote(dest_abs)}"
+            proc = subprocess.run(SSH + [cmd], stdin=f)
+            if proc.returncode != 0:
+                sys.exit(f"Failed to push {src}")
+    print(f"Pushed to backdesk:~/Vault-Inbox/{rel} (now visible in Apple Files -> Inbox)")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="entity-files", description="Fast zero-MCP Backdesk vault search, read, pull, and iPad/iPhone Inbox push.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    ps = sub.add_parser("search", aliases=["find"], help="Search Backdesk vault, Mac-Live, Projects & FTS5 content")
+    ps.add_argument("query", nargs="+", help="Search words")
+    ps.add_argument("--ext", default="", help="Comma-separated extensions, e.g. pdf,md,docx")
+    ps.add_argument("--scope", choices=["all", "inbox", "mac", "projects", "media"], default="all")
+    ps.add_argument("-n", "--limit", type=int, default=25)
+
+    pl = sub.add_parser("list", aliases=["ls"], help="List newest files in inbox/mac/projects/media")
+    pl.add_argument("scope", nargs="?", choices=["inbox", "mac", "projects", "media"], default="inbox")
+    pl.add_argument("-n", "--limit", type=int, default=25)
+
+    pp = sub.add_parser("pull", help="Copy a Backdesk file locally for reading/inspection")
+    pp.add_argument("remote_path", help="Remote path from search/list")
+    pp.add_argument("dest", nargs="?", default=None)
+
+    pc = sub.add_parser("cat", help="Print text (or extract PDF/Office text) from a Backdesk file")
+    pc.add_argument("remote_path")
+    pc.add_argument("--max-chars", type=int, default=24000)
+
+    pu = sub.add_parser("push", help="Push a local file into Backdesk ~/Vault-Inbox (appears in iPhone/iPad Files app)")
+    pu.add_argument("local_file")
+    pu.add_argument("inbox_relpath", nargs="?", default=None)
+
+    pi = sub.add_parser("index", help="Refresh Backdesk fast vault path index (~/.entity/vault-files.tsv)")
+    pi.add_argument("--bg", action="store_true", help="Run refresh detached in background on Backdesk")
+
+    args = p.parse_args()
+    if args.cmd in ("search", "find"):
+        sys.exit(cmd_search_or_list(args, "search"))
+    if args.cmd in ("list", "ls"):
+        sys.exit(cmd_search_or_list(args, "list"))
+    if args.cmd == "pull":
+        sys.exit(cmd_pull(args))
+    if args.cmd == "cat":
+        sys.exit(cmd_cat(args))
+    if args.cmd == "push":
+        sys.exit(cmd_push(args))
+    if args.cmd == "index":
+        sys.exit(cmd_index(bg=args.bg))
+
+
+if __name__ == "__main__":
+    main()

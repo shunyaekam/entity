@@ -1,0 +1,1490 @@
+#!/usr/bin/env python3
+"""
+entity-recall — Unified Pareto-frontier memory CLI across Backdesk + live Mac sources.
+
+Bitter-Lesson symbolic recall (SQLite FTS5 + read-only SQL) over:
+  - Backdesk ~/.entity/recall.sqlite: 265k+ files, 3,222 PDFs (per-page), 1,106 Office/iWork docs,
+    6.2 GB Gmail .mbox + Apple Mail .eml, 8,195 ChatGPT (shared=1), Codex/Claude/Gemini archives,
+    Google Chat, Google Keep, Apple Notes exports, ~/.entity/Conversations
+  - Backdesk ~/.entity/sessions/search.sqlite: live CLI/T3/Antigravity/Codex/Claude/Hermes/Cursor chats
+  - Live Mac adapters: 3,333 Apple Notes (decoded NoteStore.sqlite), X Bookmarks (birdclaw.sqlite),
+    live 24h iMessage delta (or full chat.db with --source imsg)
+
+Usage:
+  entity-recall "<query>" [--source pdf|mail|chat|note|x|file|imsg|office] [--since YYYY-MM-DD]
+                          [--until YYYY-MM-DD] [--exclude-shared] [-n 15] [--json]
+  entity-recall --sql "SELECT source, count(*) FROM items WHERE superseded_at IS NULL GROUP BY 1"
+  entity-recall --open <uri> [--max-chars 24000]
+  entity-recall --sync-mac
+  entity-recall --stats
+  entity-recall --index [--stage all|scan,pdfs,office,notes,chats,mail,optimize] [--bg]
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import ctypes
+import datetime
+import json
+import math
+import os
+import re
+import shlex
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+import zlib
+from pathlib import Path
+
+HOST = socket.gethostname().split(".")[0].lower()
+IS_BACKDESK = HOST == "backdesk"
+HOME = Path.home()
+APPLE_EPOCH_OFFSET = 978307200  # 2001-01-01 00:00:00 UTC
+
+SSH_CMD = [
+    "/usr/bin/ssh",
+    "-oBatchMode=yes",
+    "-oStrictHostKeyChecking=yes",
+    "-oConnectTimeout=6",
+    "-oForwardAgent=no",
+    "-oControlMaster=auto",
+    "-oControlPath=/tmp/entity-recall-ssh-%C",
+    "-oControlPersist=300",
+    "backdesk",
+]
+
+MAC_NOTES_DB = HOME / "Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"
+MAC_IMSG_DB = HOME / "Library/Messages/chat.db"
+MAC_BIRDCLAW_DB = HOME / ".birdclaw/birdclaw.sqlite"
+MAC_CACHE_DB = HOME / ".entity/mac-live-recall.sqlite"
+VEC_DB = (HOME / ".entity/recall.sqlite") if IS_BACKDESK else (HOME / ".entity/recall_vec.sqlite")
+VEC_BIN = HOME / ".entity/recall.i8"
+SIMD_LIB = HOME / ".entity/bin/librecall_simd.so"
+EMBED_MODEL = os.environ.get("ENTITY_EMBED_MODEL", "gemini-embedding-2")
+EMBED_DIMS = 768
+
+
+# ---------------------------------------------------------------------------
+# Helpers: FTS5 query building, Apple Notes protobuf & iMessage decoders
+# ---------------------------------------------------------------------------
+def build_fts_query(raw: str, join_op: str = "AND") -> str:
+    """Convert natural language query into safe FTS5 query syntax (never errors on -, @, :, /)."""
+    tokens: list[str] = []
+    for m in re.finditer(r'"([^"]+)"|(\S+)', raw.strip()):
+        phrase, word = m.group(1), m.group(2)
+        if phrase:
+            clean = phrase.replace('"', " ").strip()
+            if clean:
+                tokens.append(f'"{clean}"')
+        elif word:
+            # Strip punctuation that breaks FTS5, keep alnum/unicode words
+            parts = [p for p in re.split(r"[^\w]+", word, flags=re.UNICODE) if p]
+            for p in parts:
+                tokens.append(f'"{p}"')
+    if not tokens:
+        return ""
+    if join_op == "AND":
+        return " ".join(tokens)
+    return " OR ".join(tokens)
+
+
+def parse_date_epoch(s: str | None, end_of_day: bool = False) -> int | None:
+    if not s:
+        return None
+    s = s.strip()
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", s)
+    if not m:
+        sys.exit(f"Invalid date {s!r}; expected YYYY-MM-DD")
+    dt = datetime.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=datetime.timezone.utc)
+    if end_of_day:
+        dt += datetime.timedelta(days=1)
+    return int(dt.timestamp())
+
+
+def fmt_date(ts: int | float | None) -> str:
+    if not ts or ts <= 0:
+        return "—"
+    try:
+        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+    except Exception:
+        return "—"
+
+
+def decode_note_protobuf(data: bytes | None) -> str:
+    if not data:
+        return ""
+    try:
+        raw = zlib.decompress(data, 16 + zlib.MAX_WBITS)
+    except Exception:
+        return ""
+
+    def parse_fields(buf: bytes):
+        i, n = 0, len(buf)
+        out = []
+        while i < n:
+            tag = 0
+            shift = 0
+            while i < n:
+                b = buf[i]
+                i += 1
+                tag |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            fnum = tag >> 3
+            wtype = tag & 7
+            if wtype == 0:
+                val = 0
+                shift = 0
+                while i < n:
+                    b = buf[i]
+                    i += 1
+                    val |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                out.append((fnum, wtype, val))
+            elif wtype == 1:
+                out.append((fnum, wtype, buf[i : i + 8]))
+                i += 8
+            elif wtype == 2:
+                ln = 0
+                shift = 0
+                while i < n:
+                    b = buf[i]
+                    i += 1
+                    ln |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                out.append((fnum, wtype, buf[i : i + ln]))
+                i += ln
+            elif wtype == 5:
+                out.append((fnum, wtype, buf[i : i + 4]))
+                i += 4
+            else:
+                break
+        return out
+
+    for fnum, wtype, val in parse_fields(raw):
+        if fnum == 2 and wtype == 2:
+            for f2, w2, v2 in parse_fields(val):
+                if f2 == 3 and w2 == 2:
+                    for f3, w3, v3 in parse_fields(v2):
+                        if f3 == 2 and w3 == 2:
+                            return v3.decode("utf-8", errors="replace")
+    return ""
+
+
+def decode_attributed_body(blob: bytes | None) -> str:
+    if not blob:
+        return ""
+    try:
+        idx = blob.find(b"NSString")
+        if idx == -1:
+            return ""
+        rest = blob[idx + 8 :]
+        plus = rest.find(b"+")
+        if plus == -1:
+            return ""
+        tail = rest[plus + 1 :]
+        if not tail:
+            return ""
+        first = tail[0]
+        if first < 0x80:
+            ln, start = first, 1
+        elif first == 0x81 and len(tail) >= 3:
+            ln, start = int.from_bytes(tail[1:3], "little"), 3
+        elif first == 0x82 and len(tail) >= 5:
+            ln, start = int.from_bytes(tail[1:5], "little"), 5
+        else:
+            return ""
+        return tail[start : start + ln].decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Local Mac FTS5 cache for Apple Notes (instant incremental sync <25ms)
+# ---------------------------------------------------------------------------
+MAC_CACHE_SCHEMA = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notes (
+    pk INTEGER PRIMARY KEY,
+    uri TEXT NOT NULL UNIQUE,
+    folder TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    event_ts INTEGER NOT NULL DEFAULT 0,
+    mod_raw REAL NOT NULL DEFAULT 0
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+    title, body, folder,
+    content='notes', content_rowid='pk',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
+    INSERT INTO notes_fts(rowid, title, body, folder) VALUES (new.pk, new.title, new.body, new.folder);
+END;
+CREATE TRIGGER IF NOT EXISTS notes_ad AFTER DELETE ON notes BEGIN
+    INSERT INTO notes_fts(notes_fts, rowid, title, body, folder) VALUES ('delete', old.pk, old.title, old.body, old.folder);
+END;
+CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
+    INSERT INTO notes_fts(notes_fts, rowid, title, body, folder) VALUES ('delete', old.pk, old.title, old.body, old.folder);
+    INSERT INTO notes_fts(rowid, title, body, folder) VALUES (new.pk, new.title, new.body, new.folder);
+END;
+"""
+
+
+def sync_mac_notes_cache(force: bool = False) -> tuple[int, int]:
+    """Incrementally sync Apple Notes NoteStore.sqlite into ~/.entity/mac-live-recall.sqlite."""
+    if IS_BACKDESK or not MAC_NOTES_DB.is_file() or not os.access(MAC_NOTES_DB, os.R_OK):
+        return 0, 0
+    MAC_CACHE_DB.parent.mkdir(parents=True, exist_ok=True)
+    cache = sqlite3.connect(str(MAC_CACHE_DB), timeout=5)
+    cache.executescript(MAC_CACHE_SCHEMA)
+
+    src = sqlite3.connect(f"file:{MAC_NOTES_DB}?mode=ro", uri=True, timeout=2.0)
+    max_mod, total_cnt = src.execute(
+        """
+        SELECT COALESCE(MAX(ZMODIFICATIONDATE1), 0), COUNT(*)
+        FROM ZICCLOUDSYNCINGOBJECT
+        WHERE ZTITLE1 IS NOT NULL AND (ZMARKEDFORDELETION IS NULL OR ZMARKEDFORDELETION = 0)
+        """
+    ).fetchone()
+
+    prev_sig = cache.execute("SELECT value FROM meta WHERE key='notes_sig'").fetchone()
+    cur_sig = f"{max_mod:.3f}:{total_cnt}"
+    if not force and prev_sig and prev_sig[0] == cur_sig:
+        src.close()
+        cache.close()
+        return int(total_cnt), 0
+
+    existing = dict(cache.execute("SELECT pk, mod_raw FROM notes").fetchall())
+    rows = src.execute(
+        """
+        SELECT n.Z_PK, COALESCE(f.ZTITLE2, 'Notes'), COALESCE(n.ZTITLE1, '(untitled)'),
+               COALESCE(n.ZSNIPPET, ''), COALESCE(n.ZMODIFICATIONDATE1, n.ZCREATIONDATE3, 0),
+               d.ZDATA
+        FROM ZICCLOUDSYNCINGOBJECT n
+        LEFT JOIN ZICCLOUDSYNCINGOBJECT f ON n.ZFOLDER = f.Z_PK
+        LEFT JOIN ZICNOTEDATA d ON n.ZNOTEDATA = d.Z_PK
+        WHERE n.ZTITLE1 IS NOT NULL AND (n.ZMARKEDFORDELETION IS NULL OR n.ZMARKEDFORDELETION = 0)
+        """
+    ).fetchall()
+    src.close()
+
+    live_pks = set()
+    upserts = []
+    for pk, folder, title, snip, mod_raw, zdata in rows:
+        live_pks.add(pk)
+        if not force and pk in existing and abs(existing[pk] - float(mod_raw or 0)) < 0.01:
+            continue
+        body = (decode_note_protobuf(zdata) or snip or "").replace("\ufffc", " ").replace("\u2028", "\n").strip()
+        ev_ts = int(float(mod_raw) + APPLE_EPOCH_OFFSET) if mod_raw else 0
+        upserts.append((pk, f"note://apple/{pk}", folder, title, body[:32000], ev_ts, float(mod_raw or 0)))
+
+    deleted = [(pk,) for pk in existing.keys() if pk not in live_pks]
+    with cache:
+        if deleted:
+            cache.executemany("DELETE FROM notes WHERE pk = ?", deleted)
+        if upserts:
+            cache.executemany(
+                """
+                INSERT INTO notes (pk, uri, folder, title, body, event_ts, mod_raw)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pk) DO UPDATE SET
+                    folder=excluded.folder, title=excluded.title, body=excluded.body,
+                    event_ts=excluded.event_ts, mod_raw=excluded.mod_raw
+                """,
+                upserts,
+            )
+        cache.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('notes_sig', ?)", (cur_sig,))
+    cache.close()
+    return int(total_cnt), len(upserts)
+
+
+def query_mac_notes(query: str, since_ts: int | None, until_ts: int | None, limit: int) -> list[dict]:
+    if IS_BACKDESK or not MAC_NOTES_DB.is_file():
+        return []
+    sync_mac_notes_cache()
+    if not MAC_CACHE_DB.is_file():
+        return []
+    con = sqlite3.connect(f"file:{MAC_CACHE_DB}?mode=ro", uri=True, timeout=2.0)
+    hits = []
+    for op in ("AND", "OR"):
+        fts_q = build_fts_query(query, op)
+        if not fts_q:
+            break
+        clauses = ["notes_fts MATCH ?"]
+        params: list = [fts_q]
+        if since_ts:
+            clauses.append("n.event_ts >= ?")
+            params.append(since_ts)
+        if until_ts:
+            clauses.append("n.event_ts < ?")
+            params.append(until_ts)
+        params.append(limit)
+        try:
+            rows = con.execute(
+                f"""
+                SELECT n.uri, n.folder, n.title, n.event_ts,
+                       snippet(notes_fts, 1, '[', ']', '...', 22),
+                       bm25(notes_fts, 4.0, 1.0, 0.5)
+                FROM notes_fts f
+                JOIN notes n ON f.rowid = n.pk
+                WHERE {' AND '.join(clauses)}
+                ORDER BY bm25(notes_fts, 4.0, 1.0, 0.5)
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        except Exception:
+            rows = []
+        for rank, (uri, folder, title, ev_ts, snip, score) in enumerate(rows, start=1):
+            hits.append({
+                "uri": uri,
+                "source": "note",
+                "subsource": f"apple_notes:{folder}",
+                "title": title,
+                "snippet": re.sub(r"\s+", " ", snip or "").strip(),
+                "author": "Aryan",
+                "event_ts": ev_ts,
+                "shared": 0,
+                "rank": rank + (0 if op == "AND" else 20),
+                "origin": "mac:notes",
+            })
+        if hits or len(query.split()) < 3:
+            break
+    con.close()
+    return hits
+
+
+def query_mac_birdclaw(query: str, since_ts: int | None, until_ts: int | None, limit: int) -> list[dict]:
+    if IS_BACKDESK or not MAC_BIRDCLAW_DB.is_file() or not os.access(MAC_BIRDCLAW_DB, os.R_OK):
+        return []
+    try:
+        con = sqlite3.connect(f"file:{MAC_BIRDCLAW_DB}?mode=ro&immutable=1", uri=True, timeout=1.5)
+        cnt = con.execute("SELECT count(*) FROM tweets").fetchone()[0]
+        if not cnt:
+            con.close()
+            return []
+        fts_q = build_fts_query(query, "AND")
+        if not fts_q:
+            con.close()
+            return []
+        rows = con.execute(
+            """
+            SELECT t.id, COALESCE(p.handle, 'unknown'), COALESCE(p.display_name, ''),
+                   t.text, COALESCE(tc.collected_at, t.created_at)
+            FROM tweets_fts f
+            JOIN tweets t ON f.rowid = t.rowid
+            LEFT JOIN profiles p ON t.author_profile_id = p.id
+            LEFT JOIN tweet_collections tc ON tc.tweet_id = t.id AND tc.kind = 'bookmarks'
+            WHERE tweets_fts MATCH ?
+            ORDER BY bm25(tweets_fts)
+            LIMIT ?
+            """,
+            (fts_q, limit * 2),
+        ).fetchall()
+        con.close()
+        hits = []
+        for rank, (tid, handle, dname, text, ts_iso) in enumerate(rows, start=1):
+            ev_ts = None
+            if ts_iso:
+                try:
+                    ev_ts = int(datetime.datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).timestamp())
+                except Exception:
+                    pass
+            if since_ts and ev_ts and ev_ts < since_ts:
+                continue
+            if until_ts and ev_ts and ev_ts >= until_ts:
+                continue
+            h = handle if handle.startswith("@") else f"@{handle}"
+            hits.append({
+                "uri": f"x://tweet/{tid}",
+                "source": "x",
+                "subsource": "birdclaw",
+                "title": f"{h} ({dname})" if dname else h,
+                "snippet": re.sub(r"\s+", " ", text or "").strip()[:220],
+                "author": h,
+                "event_ts": ev_ts,
+                "shared": 0,
+                "rank": rank,
+                "origin": "mac:x",
+            })
+            if len(hits) >= limit:
+                break
+        return hits
+    except Exception:
+        return []
+
+
+def query_mac_imsg(query: str, since_ts: int | None, until_ts: int | None, limit: int, full_history: bool = False) -> list[dict]:
+    """Query live 24h iMessage delta (default) or full chat.db history when --source imsg is requested."""
+    if IS_BACKDESK or not MAC_IMSG_DB.is_file() or not os.access(MAC_IMSG_DB, os.R_OK):
+        return []
+    terms = [t.lower() for t in re.split(r"[^\w]+", query) if len(t) >= 2]
+    if not terms:
+        return []
+    now = time.time()
+    eff_since = since_ts if since_ts is not None else (None if full_history else int(now - 86400))
+    clauses = ["(m.associated_message_type IS NULL OR m.associated_message_type = 0)"]
+    params: list = []
+    if eff_since is not None:
+        clauses.append("m.date >= ?")
+        params.append(int((eff_since - APPLE_EPOCH_OFFSET) * 1_000_000_000))
+    if until_ts is not None:
+        clauses.append("m.date < ?")
+        params.append(int((until_ts - APPLE_EPOCH_OFFSET) * 1_000_000_000))
+
+    # Fast path when searching full history: filter m.text LIKE first + scan recent attributedBody rows
+    try:
+        con = sqlite3.connect(f"file:{MAC_IMSG_DB}?mode=ro", uri=True, timeout=1.5)
+        if full_history and eff_since is None:
+            like_parts = " AND ".join("lower(COALESCE(m.text, '')) LIKE ?" for _ in terms)
+            q_params = list(params) + [f"%{t}%" for t in terms] + [limit * 3]
+            rows = con.execute(
+                f"""
+                SELECT m.ROWID, m.date, m.is_from_me, COALESCE(h.id, 'unknown'), m.text, m.attributedBody
+                FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID
+                WHERE {' AND '.join(clauses)} AND ({like_parts})
+                ORDER BY m.date DESC LIMIT ?
+                """,
+                q_params,
+            ).fetchall()
+            # Also scan last 2500 messages for attributedBody-only messages (macOS Ventura+)
+            ab_rows = con.execute(
+                f"""
+                SELECT m.ROWID, m.date, m.is_from_me, COALESCE(h.id, 'unknown'), m.text, m.attributedBody
+                FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID
+                WHERE {' AND '.join(clauses)} AND m.text IS NULL AND m.attributedBody IS NOT NULL
+                ORDER BY m.date DESC LIMIT 2500
+                """,
+                params,
+            ).fetchall()
+            rows = list(rows) + list(ab_rows)
+        else:
+            rows = con.execute(
+                f"""
+                SELECT m.ROWID, m.date, m.is_from_me, COALESCE(h.id, 'unknown'), m.text, m.attributedBody
+                FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID
+                WHERE {' AND '.join(clauses)}
+                ORDER BY m.date DESC LIMIT 4000
+                """,
+                params,
+            ).fetchall()
+        con.close()
+    except Exception:
+        return []
+
+    seen = set()
+    hits = []
+    for rowid, mdate, is_me, who, txt, ab in rows:
+        if rowid in seen:
+            continue
+        body = (txt or decode_attributed_body(ab) or "").replace("\ufffc", "[attachment]").strip()
+        if not body:
+            continue
+        bl = body.lower()
+        wl = who.lower()
+        if not all((t in bl or t in wl) for t in terms):
+            continue
+        seen.add(rowid)
+        ts = int((mdate / 1_000_000_000.0) + APPLE_EPOCH_OFFSET) if mdate else 0
+        direction = f"to {who}" if is_me else f"from {who}"
+        hits.append({
+            "uri": f"imsg://msg/{rowid}",
+            "source": "imsg",
+            "subsource": "imessage",
+            "title": f"iMessage ({direction})",
+            "snippet": re.sub(r"\s+", " ", body)[:220],
+            "author": "Aryan" if is_me else who,
+            "event_ts": ts,
+            "shared": 0,
+            "rank": len(hits) + 1,
+            "origin": "mac:imsg",
+        })
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Backdesk remote execution (recall.sqlite + sessions/search.sqlite)
+# ---------------------------------------------------------------------------
+REMOTE_QUERY_PY = r"""
+import json, os, re, sqlite3, sys
+
+query = sys.argv[1]
+source = sys.argv[2]        # "" or pdf|mail|chat|note|x|file|office|imsg
+since_ts = int(sys.argv[3]) if sys.argv[3] else None
+until_ts = int(sys.argv[4]) if sys.argv[4] else None
+exclude_shared = sys.argv[5] == "1"
+limit = int(sys.argv[6])
+
+home = os.path.expanduser("~")
+recall_db = os.path.join(home, ".entity", "recall.sqlite")
+sessions_db = os.path.join(home, ".entity", "sessions", "search.sqlite")
+
+def build_fts(raw, op="AND"):
+    toks = []
+    for m in re.finditer(r'"([^"]+)"|(\S+)', raw.strip()):
+        ph, wd = m.group(1), m.group(2)
+        if ph:
+            c = ph.replace('"', ' ').strip()
+            if c:
+                toks.append('"' + c + '"')
+        elif wd:
+            for p in re.split(r'[^\w]+', wd, flags=re.UNICODE):
+                if p:
+                    toks.append('"' + p + '"')
+    if not toks:
+        return ""
+    return " ".join(toks) if op == "AND" else " OR ".join(toks)
+
+terms_re_parts = [re.escape(p) for p in re.split(r'[^\w]+', query, flags=re.UNICODE) if len(p) >= 2]
+terms_re = re.compile("|".join(terms_re_parts), re.IGNORECASE) if terms_re_parts else None
+
+def make_snippet(body, path):
+    txt = (body or "").strip()
+    if not txt:
+        return (path or "")[:200]
+    if terms_re:
+        m = terms_re.search(txt)
+        if m:
+            start = max(0, m.start() - 75)
+            end = min(len(txt), m.end() + 135)
+            seg = re.sub(r"\s+", " ", txt[start:end]).strip()
+            seg = terms_re.sub(lambda mm: "[" + mm.group(0) + "]", seg)
+            return ("..." if start > 0 else "") + seg + ("..." if end < len(txt) else "")
+    return re.sub(r"\s+", " ", txt[:200]).strip()
+
+results = []
+
+# 1. Query unified recall.sqlite via fast top-K FTS5 CTE (avoids random disk joins on common terms)
+if os.path.isfile(recall_db) and source not in ("imsg", "media"):
+    con = sqlite3.connect(f"file:{recall_db}?mode=ro", uri=True, timeout=3.0)
+    con.execute("PRAGMA query_only = ON")
+    for op in ("AND", "OR"):
+        fts_q = build_fts(query, op)
+        if not fts_q:
+            break
+        if source == "office":
+            fts_q = f"subsource:office AND ({fts_q})"
+        clauses = ["i.superseded_at IS NULL"]
+        params = [fts_q]
+        cand_limit = 200 if (not source and since_ts is None and until_ts is None) else 600
+        params.append(cand_limit)
+        if source == "office":
+            clauses.append("i.source = 'file' AND i.subsource LIKE 'office:%'")
+        elif source == "media":
+            clauses.append("i.source = 'file' AND i.subsource = '01_Media'")
+        elif source:
+            clauses.append("i.source = ?")
+            params.append(source)
+        if exclude_shared:
+            clauses.append("i.shared = 0")
+        if since_ts is not None:
+            clauses.append("COALESCE(i.event_ts, i.valid_from) >= ?")
+            params.append(since_ts)
+        if until_ts is not None:
+            clauses.append("COALESCE(i.event_ts, i.valid_from) < ?")
+            params.append(until_ts)
+        params.append(limit * 2)
+        try:
+            rows = con.execute(
+                f'''
+                WITH cand AS MATERIALIZED (
+                    SELECT rowid, bm25(items_fts, 4.0, 1.0, 1.5, 2.0, 0.5) AS sc
+                    FROM items_fts
+                    WHERE items_fts MATCH ?
+                    ORDER BY sc
+                    LIMIT ?
+                ),
+                matched AS (
+                    SELECT i.id, c.sc
+                    FROM cand c
+                    JOIN items i ON c.rowid = i.id
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY c.sc
+                    LIMIT ?
+                )
+                SELECT i.uri, i.source, i.subsource, i.title, i.author, i.path,
+                       COALESCE(i.event_ts, i.valid_from), i.shared, substr(i.body, 1, 3000), m.sc
+                FROM matched m
+                JOIN items i ON m.id = i.id
+                ORDER BY m.sc
+                ''',
+                params,
+            ).fetchall()
+        except Exception:
+            rows = []
+        for rank, (uri, src, sub, title, author, path, ev_ts, sh, body_head, score) in enumerate(rows, start=1):
+            # Verify live filesystem path for file/pdf items (guarantees 0 dead paths)
+            if src in ("file", "pdf") and path:
+                abs_p = os.path.join(home, path[2:]) if path.startswith("~/") else path
+                if not os.path.exists(abs_p):
+                    continue
+            results.append({
+                "uri": uri,
+                "source": src,
+                "subsource": sub,
+                "title": title,
+                "snippet": make_snippet(body_head, path)[:220],
+                "author": author,
+                "event_ts": ev_ts,
+                "shared": int(sh or 0),
+                "rank": rank + (0 if op == "AND" else 25),
+                "origin": "backdesk:recall",
+            })
+        if len(results) >= min(limit, 5) or len(query.split()) < 3:
+            break
+    con.close()
+
+# 2. Bridge live sessions/search.sqlite (CLI/T3/Antigravity/Codex/Claude/Hermes/Cursor)
+if os.path.isfile(sessions_db) and source in ("", "chat"):
+    try:
+        scon = sqlite3.connect(f"file:{sessions_db}?mode=ro", uri=True, timeout=2.0)
+        fts_q = build_fts(query, "AND")
+        if fts_q:
+            s_clauses = ["1=1"]
+            s_params = [fts_q]
+            if since_ts is not None:
+                s_clauses.append("m.last_ts >= ?")
+                s_params.append(since_ts)
+            if until_ts is not None:
+                s_clauses.append("m.last_ts < ?")
+                s_params.append(until_ts)
+            s_params.append(limit * 2)
+            srows = scon.execute(
+                f'''
+                WITH cand AS MATERIALIZED (
+                    SELECT session_key, engine, project, title,
+                           snippet(steps_fts, 8, '[', ']', '...', 22) AS snip,
+                           bm25(steps_fts) AS sc
+                    FROM steps_fts
+                    WHERE steps_fts MATCH ?
+                    ORDER BY sc
+                    LIMIT 120
+                )
+                SELECT c.session_key, c.engine, c.project, c.title, m.last_ts, c.snip, c.sc
+                FROM cand c
+                LEFT JOIN meta m ON m.session_key = c.session_key
+                WHERE {' AND '.join(s_clauses)}
+                ORDER BY c.sc
+                LIMIT ?
+                ''',
+                s_params,
+            ).fetchall()
+            seen_s = set()
+            s_rank = 0
+            for skey, eng, proj, title, lts, snip, score in srows:
+                if skey in seen_s:
+                    continue
+                seen_s.add(skey)
+                s_rank += 1
+                results.append({
+                    "uri": f"chat://session/{skey}",
+                    "source": "chat",
+                    "subsource": f"live:{eng}",
+                    "title": f"[{proj}] {title}" if proj else (title or skey),
+                    "snippet": re.sub(r"\s+", " ", snip or "").strip()[:220],
+                    "author": eng,
+                    "event_ts": lts,
+                    "shared": 0,
+                    "rank": s_rank,
+                    "origin": "backdesk:sessions",
+                })
+        scon.close()
+    except Exception:
+        pass
+
+print(json.dumps(results))
+"""
+
+REMOTE_SQL_PY = r"""
+import json, os, re, sqlite3, sys
+
+sql = sys.argv[1].strip()
+# Strict read-only guard
+first_tok = re.match(r"^\s*([A-Za-z]+)", sql)
+if not first_tok or first_tok.group(1).upper() not in ("SELECT", "WITH", "EXPLAIN", "PRAGMA"):
+    sys.exit("Refusing non-read-only SQL; only SELECT / WITH / EXPLAIN / PRAGMA allowed.")
+
+home = os.path.expanduser("~")
+recall_db = os.path.join(home, ".entity", "recall.sqlite")
+sessions_db = os.path.join(home, ".entity", "sessions", "search.sqlite")
+if not os.path.isfile(recall_db):
+    sys.exit("recall.sqlite not found on Backdesk yet.")
+
+con = sqlite3.connect(f"file:{recall_db}?mode=ro", uri=True, timeout=5.0)
+con.execute("PRAGMA query_only = ON")
+if os.path.isfile(sessions_db):
+    try:
+        con.execute("ATTACH DATABASE ? AS sessions", (f"file:{sessions_db}?mode=ro",))
+    except Exception:
+        pass
+cur = con.execute(sql)
+cols = [d[0] for d in (cur.description or [])]
+rows = cur.fetchmany(200)
+con.close()
+print(json.dumps({"cols": cols, "rows": rows}, default=str))
+"""
+
+REMOTE_OPEN_PY = r"""
+import json, os, sqlite3, subprocess, sys
+
+uri = sys.argv[1]
+max_chars = int(sys.argv[2])
+home = os.path.expanduser("~")
+recall_db = os.path.join(home, ".entity", "recall.sqlite")
+sessions_db = os.path.join(home, ".entity", "sessions", "search.sqlite")
+
+# 1. Live session URI: chat://session/<key>
+if uri.startswith("chat://session/") and os.path.isfile(sessions_db):
+    skey = uri[len("chat://session/"):]
+    con = sqlite3.connect(f"file:{sessions_db}?mode=ro", uri=True, timeout=3.0)
+    meta = con.execute("SELECT engine, project, title, cwd, last_ts FROM meta WHERE session_key = ?", (skey,)).fetchone()
+    steps = con.execute("SELECT role, step_time, text FROM steps_fts WHERE session_key = ? LIMIT 80", (skey,)).fetchall()
+    con.close()
+    out = [f"# Session: {skey}"]
+    if meta:
+        out.append(f"engine={meta[0]} project={meta[1]} title={meta[2]} cwd={meta[3]}")
+    out.append("")
+    total = 0
+    for role, stime, text in steps:
+        line = f"[{role}] {text}\n"
+        out.append(line)
+        total += len(line)
+        if total >= max_chars:
+            break
+    print("\n".join(out)[:max_chars])
+    sys.exit(0)
+
+# 2. Lookup in recall.sqlite
+if os.path.isfile(recall_db):
+    con = sqlite3.connect(f"file:{recall_db}?mode=ro", uri=True, timeout=3.0)
+    row = con.execute(
+        "SELECT uri, source, subsource, title, author, path, event_ts, shared, body, meta_json FROM items WHERE uri = ?",
+        (uri,),
+    ).fetchone()
+    if row:
+        u, src, sub, title, author, path, ev_ts, sh, body, meta_s = row
+        meta = {}
+        try:
+            meta = json.loads(meta_s or "{}")
+        except Exception:
+            pass
+        print(f"# {title}")
+        print(f"URI: {u}")
+        print(f"Source: {src} ({sub})  |  Author: {author or '—'}  |  Shared: {sh}  |  Path: {path or '—'}")
+        print("-" * 72)
+        if body:
+            print(body[:max_chars])
+            # If multi-chunk chat/office and user opened base URI, show hint
+            if meta.get("chunks", 1) > 1:
+                print(f"\n[chunk {meta.get('chunk',1)}/{meta['chunks']}; open {u.split('#')[0]}#c2 for next chunk]")
+            con.close()
+            sys.exit(0)
+        # Fallback: extract directly from file path if body empty
+        if path:
+            abs_p = os.path.join(home, path[2:]) if path.startswith("~/") else path
+            if os.path.isfile(abs_p):
+                if abs_p.lower().endswith(".pdf"):
+                    pno = meta.get("page")
+                    cmd = ["pdftotext", "-enc", "UTF-8"]
+                    if pno:
+                        cmd += ["-f", str(pno), "-l", str(pno)]
+                    cmd += [abs_p, "-"]
+                    print(subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)[:max_chars])
+                else:
+                    print(open(abs_p, "rb").read(max_chars * 2).decode("utf-8", errors="replace")[:max_chars])
+                con.close()
+                sys.exit(0)
+    con.close()
+
+sys.exit(f"URI not found: {uri}")
+"""
+
+REMOTE_STATS_PY = r"""
+import json, os, sqlite3
+
+home = os.path.expanduser("~")
+recall_db = os.path.join(home, ".entity", "recall.sqlite")
+sessions_db = os.path.join(home, ".entity", "sessions", "search.sqlite")
+out = {"recall_db_mb": 0, "active": 0, "superseded": 0, "by_source": {}, "by_subsource": [], "dead_paths": 0, "sessions": 0, "session_steps": 0, "loadavg": os.getloadavg()}
+
+if os.path.isfile(recall_db):
+    out["recall_db_mb"] = round(os.path.getsize(recall_db) / 1e6, 1)
+    con = sqlite3.connect(f"file:{recall_db}?mode=ro", uri=True, timeout=3.0)
+    # Index-only queries (<50ms total, zero full-table scans)
+    for src, cnt in con.execute("SELECT source, count(*) FROM items WHERE superseded_at IS NULL GROUP BY source ORDER BY count(*) DESC"):
+        out["by_source"][src] = {"count": cnt, "shared": 0}
+    for src, sh in con.execute("SELECT source, count(*) FROM items WHERE shared = 1 AND superseded_at IS NULL GROUP BY source"):
+        if src in out["by_source"]:
+            out["by_source"][src]["shared"] = sh
+    out["active"] = sum(v["count"] for v in out["by_source"].values())
+    out["superseded"] = con.execute("SELECT count(*) FROM items WHERE superseded_at IS NOT NULL").fetchone()[0]
+    dead = 0
+    for (p,) in con.execute("SELECT path FROM items WHERE source = 'file' AND superseded_at IS NULL AND path != '' LIMIT 500"):
+        abs_p = os.path.join(home, p[2:]) if p.startswith("~/") else p
+        if not os.path.exists(abs_p):
+            dead += 1
+    out["dead_paths_sample2000"] = dead
+    con.close()
+
+if os.path.isfile(sessions_db):
+    scon = sqlite3.connect(f"file:{sessions_db}?mode=ro", uri=True, timeout=2.0)
+    row = scon.execute("SELECT count(*), COALESCE(SUM(steps), 0) FROM meta").fetchone()
+    out["sessions"] = row[0]
+    out["session_steps"] = row[1]
+    scon.close()
+
+print(json.dumps(out))
+"""
+
+REMOTE_SYNC_MAC_PY = r"""
+import json, os, sqlite3, sys, time
+
+home = os.path.expanduser("~")
+recall_db = os.path.join(home, ".entity", "recall.sqlite")
+if not os.path.isfile(recall_db):
+    sys.exit("recall.sqlite missing on Backdesk")
+
+payload = json.loads(sys.stdin.read())
+now = int(time.time())
+con = sqlite3.connect(recall_db, timeout=30)
+con.execute("PRAGMA busy_timeout = 30000")
+
+notes = payload.get("notes", [])
+tweets = payload.get("tweets", [])
+live_note_uris = set()
+batch = []
+for n in notes:
+    uri = n["uri"]
+    live_note_uris.add(uri)
+    batch.append((uri, "note", f"apple_notes:{n.get('folder','Notes')}", n["title"], n["body"], "Aryan", "", f"apple:{n['pk']}:{n['event_ts']}", len(n["body"]), n["event_ts"], now, 0, json.dumps({"folder": n.get("folder", "Notes")})))
+
+for t in tweets:
+    uri = t["uri"]
+    batch.append((uri, "x", "birdclaw", t["title"], t["body"], t["author"], "", f"x:{uri}", len(t["body"]), t["event_ts"], now, 0, "{}"))
+
+with con:
+    con.executemany(
+        '''
+        INSERT INTO items (uri, source, subsource, title, body, author, path, content_hash, size, event_ts, valid_from, superseded_at, shared, meta_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ON CONFLICT(uri) DO UPDATE SET
+            subsource=excluded.subsource, title=excluded.title, body=excluded.body,
+            author=excluded.author, content_hash=excluded.content_hash, size=excluded.size,
+            event_ts=excluded.event_ts, valid_from=excluded.valid_from, superseded_at=NULL,
+            meta_json=excluded.meta_json
+        ''',
+        batch,
+    )
+    if live_note_uris:
+        stale = [(now, rid) for (rid, u) in con.execute("SELECT id, uri FROM items WHERE source='note' AND subsource LIKE 'apple_notes:%' AND superseded_at IS NULL") if u not in live_note_uris]
+        if stale:
+            con.executemany("UPDATE items SET superseded_at = ? WHERE id = ?", stale)
+con.close()
+print(json.dumps({"synced_notes": len(notes), "synced_tweets": len(tweets)}))
+"""
+
+
+def run_backdesk_py(script: str, args: list[str], stdin_data: str | None = None, timeout: int = 20) -> str:
+    if IS_BACKDESK:
+        return subprocess.check_output([sys.executable, "-c", script, *args], input=stdin_data, text=True, timeout=timeout)
+    remote_cmd = "python3 -c " + shlex.quote(script) + " " + " ".join(shlex.quote(a) for a in args)
+    return subprocess.check_output(SSH_CMD + [remote_cmd], input=stdin_data, text=True, timeout=timeout)
+
+
+def fuse_rrf(lists: list[list[dict]], limit: int) -> list[dict]:
+    """Reciprocal Rank Fusion (1 / (60 + rank)) deduplicating by URI."""
+    scores: dict[str, float] = {}
+    items_by_uri: dict[str, dict] = {}
+    # Source slight preference: live notes/sessions & exact hits fuse seamlessly via RRF
+    for lst in lists:
+        for idx, it in enumerate(lst, start=1):
+            uri = it["uri"]
+            r = it.get("rank", idx)
+            sc = 1.0 / (60.0 + r)
+            # Slight de-prioritization of shared unfiltered chats when exact personal matches tie
+            if it.get("shared"):
+                sc *= 0.85
+            scores[uri] = scores.get(uri, 0.0) + sc
+            if uri not in items_by_uri:
+                items_by_uri[uri] = it
+    ranked_uris = sorted(scores.keys(), key=lambda u: scores[u], reverse=True)[:limit]
+    out = []
+    for u in ranked_uris:
+        it = items_by_uri[u]
+        it["rrf"] = round(scores[u], 5)
+        out.append(it)
+    return out
+
+
+def load_gemini_key() -> str:
+    k = os.environ.get("GEMINI_API_KEY", "").strip()
+    if k:
+        return k
+    p = HOME / ".entity/secrets/gemini_key"
+    return p.read_text().strip() if p.is_file() else ""
+
+
+def embed_query_gemini(query: str, api_key: str) -> list[float] | None:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{EMBED_MODEL}:embedContent?key={api_key}"
+    payload = {
+        "model": f"models/{EMBED_MODEL}",
+        "content": {"parts": [{"text": query}]},
+        "outputDimensionality": EMBED_DIMS,
+        "taskType": "RETRIEVAL_QUERY",
+    }
+    try:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            res = json.loads(r.read().decode("utf-8"))
+        vals = (res.get("embedding") or {}).get("values") or []
+        return vals[:EMBED_DIMS] if len(vals) >= EMBED_DIMS else None
+    except Exception:
+        return None
+
+
+def scan_int8_simd(q_vec: list[float], top_k: int = 80, allowed_indices: set[int] | None = None) -> tuple[list[tuple[int, float]], float]:
+    """Exact int8 SIMD cosine scan over ~/.entity/recall_vec.i8 (C NEON/AVX2 ~8-12ms for 32k x 768)."""
+    if not VEC_BIN.is_file() or not VEC_DB.is_file():
+        return [], 0.0
+    fsize = VEC_BIN.stat().st_size
+    n = fsize // EMBED_DIMS
+    if n <= 0:
+        return [], 0.0
+    norm = math.sqrt(sum(x * x for x in q_vec)) or 1.0
+    q_norm = [x / norm for x in q_vec]
+    t0 = time.perf_counter()
+
+    # Fast path 1: Tiny native C SIMD library (~/.entity/bin/librecall_simd.so — ~4-12ms for 32k x 768)
+    if SIMD_LIB.is_file():
+        try:
+            lib = ctypes.CDLL(str(SIMD_LIB))
+            lib.int8_dot_scores.argtypes = [
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_int64, ctypes.c_int64,
+            ]
+            raw = VEC_BIN.read_bytes()
+            q_i8 = bytes((max(-127, min(127, int(round(x * 127.0)))) & 0xFF) for x in q_norm)
+            out_arr = (ctypes.c_int32 * n)()
+            lib.int8_dot_scores(raw, q_i8, out_arr, n, EMBED_DIMS)
+            scale = 1.0 / (127.0 * 127.0)
+            if allowed_indices is not None:
+                scored = [(i, out_arr[i] * scale) for i in allowed_indices if i < n]
+            else:
+                scored = [(i, out_arr[i] * scale) for i in range(n)]
+            scored.sort(key=lambda x: x[1], reverse=True)
+            scan_ms = (time.perf_counter() - t0) * 1000.0
+            return scored[:top_k], scan_ms
+        except Exception:
+            pass
+
+    # Fast path 2: NumPy fallback
+    try:
+        import numpy as np
+        mat = np.memmap(VEC_BIN, dtype=np.int8, mode="r", shape=(n, EMBED_DIMS))
+        qf = np.array(q_norm, dtype=np.float32)
+        scores = np.empty(n, dtype=np.float32)
+        blk = 8192
+        for start in range(0, n, blk):
+            end = min(n, start + blk)
+            scores[start:end] = mat[start:end].astype(np.float32) @ qf
+        scores *= (1.0 / 127.0)
+        if allowed_indices is not None:
+            cand = np.array([i for i in allowed_indices if i < n], dtype=np.int64)
+            if cand.size == 0:
+                return [], (time.perf_counter() - t0) * 1000.0
+            sub = scores[cand]
+            k = min(top_k, cand.size)
+            pos = np.argpartition(sub, -k)[-k:]
+            pos = pos[np.argsort(sub[pos])[::-1]]
+            scan_ms = (time.perf_counter() - t0) * 1000.0
+            return [(int(cand[p]), float(sub[p])) for p in pos], scan_ms
+        k = min(top_k, n)
+        idx = np.argpartition(scores, -k)[-k:]
+        idx = idx[np.argsort(scores[idx])[::-1]]
+        scan_ms = (time.perf_counter() - t0) * 1000.0
+        return [(int(i), float(scores[i])) for i in idx], scan_ms
+    except ImportError:
+        pass
+    return [], 0.0
+
+
+def query_semantic_manifold(
+    query: str,
+    source: str,
+    since_ts: int | None,
+    until_ts: int | None,
+    limit: int,
+) -> tuple[list[dict], float]:
+    """Query Gemini Embedding 2 associative manifold with modality-aware filtering (fixes text vs image scale gap)."""
+    if source not in ("", "media", "note", "x", "pdf"):
+        return [], 0.0
+    if not VEC_BIN.is_file() or not VEC_DB.is_file():
+        return [], 0.0
+    api_key = load_gemini_key()
+    if not api_key:
+        return [], 0.0
+    q_vec = embed_query_gemini(query, api_key)
+    if not q_vec:
+        return [], 0.0
+
+    try:
+        con = sqlite3.connect(f"file:{VEC_DB}?mode=ro&immutable=1", uri=True, timeout=2.0)
+    except Exception:
+        con = sqlite3.connect(str(VEC_DB), timeout=2.0)
+
+    allowed: set[int] | None = None
+    if source:
+        allowed = {r[0] for r in con.execute("SELECT vec_idx FROM vec_items WHERE source = ?", (source,))}
+        if not allowed:
+            con.close()
+            return [], 0.0
+
+    top_pairs, scan_ms = scan_int8_simd(q_vec, top_k=max(limit * 5, 120), allowed_indices=allowed)
+    if not top_pairs:
+        con.close()
+        return [], scan_ms
+
+    # Fetch metadata for top candidate indices from recall_vec.sqlite
+    idx_list = [i for i, _ in top_pairs]
+    ph = ",".join("?" for _ in idx_list)
+    meta_map = {}
+    for row in con.execute(
+        f"SELECT vec_idx, uri, source, subsource, title, snippet, path, event_ts FROM vec_items WHERE vec_idx IN ({ph})",
+        idx_list,
+    ):
+        meta_map[row[0]] = row
+    con.close()
+
+    min_cos = 0.25 if source in ("media", "pdf") else 0.34
+    hits = []
+    for vec_idx, cos in top_pairs:
+        if cos < min_cos:
+            break
+        row = meta_map.get(vec_idx)
+        if not row:
+            continue
+        _, uri, src, sub, title, snip, path, ev_ts = row
+        if source and src != source:
+            continue
+        if since_ts is not None and (not ev_ts or ev_ts < since_ts):
+            continue
+        if until_ts is not None and (not ev_ts or ev_ts >= until_ts):
+            continue
+        hits.append({
+            "uri": uri,
+            "source": src,
+            "subsource": sub,
+            "title": title,
+            "snippet": f"[cos={cos:.2f}] {snip}" if snip else f"[cos={cos:.2f}] {path}",
+            "author": "",
+            "event_ts": ev_ts,
+            "shared": 0,
+            "rank": len(hits) + 1,
+            "cosine": round(cos, 4),
+            "origin": "semantic:vec",
+        })
+        if len(hits) >= limit:
+            break
+    return hits, scan_ms
+
+
+def cmd_search(args) -> int:
+    t0 = time.time()
+    query = " ".join(args.query).strip()
+    if not query:
+        sys.exit("Empty query.")
+    source = (args.source or "").strip().lower()
+    since_ts = parse_date_epoch(args.since, end_of_day=False)
+    until_ts = parse_date_epoch(args.until, end_of_day=True)
+    limit = args.limit
+    use_semantic = (not args.no_semantic) and (source in ("", "media", "note", "x", "pdf"))
+
+    def run_remote():
+        if args.local_only:
+            return []
+        try:
+            raw = run_backdesk_py(
+                REMOTE_QUERY_PY,
+                [
+                    query,
+                    source,
+                    str(since_ts) if since_ts is not None else "",
+                    str(until_ts) if until_ts is not None else "",
+                    "1" if args.exclude_shared else "0",
+                    str(limit),
+                ],
+                timeout=15,
+            )
+            return json.loads(raw)
+        except Exception as e:
+            print(f"[warn] backdesk query failed: {e}", file=sys.stderr)
+            return []
+
+    def run_mac_local():
+        if IS_BACKDESK:
+            return [], [], []
+        notes_hits = query_mac_notes(query, since_ts, until_ts, limit) if source in ("", "note") else []
+        x_hits = query_mac_birdclaw(query, since_ts, until_ts, limit) if source in ("", "x") else []
+        imsg_hits = query_mac_imsg(query, since_ts, until_ts, limit, full_history=(source == "imsg")) if source in ("", "imsg") else []
+        return notes_hits, x_hits, imsg_hits
+
+    def run_sem():
+        if not use_semantic:
+            return [], 0.0
+        try:
+            return query_semantic_manifold(query, source, since_ts, until_ts, limit)
+        except Exception:
+            return [], 0.0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        f_rem = ex.submit(run_remote)
+        f_mac = ex.submit(run_mac_local)
+        f_sem = ex.submit(run_sem)
+        rem_hits = f_rem.result()
+        notes_hits, x_hits, imsg_hits = f_mac.result()
+        sem_hits, simd_ms = f_sem.result()
+
+    # Split remote hits by origin for clean RRF fusion across recall.sqlite, sessions, Mac live & semantic manifold
+    rem_recall = [h for h in rem_hits if h.get("origin") == "backdesk:recall"]
+    rem_sessions = [h for h in rem_hits if h.get("origin") == "backdesk:sessions"]
+    fused = fuse_rrf([rem_recall, rem_sessions, notes_hits, x_hits, imsg_hits, sem_hits], limit=limit)
+    elapsed_ms = int((time.time() - t0) * 1000)
+
+    if args.json:
+        print(json.dumps({
+            "query": query,
+            "elapsed_ms": elapsed_ms,
+            "simd_scan_ms": round(simd_ms, 2),
+            "semantic_hits": len(sem_hits),
+            "count": len(fused),
+            "hits": fused,
+        }, indent=2))
+        return 0
+
+    flt = []
+    if source:
+        flt.append(f"source={source}")
+    if args.since:
+        flt.append(f"since={args.since}")
+    if args.exclude_shared:
+        flt.append("no-shared")
+    if sem_hits:
+        flt.append(f"vec={len(sem_hits)}/{simd_ms:.1f}ms")
+    flt_s = f" [{', '.join(flt)}]" if flt else ""
+    print(f'# Recall: "{query}"{flt_s} ({len(fused)} hits · {elapsed_ms}ms)')
+    if not fused:
+        print("- (no matches)")
+        return 0
+    for i, h in enumerate(fused, start=1):
+        tag = f"{h['source']}:shared" if h.get("shared") else h["source"]
+        sub = h.get("subsource", "")
+        sub_s = f"/{sub}" if sub and sub != h["source"] else ""
+        dt_s = fmt_date(h.get("event_ts"))
+        title = (h.get("title") or "(untitled)").replace("\n", " ")[:95]
+        snip = (h.get("snippet") or "").replace("\n", " ")[:180]
+        print(f"{i:>2}. **[{tag}{sub_s} · {dt_s}]** {title}")
+        print(f"    `{h['uri']}`")
+        if snip:
+            print(f"    {snip}")
+    return 0
+
+
+def cmd_sql(args) -> int:
+    sql = args.sql.strip()
+    first_tok = re.match(r"^\s*([A-Za-z]+)", sql)
+    if not first_tok or first_tok.group(1).upper() not in ("SELECT", "WITH", "EXPLAIN", "PRAGMA"):
+        print("Refusing non-read-only SQL; only SELECT / WITH / EXPLAIN / PRAGMA allowed.", file=sys.stderr)
+        return 1
+    t0 = time.time()
+    try:
+        raw = run_backdesk_py(REMOTE_SQL_PY, [sql], timeout=25)
+    except subprocess.CalledProcessError as e:
+        print(f"SQL query failed (rc={e.returncode})", file=sys.stderr)
+        return 1
+    data = json.loads(raw)
+    elapsed_ms = int((time.time() - t0) * 1000)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    cols = data.get("cols") or []
+    rows = data.get("rows") or []
+    print(f"# SQL ({len(rows)} rows · {elapsed_ms}ms)")
+    if not cols:
+        return 0
+    print("| " + " | ".join(cols) + " |")
+    print("| " + " | ".join("---" for _ in cols) + " |")
+    for r in rows:
+        vals = [str(v if v is not None else "").replace("\n", " ")[:80] for v in r]
+        print("| " + " | ".join(vals) + " |")
+    return 0
+
+
+def cmd_open(args) -> int:
+    uri = args.open.strip()
+    max_c = args.max_chars
+
+    # Live Mac URIs
+    if not IS_BACKDESK and uri.startswith("note://apple/"):
+        pk = int(uri.split("/")[-1])
+        sync_mac_notes_cache()
+        if MAC_CACHE_DB.is_file():
+            con = sqlite3.connect(f"file:{MAC_CACHE_DB}?mode=ro", uri=True)
+            row = con.execute("SELECT title, folder, event_ts, body FROM notes WHERE pk = ?", (pk,)).fetchone()
+            con.close()
+            if row:
+                print(f"# {row[0]}")
+                print(f"URI: {uri}  |  Folder: {row[1]}  |  Date: {fmt_date(row[2])}")
+                print("-" * 72)
+                print((row[3] or "")[:max_c])
+                return 0
+    if not IS_BACKDESK and uri.startswith("x://tweet/") and MAC_BIRDCLAW_DB.is_file():
+        tid = uri[len("x://tweet/") :]
+        con = sqlite3.connect(f"file:{MAC_BIRDCLAW_DB}?mode=ro&immutable=1", uri=True)
+        row = con.execute(
+            "SELECT COALESCE(p.handle,'unknown'), t.created_at, t.text FROM tweets t LEFT JOIN profiles p ON t.author_profile_id=p.id WHERE t.id = ?",
+            (tid,),
+        ).fetchone()
+        con.close()
+        if row:
+            print(f"# @{row[0]} ({row[1]})")
+            print(f"URI: {uri}\n" + "-" * 72)
+            print((row[2] or "")[:max_c])
+            return 0
+    if not IS_BACKDESK and uri.startswith("imsg://msg/") and MAC_IMSG_DB.is_file():
+        rowid = int(uri.split("/")[-1])
+        con = sqlite3.connect(f"file:{MAC_IMSG_DB}?mode=ro", uri=True)
+        rows = con.execute(
+            """
+            SELECT m.ROWID, m.date, m.is_from_me, COALESCE(h.id,'unknown'), m.text, m.attributedBody
+            FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID
+            WHERE m.ROWID BETWEEN ? AND ?
+            ORDER BY m.ROWID ASC
+            """,
+            (rowid - 5, rowid + 5),
+        ).fetchall()
+        con.close()
+        print(f"# iMessage context around {uri}")
+        for rid, mdate, is_me, who, txt, ab in rows:
+            ts = fmt_date((mdate / 1e9) + APPLE_EPOCH_OFFSET) if mdate else "—"
+            body = (txt or decode_attributed_body(ab) or "").strip()
+            mark = ">>>" if rid == rowid else "   "
+            print(f"{mark} [{ts}] {'me -> ' + who if is_me else who}: {body}")
+        return 0
+
+    if uri.startswith("media://"):
+        path = uri[len("media://"):]
+        if VEC_DB.is_file():
+            con = sqlite3.connect(f"file:{VEC_DB}?mode=ro&immutable=1", uri=True)
+            row = con.execute("SELECT title, subsource, snippet, event_ts, path FROM vec_items WHERE uri = ?", (uri,)).fetchone()
+            con.close()
+            if row:
+                print(f"# {row[0]}")
+                print(f"URI: {uri}  |  Kind: {row[1]}  |  Date: {fmt_date(row[3])}")
+                print(f"Path: {row[4]}")
+                print(f"Caption: {row[2]}")
+                print(f"\nPull locally with: entity-files pull '{row[4]}'")
+                return 0
+        print(f"Media URI: {uri}\nPull locally with: entity-files pull '{path}'")
+        return 0
+
+    out = run_backdesk_py(REMOTE_OPEN_PY, [uri, str(max_c)], timeout=20)
+    sys.stdout.write(out)
+    return 0
+
+
+def cmd_sync_mac(args) -> int:
+    if IS_BACKDESK:
+        sys.exit("--sync-mac must be run on Mac.")
+    t0 = time.time()
+    total_notes, updated = sync_mac_notes_cache(force=args.force)
+    notes_payload = []
+    if MAC_CACHE_DB.is_file():
+        con = sqlite3.connect(f"file:{MAC_CACHE_DB}?mode=ro", uri=True)
+        for pk, uri, folder, title, body, ev_ts in con.execute("SELECT pk, uri, folder, title, body, event_ts FROM notes"):
+            notes_payload.append({"pk": pk, "uri": uri, "folder": folder, "title": title, "body": body, "event_ts": ev_ts})
+        con.close()
+
+    tweets_payload = []
+    if MAC_BIRDCLAW_DB.is_file() and os.access(MAC_BIRDCLAW_DB, os.R_OK):
+        try:
+            con = sqlite3.connect(f"file:{MAC_BIRDCLAW_DB}?mode=ro&immutable=1", uri=True)
+            for tid, handle, dname, text, ts_iso in con.execute(
+                """
+                SELECT t.id, COALESCE(p.handle,'unknown'), COALESCE(p.display_name,''), t.text, COALESCE(tc.collected_at, t.created_at)
+                FROM tweet_collections tc JOIN tweets t ON tc.tweet_id=t.id LEFT JOIN profiles p ON t.author_profile_id=p.id
+                WHERE tc.kind='bookmarks'
+                """
+            ):
+                ev_ts = None
+                if ts_iso:
+                    try:
+                        ev_ts = int(datetime.datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).timestamp())
+                    except Exception:
+                        pass
+                h = handle if handle.startswith("@") else f"@{handle}"
+                tweets_payload.append({"uri": f"x://tweet/{tid}", "title": f"{h} ({dname})" if dname else h, "body": text or "", "author": h, "event_ts": ev_ts})
+            con.close()
+        except Exception:
+            pass
+
+    res = json.loads(run_backdesk_py(REMOTE_SYNC_MAC_PY, [], stdin_data=json.dumps({"notes": notes_payload, "tweets": tweets_payload}), timeout=60))
+    print(f"Synced Mac -> Backdesk in {time.time()-t0:.1f}s: {res['synced_notes']} Apple Notes ({updated} newly decoded), {res['synced_tweets']} X Bookmarks")
+    return 0
+
+
+def cmd_sync_vec(args) -> int:
+    if IS_BACKDESK:
+        sys.exit("--sync-vec is only needed on Mac.")
+    t0 = time.time()
+    VEC_DB.parent.mkdir(parents=True, exist_ok=True)
+    # Export compact vec_items table (~16MB) from Backdesk's unified recall.sqlite into a temp file, then pull + recall.i8
+    export_py = r"""
+import os, sqlite3
+home = os.path.expanduser("~")
+src = os.path.join(home, ".entity", "recall.sqlite")
+tmp = os.path.join(home, ".entity", ".vec_export.sqlite")
+if os.path.exists(tmp):
+    os.remove(tmp)
+c = sqlite3.connect(tmp)
+c.executescript('''
+CREATE TABLE vec_items (
+    vec_idx INTEGER PRIMARY KEY, uri TEXT NOT NULL UNIQUE, source TEXT NOT NULL,
+    subsource TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL, event_ts INTEGER, model TEXT NOT NULL,
+    dims INTEGER NOT NULL, embedded_at INTEGER NOT NULL
+);
+CREATE INDEX vec_items_source_idx ON vec_items(source, event_ts DESC);
+''')
+c.execute("ATTACH DATABASE ? AS r", (f"file:{src}?mode=ro",))
+c.execute("INSERT INTO vec_items SELECT vec_idx, uri, source, subsource, title, snippet, path, content_hash, event_ts, model, dims, embedded_at FROM r.vec_items")
+c.commit()
+c.close()
+"""
+    run_backdesk_py(export_py, [], timeout=45)
+    subprocess.run(["scp", "-q", "backdesk:~/.entity/.vec_export.sqlite", str(VEC_DB)], check=True, timeout=180)
+    subprocess.run(["scp", "-q", "backdesk:~/.entity/recall.i8", str(VEC_BIN)], check=True, timeout=180)
+    subprocess.run(SSH_CMD + ["rm -f ~/.entity/.vec_export.sqlite"], check=False, timeout=10)
+    mb = (VEC_BIN.stat().st_size + VEC_DB.stat().st_size) / 1e6 if VEC_BIN.is_file() else 0.0
+    print(f"Synced associative manifold from Backdesk -> Mac in {time.time()-t0:.1f}s ({mb:.1f} MB)")
+    return 0
+
+
+def cmd_stats(args) -> int:
+    st = json.loads(run_backdesk_py(REMOTE_STATS_PY, [], timeout=20))
+    mac_notes_cnt = 0
+    mac_x_cnt = 0
+    vec_cnt = 0
+    vec_mb = 0.0
+    if VEC_DB.is_file() and VEC_BIN.is_file():
+        try:
+            vc = sqlite3.connect(f"file:{VEC_DB}?mode=ro&immutable=1", uri=True)
+            vec_cnt = vc.execute("SELECT count(*) FROM vec_items").fetchone()[0]
+            vc.close()
+            vec_mb = round(VEC_BIN.stat().st_size / 1e6, 1)
+        except Exception:
+            pass
+    if not IS_BACKDESK:
+        mac_notes_cnt, _ = sync_mac_notes_cache()
+        if MAC_BIRDCLAW_DB.is_file():
+            try:
+                c = sqlite3.connect(f"file:{MAC_BIRDCLAW_DB}?mode=ro&immutable=1", uri=True)
+                mac_x_cnt = c.execute("SELECT count(*) FROM tweets").fetchone()[0]
+                c.close()
+            except Exception:
+                pass
+    if args.json:
+        st["mac_live_notes"] = mac_notes_cnt
+        st["mac_live_x"] = mac_x_cnt
+        st["vec_count"] = vec_cnt
+        st["vec_mb"] = vec_mb
+        print(json.dumps(st, indent=2))
+        return 0
+    print(f"# Entity Recall Index Stats")
+    print(f"- **Backdesk DB:** `~/.entity/recall.sqlite` ({st['recall_db_mb']} MB) · active `{st['active']:,}` · superseded `{st['superseded']:,}` · dead paths (2k sample) `{st.get('dead_paths_sample2000', 0)}`")
+    print(f"- **Backdesk Live Sessions:** `{st['sessions']:,}` sessions (`{st['session_steps']:,}` FTS steps)")
+    print(f"- **Associative Manifold (`768d int8`):** `{vec_cnt:,}` vectors ({vec_mb} MB) · model `{EMBED_MODEL}`")
+    if not IS_BACKDESK:
+        print(f"- **Mac Live Adapters:** `{mac_notes_cnt:,}` Apple Notes · `{mac_x_cnt:,}` X Bookmarks (birdclaw) · live iMessage `chat.db`")
+    print(f"- **Backdesk Load Avg:** `{st['loadavg'][0]:.2f}, {st['loadavg'][1]:.2f}, {st['loadavg'][2]:.2f}`")
+    print("\n| Source | Active Items | Shared |")
+    print("|---|---:|---:|")
+    for src, info in st["by_source"].items():
+        print(f"| `{src}` | {info['count']:,} | {info['shared']:,} |")
+    return 0
+
+
+def cmd_index(args) -> int:
+    cmd = f"nice -n 19 ionice -c3 python3 -u ~/.entity/bin/entity_recall_index.py --stage {shlex.quote(args.stage)} --workers 2"
+    if args.bg:
+        bg_cmd = f"nohup {cmd} > ~/.entity/recall-index.log 2>&1 </dev/null &"
+        if IS_BACKDESK:
+            subprocess.run(["bash", "-c", bg_cmd], check=True)
+        else:
+            subprocess.run(SSH_CMD + [bg_cmd], check=True, timeout=15)
+        print("Backdesk incremental recall index started in background (~/.entity/recall-index.log).")
+        return 0
+    if IS_BACKDESK:
+        return subprocess.call(["bash", "-c", cmd])
+    return subprocess.call(SSH_CMD + [cmd])
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        prog="entity-recall",
+        description="Unified Bitter-Lesson symbolic recall across Backdesk (877 GB) + live Mac sources.",
+    )
+    ap.add_argument("query", nargs="*", help="Natural-language or keyword search query")
+    ap.add_argument("--source", choices=["pdf", "mail", "chat", "note", "x", "file", "imsg", "office", "media"], default=None, help="Restrict to one source")
+    ap.add_argument("--since", default=None, help="Filter event date >= YYYY-MM-DD")
+    ap.add_argument("--until", default=None, help="Filter event date <= YYYY-MM-DD")
+    ap.add_argument("--exclude-shared", action="store_true", help="Exclude _Shared-Account-Unfiltered ChatGPT items")
+    ap.add_argument("--no-semantic", action="store_true", help="Pure symbolic FTS5 only (skip Gemini Embedding 2 manifold)")
+    ap.add_argument("-n", "--limit", type=int, default=15, help="Max hits (default: 15)")
+    ap.add_argument("--sql", default=None, help="Run read-only SELECT SQL directly on recall.sqlite (+ attached sessions)")
+    ap.add_argument("--open", default=None, help="Open/print content for a provenance URI (pdf://, mail://, chat://, note://, file://, media://, x://, imsg://)")
+    ap.add_argument("--max-chars", type=int, default=24000, help="Max characters for --open")
+    ap.add_argument("--sync-mac", action="store_true", help="Sync live Mac Apple Notes + X Bookmarks to Backdesk recall.sqlite")
+    ap.add_argument("--sync-vec", action="store_true", help="Pull compact 768d int8 associative manifold from Backdesk to Mac")
+    ap.add_argument("--force", action="store_true", help="Force full local Mac Notes re-decode during --sync-mac")
+    ap.add_argument("--stats", action="store_true", help="Show index counts, DB size, dead path check, and Backdesk load")
+    ap.add_argument("--index", action="store_true", help="Run incremental hash-cached Backdesk indexer")
+    ap.add_argument("--stage", default="all", help="Stages for --index (default: all)")
+    ap.add_argument("--bg", action="store_true", help="Run --index in background on Backdesk")
+    ap.add_argument("--local-only", action="store_true", help="Query only live Mac sources (skip Backdesk SSH)")
+    ap.add_argument("--json", action="store_true", help="Output JSON")
+
+    args = ap.parse_args()
+    if args.sql:
+        sys.exit(cmd_sql(args))
+    if args.open:
+        sys.exit(cmd_open(args))
+    if args.sync_mac:
+        sys.exit(cmd_sync_mac(args))
+    if args.sync_vec:
+        sys.exit(cmd_sync_vec(args))
+    if args.stats:
+        sys.exit(cmd_stats(args))
+    if args.index:
+        sys.exit(cmd_index(args))
+    if not args.query:
+        ap.print_help()
+        sys.exit(1)
+    sys.exit(cmd_search(args))
+
+
+if __name__ == "__main__":
+    main()

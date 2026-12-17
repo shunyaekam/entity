@@ -613,16 +613,38 @@ def promote_model(cleaned: str) -> Path | None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(cleaned, encoding="utf-8")
 
-    # 3. On Backdesk, nudge Nextcloud so Mac FileProvider sees the updated MODEL.md immediately
-    if IS_BACKDESK and shutil.which("docker"):
-        try:
-            subprocess.run(
-                ["docker", "exec", "nextcloud_app", "occ", "files:scan", "--path=aryan/files/Documents/_state"],
-                capture_output=True,
-                timeout=15,
-            )
-        except Exception:
-            pass
+    # 3. On Backdesk, bump Nextcloud WebDAV ETag (or occ files:scan) so Mac FileProvider sees updated MODEL.md
+    if IS_BACKDESK:
+        nc_pass_file = ENTITY_DIR / "secrets/nextcloud_pass"
+        notified = False
+        if nc_pass_file.is_file() and shutil.which("curl"):
+            try:
+                nc_pass = nc_pass_file.read_text(encoding="utf-8").strip()
+                r = subprocess.run(
+                    [
+                        "curl",
+                        "-skf",
+                        "-u",
+                        f"aryan:{nc_pass}",
+                        "-T",
+                        str(target),
+                        "https://127.0.0.1:8444/remote.php/dav/files/aryan/Documents/_state/MODEL.md",
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                )
+                notified = r.returncode == 0
+            except Exception:
+                pass
+        if not notified and shutil.which("docker"):
+            try:
+                subprocess.run(
+                    ["docker", "exec", "nextcloud_app", "occ", "files:scan", "--path=aryan/files/Documents/_state"],
+                    capture_output=True,
+                    timeout=15,
+                )
+            except Exception:
+                pass
     return backup_path
 
 

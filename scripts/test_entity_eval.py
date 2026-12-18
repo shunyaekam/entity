@@ -271,9 +271,11 @@ class TestTier3AdoptionAudit(unittest.TestCase):
             self.assertEqual(by_tool["STATE.md"]["verdict"], "WATCH")
 
             # System prompt mentions, entity-project calls, and memory_check/memo.txt must NOT count!
-            for zero_tool in ("gwscli", "peekaboo", "agent-browser", "entity-day", "entity-files", "birdclaw", "imsg", "memo", "MODEL.md"):
+            for zero_tool in ("gwscli", "peekaboo", "agent-browser", "entity-day", "entity-files", "memo", "MODEL.md"):
                 self.assertEqual(by_tool[zero_tool]["calls_long"], 0, msg=f"false positive on {zero_tool}")
                 self.assertEqual(by_tool[zero_tool]["verdict"], "KILL CANDIDATE")
+            self.assertNotIn("birdclaw", by_tool)
+            self.assertNotIn("imsg", by_tool)
 
             fr_patterns = [f["pattern"] for f in res["top_friction"]]
             self.assertIn("Command exited with code != 0", fr_patterns)

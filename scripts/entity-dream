@@ -58,6 +58,17 @@ PROVENANCE_RE = re.compile(r"\[[^\]\n]+·\s*\d{4}-\d{2}-\d{2}[^\]\n]*\]")
 ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})(?:\s+(\d{1,2}):(\d{2}))?\b")
 TOP_ITEM_RE = re.compile(r"^(?:[-*]\s+|\d+\.\s+)")
 NONE_QUESTION_RE = re.compile(r"^(?:none\.?|\(none\)|no question\.?|n/?a|-)$", re.IGNORECASE)
+BANNED_META_FILLER_PATTERNS = (
+    ("the bundle", re.compile(r"\bthe bundle\b", re.IGNORECASE)),
+    ("the snapshot", re.compile(r"\bthe snapshot\b", re.IGNORECASE)),
+    ("no completion evidence", re.compile(r"\bno completion evidence\b", re.IGNORECASE)),
+    ("no clean checkpoint", re.compile(r"\bno clean checkpoint\b", re.IGNORECASE)),
+    ("completion state is", re.compile(r"\bcompletion state is\b", re.IGNORECASE)),
+    ("not supplied in", re.compile(r"\bnot supplied in\b", re.IGNORECASE)),
+)
+NONE_DEADLINE_RE = re.compile(r"^\s*[-*]\s*none\b|\bnone in the next 7 days\b", re.IGNORECASE | re.MULTILINE)
+CAL_SECTION_RE = re.compile(r"^##\s+upcoming calendar\b", re.IGNORECASE)
+CAL_SKIP_RE = re.compile(r"no upcoming events|cal-tcc-blocked|\bunavailable\b|\bcancell?ed\s*:", re.IGNORECASE)
 
 
 def state_dir() -> Path:
@@ -220,12 +231,52 @@ def compute_blocked_questions(
     return blocked
 
 
+def extract_upcoming_calendar_dates(
+    day_delta_text: str | None,
+    today: datetime.date,
+    now_dt: datetime.datetime | None = None,
+) -> list[str]:
+    """Return sorted upcoming calendar dates (YYYY-MM-DD >= today) from day-delta.md."""
+    if not day_delta_text:
+        return []
+    now_local = now_dt or datetime.datetime.now()
+    in_cal = False
+    found: list[str] = []
+    for line in day_delta_text.splitlines():
+        if line.startswith("## "):
+            in_cal = bool(CAL_SECTION_RE.match(line.strip()))
+            continue
+        if not in_cal:
+            continue
+        if not TOP_ITEM_RE.match(line):
+            continue
+        if CAL_SKIP_RE.search(line):
+            continue
+        m = ISO_DATE_RE.search(line)
+        if not m:
+            continue
+        d_str, hh_s, mm_s = m.group(1), m.group(2), m.group(3)
+        try:
+            d = datetime.date.fromisoformat(d_str)
+        except ValueError:
+            continue
+        if d < today:
+            continue
+        if d == today and hh_s is not None and mm_s is not None:
+            hh, mm = int(hh_s), int(mm_s)
+            if (hh, mm) != (0, 0) and (hh, mm) < (now_local.hour, now_local.minute):
+                continue
+        found.append(d_str)
+    return found
+
+
 def validate_candidate(
     text: str,
     today: datetime.date | None = None,
     log_entries: list[dict] | None = None,
     now_ts: float | None = None,
     now_dt: datetime.datetime | None = None,
+    day_delta_text: str | None = None,
 ) -> tuple[bool, list[str], dict]:
     """Hard deterministic promotion gate. Returns (ok, reasons, meta)."""
     now_local = now_dt or datetime.datetime.now()
@@ -281,6 +332,30 @@ def validate_candidate(
                     reasons.append(
                         f"expired past time in Hard Deadlines: {d_str} {hh:02d}:{mm:02d} < {now_local.strftime('%H:%M')}"
                     )
+
+        # Cross-check against day-delta.md upcoming calendar events
+        upcoming_cal = extract_upcoming_calendar_dates(day_delta_text, today=today, now_dt=now_local)
+        if upcoming_cal:
+            dl_items = extract_top_items(sections["deadlines"])
+            dated_items = 0
+            for item in dl_items:
+                for m in ISO_DATE_RE.finditer(item):
+                    try:
+                        if datetime.date.fromisoformat(m.group(1)) >= today:
+                            dated_items += 1
+                            break
+                    except ValueError:
+                        continue
+            if NONE_DEADLINE_RE.search(dl_text) or dated_items == 0:
+                sample = ", ".join(upcoming_cal[:3])
+                reasons.append(
+                    f"Hard Deadlines omits upcoming calendar event(s) from day-delta.md ({len(upcoming_cal)} upcoming, e.g. {sample})"
+                )
+
+    # Reject bureaucratic meta-filler complaining about the input snapshot/bundle
+    for label, pat in BANNED_META_FILLER_PATTERNS:
+        if pat.search(cleaned):
+            reasons.append(f"banned meta-filler phrase: {label!r}")
 
     # Anti-nag 48h TTL + dismissed question check
     question = extract_question_from_section(sections.get("question", []))
@@ -421,14 +496,15 @@ STRICT HARD RULES (a deterministic gate will REJECT output if any rule is violat
 1. Output ONLY raw Markdown (no code fences, no preamble, no commentary). Total length MUST be <= 115 lines (hard max 120).
 2. Use EXACTLY these 5 level-2 headings in order:
    - `## 1. Active Attractors (Emergent Eigenforms)` — 3 to 6 top-level bullets (`- **Name** ...`).
-   - `## 2. Hard Deadlines (Next 7 Days)` — ONLY upcoming items within {today.isoformat()} through {end_7d}. NEVER include any date before {today.isoformat()} OR any timed event from earlier today whose clock time has already passed (current local time is {now_str}; drop already-passed events like earlier today's TMA02). If none, write `- None in the next 7 days.`
-   - `## 3. Observed Cross-Source Tensions` — 1 to 4 bullets/numbered items observed across >=2 sources.
+   - `## 2. Hard Deadlines (Next 7 Days)` — Include EVERY real upcoming calendar event or deadline from INPUT 2 (`day-delta.md`) within {today.isoformat()} through {end_7d} (formatted `- **YYYY-MM-DD HH:MM** — Title [cal:... · YYYY-MM-DD]`). NEVER include any date before {today.isoformat()} OR any timed event from earlier today whose clock time has already passed (current local time is {now_str}; drop already-passed or canceled events). Only write `- None in the next 7 days.` if INPUT 2 has zero upcoming non-canceled events in that window.
+   - `## 3. Observed Cross-Source Tensions` — 1 to 4 bullets/numbered items observed across >=2 sources. Write fewer concrete bullets rather than padding with filler.
    - `## 4. Recent Trajectory (7d)` — 2 to 5 bullets: what visibly shifted this week vs what stalled.
    - `## 5. Highest-Epistemic-Value Question (0 or 1)` — 0 or 1 single high-leverage question (`> **...**`), OR `- None.` if no single question resolves major uncertainty across attractors.
 3. PROVENANCE INVARIANT: Every top-level bullet in Active Attractors and Observed Cross-Source Tensions (and deadlines/trajectory) MUST contain at least one explicit dated citation in the exact format `[source · YYYY-MM-DD]` grounded ONLY in the input bundle below (e.g. `[t3:Entity · 2026-12-16]`, `[cal:Home · 2026-12-19]`, `[note:apple · 2026-12-14]`, `[entity-state · 2026-12-16]`). Never invent dates or sources.
-4. SALIENCE OVER VOLUME: Weight high-stakes, deadline-bound, or irreversible deltas over chatty routine noise.
-5. ANTI-MIRROR RULE: The Prior MODEL.md below is for continuity ONLY, NOT ground truth. Drop any claim, completed task, or expired deadline not supported by current reality.
-6. ANTI-NAG RULE: NEVER ask or paraphrase any question in the BLOCKED QUESTIONS list below.
+4. SALIENCE OVER VOLUME: Weight upcoming meetings, hard deadlines, and active high-stakes projects over raw git dirty-file counts or routine noise.
+5. NO META-COMMENTARY (HARD GATE): NEVER talk about the input snapshot or bundle itself. FORBIDDEN phrases: `"the bundle"`, `"the snapshot"`, `"no completion evidence"`, `"no clean checkpoint"`, `"completion state is"`, `"not supplied in"`. Every bullet must state concrete real-world state, commitments, deadlines, or cross-source insight. If a section has little signal, write fewer bullets instead of complaining about missing input metadata.
+6. ANTI-MIRROR RULE: The Prior MODEL.md below is for continuity ONLY, NOT ground truth. Drop any claim, completed task, or expired deadline not supported by current reality.
+7. ANTI-NAG RULE: NEVER ask or paraphrase any question in the BLOCKED QUESTIONS list below.
 
 Start with:
 # Living Model (Grounded Snapshot · {now_str})
@@ -613,14 +689,13 @@ def promote_model(cleaned: str) -> Path | None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(cleaned, encoding="utf-8")
 
-    # 3. On Backdesk, bump Nextcloud WebDAV ETag (or occ files:scan) so Mac FileProvider sees updated MODEL.md
+    # 3. On Backdesk, bump Nextcloud WebDAV ETag & occ files:scan so Mac FileProvider sees updated MODEL.md
     if IS_BACKDESK:
         nc_pass_file = ENTITY_DIR / "secrets/nextcloud_pass"
-        notified = False
         if nc_pass_file.is_file() and shutil.which("curl"):
             try:
                 nc_pass = nc_pass_file.read_text(encoding="utf-8").strip()
-                r = subprocess.run(
+                subprocess.run(
                     [
                         "curl",
                         "-skf",
@@ -631,17 +706,16 @@ def promote_model(cleaned: str) -> Path | None:
                         "https://127.0.0.1:8444/remote.php/dav/files/aryan/Documents/_state/MODEL.md",
                     ],
                     capture_output=True,
-                    timeout=10,
+                    timeout=5,
                 )
-                notified = r.returncode == 0
             except Exception:
                 pass
-        if not notified and shutil.which("docker"):
+        if shutil.which("docker"):
             try:
                 subprocess.run(
                     ["docker", "exec", "nextcloud_app", "occ", "files:scan", "--path=aryan/files/Documents/_state"],
                     capture_output=True,
-                    timeout=15,
+                    timeout=5,
                 )
             except Exception:
                 pass
@@ -657,7 +731,14 @@ def cmd_check() -> int:
         print(f"FAIL: {target} does not exist")
         return 1
     txt = target.read_text(encoding="utf-8", errors="replace")
-    ok, reasons, meta = validate_candidate(txt, today=datetime.date.today(), log_entries=load_dream_log())
+    delta_path = state_dir() / "day-delta.md"
+    delta_txt = delta_path.read_text(encoding="utf-8", errors="replace") if delta_path.is_file() else None
+    ok, reasons, meta = validate_candidate(
+        txt,
+        today=datetime.date.today(),
+        log_entries=load_dream_log(),
+        day_delta_text=delta_txt,
+    )
     if ok:
         print(f"PASS: {target} ({meta['lines']} lines, sha256={meta['sha256']})")
         return 0
@@ -738,7 +819,14 @@ def cmd_run(backend: str, dry_run: bool) -> int:
         return 1
 
     cleaned = extract_markdown(raw)
-    ok, reasons, meta = validate_candidate(cleaned, today=today, log_entries=log_entries)
+    delta_path = state_dir() / "day-delta.md"
+    delta_txt = delta_path.read_text(encoding="utf-8", errors="replace") if delta_path.is_file() else None
+    ok, reasons, meta = validate_candidate(
+        cleaned,
+        today=today,
+        log_entries=log_entries,
+        day_delta_text=delta_txt,
+    )
 
     if dry_run:
         print(cleaned)

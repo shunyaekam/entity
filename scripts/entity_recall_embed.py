@@ -24,6 +24,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -164,6 +165,52 @@ def call_batch_embed(api_key: str, requests_payload: list[dict], max_retries: in
 # ---------------------------------------------------------------------------
 # Candidate collectors
 # ---------------------------------------------------------------------------
+BOILERPLATE_TITLE_RE = re.compile(
+    r"^(?:"
+    r"new\s+note|untitled|\(untitled\)|note|"
+    r"\d{4}-\d{2}-\d{2}[t_ ]\d{2}[_:]\d{2}[_:]\d{2}[\d.\-+_z:]*|"
+    r"(?:pasted\s+graphic|download|screenshot|img|dsc|attachment|photo|image)[\s_\-\d.]*\.(?:png|jpe?g|heic|gif|webp|pdf|svg)|"
+    r"[0-9a-f]{16,}\.(?:png|jpe?g|heic|gif|webp|pdf)|"
+    r"[^/\s]+\.(?:png|jpe?g|heic|gif|webp|svg|mov|mp4)"
+    r")$",
+    re.IGNORECASE,
+)
+SECRET_TOK_RE = re.compile(r"^(?:sk-|pcsk_|pk_|ghp_|gho_|xox[bpas]-|AIza|AKIA|[0-9a-f]{24,}$)", re.IGNORECASE)
+
+
+def clean_vec_text(s: str) -> str:
+    return (s or "").replace("\ufffc", " ").replace("\u2028", " ").replace("\u2029", " ").strip()
+
+
+def is_meaningful_text_for_vec(title: str, body: str) -> bool:
+    """Reject empty, U+FFFC-only, boilerplate-only, single-token/URL/secret stubs from text embeddings."""
+    t = clean_vec_text(title)
+    b = clean_vec_text(body)
+    if BOILERPLATE_TITLE_RE.match(t):
+        t = ""
+    if b and t:
+        if b == t or b.startswith(t):
+            combined = b
+        elif t.startswith(b):
+            combined = t
+        else:
+            combined = f"{t} {b}"
+    else:
+        combined = b or t
+    if not combined:
+        return False
+    tokens = [tok for tok in combined.split() if any(ch.isalnum() for ch in tok)]
+    if len(tokens) < 2:
+        return False
+    if len(re.findall(r"[A-Za-z0-9]", combined)) < 15:
+        return False
+    if len(re.findall(r"[A-Za-z]", combined)) < 6:
+        return False
+    if all(SECRET_TOK_RE.match(tok) or len(tok) > 40 for tok in tokens):
+        return False
+    return True
+
+
 def collect_notes_and_x(existing_uris: set[str], existing_hashes: dict[str, str]) -> list[dict]:
     if not RECALL_DB.is_file():
         return []
@@ -182,8 +229,12 @@ def collect_notes_and_x(existing_uris: set[str], existing_hashes: dict[str, str]
     ).fetchall()
     con.close()
     out = []
+    skipped_junk = 0
     for uri, src, sub, title, body, path, chash, ev_ts in rows:
         if uri in existing_uris:
+            continue
+        if not is_meaningful_text_for_vec(title or "", body or ""):
+            skipped_junk += 1
             continue
         text = f"{title}\n\n{(body or '')}".strip()[:2400]
         if not text:
@@ -201,6 +252,8 @@ def collect_notes_and_x(existing_uris: set[str], existing_hashes: dict[str, str]
             "event_ts": ev_ts,
             "text": text,
         })
+    if skipped_junk:
+        log(f"  [filter] skipped {skipped_junk:,} low-signal/stub notes (<15 alnum or boilerplate/token-only)")
     return out
 
 

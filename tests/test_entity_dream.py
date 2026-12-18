@@ -215,6 +215,109 @@ class TestEntityDreamPromotionGate(unittest.TestCase):
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0]["question"], "Test Q?")
 
+    def test_rejects_banned_meta_filler_phrases(self) -> None:
+        phrases = [
+            "the bundle records no progress",
+            "the snapshot leaves it unclear",
+            "no completion evidence appears here",
+            "there is no clean checkpoint yet",
+            "current completion state is unknown",
+            "details are not supplied in this feed",
+        ]
+        for phrase in phrases:
+            with self.subTest(phrase=phrase):
+                bad = VALID_MODEL.replace(
+                    "Active research and Entity branches carry uncommitted changes",
+                    phrase,
+                )
+                ok, reasons, _meta = dream.validate_candidate(
+                    bad, today=self.today, now_dt=self.now_dt, now_ts=self.now_ts
+                )
+                self.assertFalse(ok, f"Expected rejection for {phrase!r}")
+                self.assertTrue(
+                    any("banned meta-filler phrase" in r for r in reasons),
+                    f"Expected meta-filler reason for {phrase!r}, got: {reasons}",
+                )
+
+    def test_rejects_none_deadlines_when_day_delta_has_upcoming_event(self) -> None:
+        delta = """# Mac Live Delta Snapshot (2026-12-16 23:20 · host: book)
+
+## Upcoming Calendar (Next 7 Days)
+- **2026-12-18 12:30** — Deep Prasad call `[cal:aryan.s.shisodiya@gmail.com · 2026-12-18]`
+- **2026-12-19 00:00** — EI filing `[cal:Home · 2026-12-19]`
+
+## Last 48h Activity Summary
+- (none)
+"""
+        no_dl = VALID_MODEL.replace(
+            "- **2026-12-18 12:30** — Aryan Singh & Deep Prasad (GenMat) `[cal:aryan.s.shisodiya@gmail.com · 2026-12-18]`\n"
+            "- **2026-12-19 00:00** — EI filing `[cal:Home · 2026-12-19]`",
+            "- None in the next 7 days.",
+        )
+        ok, reasons, _meta = dream.validate_candidate(
+            no_dl, today=self.today, now_dt=self.now_dt, now_ts=self.now_ts, day_delta_text=delta
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("omits upcoming calendar event" in r for r in reasons), f"Got: {reasons}")
+
+    def test_rejects_undated_deadlines_when_day_delta_has_upcoming_event(self) -> None:
+        delta = """## Upcoming Calendar (Next 7 Days)
+- **2026-12-19 00:00** — EI filing `[cal:Home · 2026-12-19]`
+"""
+        undated_dl = VALID_MODEL.replace(
+            "- **2026-12-18 12:30** — Aryan Singh & Deep Prasad (GenMat) `[cal:aryan.s.shisodiya@gmail.com · 2026-12-18]`\n"
+            "- **2026-12-19 00:00** — EI filing `[cal:Home · 2026-12-19]`",
+            "- EI filing coming up soon",
+        )
+        ok, reasons, _meta = dream.validate_candidate(
+            undated_dl, today=self.today, now_dt=self.now_dt, now_ts=self.now_ts, day_delta_text=delta
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("omits upcoming calendar event" in r for r in reasons), f"Got: {reasons}")
+
+    def test_allows_none_deadlines_when_day_delta_has_no_real_upcoming_events(self) -> None:
+        deltas = [
+            "## Upcoming Calendar (Next 7 Days)\n- (no upcoming events in next 7 days) `[cal · 2026-12-16]`\n",
+            "## Upcoming Calendar (Next 7 Days)\n- (Apple Calendar TCC-blocked; unavailable) `[cal-tcc-blocked · 2026-12-16]`\n",
+            "## Upcoming Calendar (Next 7 Days)\n- **2026-12-16 19:00** — Earlier event `[cal:Home · 2026-12-16]`\n",
+            "## Upcoming Calendar (Next 7 Days)\n- **2026-12-18 12:30** — Canceled: Deep Prasad `[cal:google · 2026-12-18]`\n",
+        ]
+        no_dl = VALID_MODEL.replace(
+            "- **2026-12-18 12:30** — Aryan Singh & Deep Prasad (GenMat) `[cal:aryan.s.shisodiya@gmail.com · 2026-12-18]`\n"
+            "- **2026-12-19 00:00** — EI filing `[cal:Home · 2026-12-19]`",
+            "- None in the next 7 days.",
+        )
+        for delta in deltas:
+            with self.subTest(delta=delta.splitlines()[1]):
+                ok, reasons, _meta = dream.validate_candidate(
+                    no_dl, today=self.today, now_dt=self.now_dt, now_ts=self.now_ts, day_delta_text=delta
+                )
+                self.assertTrue(ok, f"Expected pass, got: {reasons}")
+
+    def test_passes_with_dated_deadlines_and_upcoming_day_delta(self) -> None:
+        delta = """## Upcoming Calendar (Next 7 Days)
+- **2026-12-19 00:00** — EI filing `[cal:Home · 2026-12-19]`
+- **2026-12-23 19:00** — Christmas Eve `[cal:Holidays in Canada · 2026-12-23]`
+"""
+        ok, reasons, _meta = dream.validate_candidate(
+            VALID_MODEL, today=self.today, now_dt=self.now_dt, now_ts=self.now_ts, day_delta_text=delta
+        )
+        self.assertTrue(ok, f"Expected pass with dated deadlines, got: {reasons}")
+
+    def test_rejects_multiline_none_deadline(self) -> None:
+        delta = """## Upcoming Calendar (Next 7 Days)
+- **2026-12-19 00:00** — EI filing `[cal:Home · 2026-12-19]`
+"""
+        bad = VALID_MODEL.replace(
+            "- **2026-12-18 12:30** — Aryan Singh & Deep Prasad (GenMat) `[cal:aryan.s.shisodiya@gmail.com · 2026-12-18]`",
+            "- None.",
+        )
+        ok, reasons, _meta = dream.validate_candidate(
+            bad, today=self.today, now_dt=self.now_dt, now_ts=self.now_ts, day_delta_text=delta
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("omits upcoming calendar event" in r for r in reasons), f"Got: {reasons}")
+
 
 if __name__ == "__main__":
     unittest.main()

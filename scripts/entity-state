@@ -36,7 +36,7 @@ from pathlib import Path
 SF_DATALESS = 0x40000000  # macOS FileProvider dataless flag
 APPLE_EPOCH_OFFSET = 978307200  # 2001-01-01 00:00:00 UTC
 SENSITIVE_NOTE_TITLE_RE = re.compile(
-    r"\b(api\s*key|password|passcode|secret|token|oauth|google\s*auth|seed\s*phrase|recovery|credential|private\s*key)\b",
+    r"\b(api\s*key|password|passcode|pass|secret|token|oauth|google\s*auth|seed\s*phrase|recovery|credential|private\s*key)\b",
     re.IGNORECASE,
 )
 SENSITIVE_SNIPPET_RE = re.compile(
@@ -351,82 +351,363 @@ def _fmt_dur(secs: int) -> str:
     return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
 
 
-def _collect_upcoming_cal(days: int = 7, limit: int = 20) -> list[str]:
-    cal_db = Path.home() / "Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb"
-    if not cal_db.is_file() or not os.access(cal_db, os.R_OK):
-        return []
-    now = datetime.datetime.now().astimezone()
-    a_now = now.timestamp() - APPLE_EPOCH_OFFSET
-    a_end = (now + datetime.timedelta(days=days)).timestamp() - APPLE_EPOCH_OFFSET
+CAL_CACHE_PATH = Path.home() / ".entity/cal-cache.json"
+NOTES_CACHE_PATH = Path.home() / ".entity/notes-cache.json"
+NOTES_RECALL_DB = Path.home() / ".entity/mac-live-recall.sqlite"
+CAL_CACHE_STALE_HOURS = 48.0
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _parse_gws_event_ts(spec: dict | None, is_end: bool = False) -> float | None:
+    if not isinstance(spec, dict):
+        return None
+    dt_s = spec.get("dateTime")
+    if dt_s:
+        try:
+            return datetime.datetime.fromisoformat(str(dt_s).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    d_s = spec.get("date")
+    if d_s:
+        try:
+            d = datetime.date.fromisoformat(str(d_s))
+            dt = datetime.datetime(d.year, d.month, d.day).astimezone()
+            if is_end:
+                return dt.timestamp()
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _collect_gws_cal(days: int = 7) -> tuple[bool, list[dict]]:
+    """Fetch upcoming Google Calendar events via gwscli (OAuth HTTP, zero macOS TCC)."""
+    gws_bin = shutil.which("gwscli") or str(Path.home() / ".local/bin/gwscli")
+    if not os.path.isfile(gws_bin) or not os.access(gws_bin, os.X_OK):
+        return False, []
+    now = datetime.datetime.now()
+    start_iso = now.strftime("%Y-%m-%dT%H:%M:%S")
+    end_iso = (now + datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        r = subprocess.run(
+            [
+                gws_bin,
+                "calendar",
+                "list_events",
+                "--startTime",
+                start_iso,
+                "--endTime",
+                end_iso,
+                "--orderBy",
+                "startTime",
+                "--pageSize",
+                "25",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+        )
+        if r.returncode != 0:
+            return False, []
+        raw = r.stdout.strip()
+        brace = raw.find("{")
+        if brace < 0:
+            return False, []
+        data = json.loads(raw[brace:])
+        if not isinstance(data, dict):
+            return False, []
+        cal_label = str(data.get("summary") or "google").strip() or "google"
+        raw_events = data.get("events")
+        if raw_events is None:
+            raw_events = data.get("items") or []
+        out: list[dict] = []
+        for ev in raw_events:
+            if not isinstance(ev, dict):
+                continue
+            if str(ev.get("status") or "").lower() == "cancelled":
+                continue
+            s_ts = _parse_gws_event_ts(ev.get("start"), is_end=False)
+            if s_ts is None:
+                continue
+            e_ts = _parse_gws_event_ts(ev.get("end"), is_end=True)
+            if e_ts is None:
+                e_ts = s_ts
+            summary = re.sub(r"\s+", " ", str(ev.get("summary") or "(untitled)")).strip()
+            out.append({"start_ts": s_ts, "end_ts": e_ts, "summary": summary, "cal_name": cal_label})
+        return True, out
+    except Exception:
+        return False, []
+
+
+def _format_cal_events(events: list[dict], limit: int, stale_hours: float | None = None) -> list[str]:
     lines: list[str] = []
     seen: set[tuple[int, str]] = set()
-    try:
-        con = sqlite3.connect(f"file:{cal_db}?mode=ro", uri=True, timeout=1.5)
-        rows = con.execute(
-            """
-            SELECT ci.start_date + ?, COALESCE(ci.end_date, ci.start_date) + ?,
-                   COALESCE(ci.summary, '(untitled)'), COALESCE(c.title, '')
-            FROM CalendarItem ci
-            LEFT JOIN Calendar c ON ci.calendar_id = c.ROWID
-            WHERE COALESCE(ci.end_date, ci.start_date) >= ?
-              AND ci.start_date < ?
-            ORDER BY ci.start_date ASC
-            """,
-            (APPLE_EPOCH_OFFSET, APPLE_EPOCH_OFFSET, a_now, a_end),
-        ).fetchall()
-        con.close()
-        for s_ts, _e_ts, summary, cal_name in rows:
-            clean_sum = re.sub(r"\s+", " ", summary).strip()
-            key = (int(s_ts), clean_sum.lower())
-            if key in seen:
-                continue
-            seen.add(key)
-            dt = datetime.datetime.fromtimestamp(s_ts)
-            d_str = dt.strftime("%Y-%m-%d")
-            t_str = dt.strftime("%H:%M")
-            cal_tag = f"cal:{cal_name.strip()}" if cal_name.strip() else "cal"
-            lines.append(f"- **{d_str} {t_str}** — {clean_sum} `[{cal_tag} · {d_str}]`")
-            if len(lines) >= limit:
-                break
-    except Exception:
-        return []
+    stale_suffix = f" _(cache stale: {int(stale_hours)}h)_" if stale_hours is not None else ""
+    for ev in sorted(events, key=lambda e: float(e.get("start_ts", 0))):
+        clean_sum = re.sub(r"\s+", " ", str(ev.get("summary") or "(untitled)")).strip()
+        s_ts = float(ev["start_ts"])
+        key = (int(s_ts), clean_sum.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        dt = datetime.datetime.fromtimestamp(s_ts)
+        d_str = dt.strftime("%Y-%m-%d")
+        t_str = dt.strftime("%H:%M")
+        cal_name = str(ev.get("cal_name") or "").strip()
+        cal_tag = f"cal:{cal_name}" if cal_name else "cal"
+        ev_suffix = stale_suffix if ev.get("from_stale_cache") else ""
+        lines.append(f"- **{d_str} {t_str}** — {clean_sum} `[{cal_tag} · {d_str}]`{ev_suffix}")
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def _collect_upcoming_cal(days: int = 7, limit: int = 20) -> list[str]:
+    cal_db = Path.home() / "Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb"
+    now = datetime.datetime.now().astimezone()
+    now_ts = now.timestamp()
+    end_ts = (now + datetime.timedelta(days=days)).timestamp()
+    cache_end_ts = (now + datetime.timedelta(days=max(days, 30))).timestamp()
+    today_str = now.strftime("%Y-%m-%d")
+
+    db_ok = False
+    db_events: list[dict] = []
+    if cal_db.is_file() and os.access(cal_db, os.R_OK):
+        a_now = now_ts - APPLE_EPOCH_OFFSET
+        a_cache_end = cache_end_ts - APPLE_EPOCH_OFFSET
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{cal_db}?mode=ro", uri=True, timeout=1.5)
+            rows = con.execute(
+                """
+                SELECT ci.start_date + ?, COALESCE(ci.end_date, ci.start_date) + ?,
+                       COALESCE(ci.summary, '(untitled)'), COALESCE(c.title, '')
+                FROM CalendarItem ci
+                LEFT JOIN Calendar c ON ci.calendar_id = c.ROWID
+                WHERE COALESCE(ci.end_date, ci.start_date) >= ?
+                  AND ci.start_date < ?
+                ORDER BY ci.start_date ASC
+                """,
+                (APPLE_EPOCH_OFFSET, APPLE_EPOCH_OFFSET, a_now, a_cache_end),
+            ).fetchall()
+            db_ok = True
+            seen_cache: set[tuple[int, str]] = set()
+            for s_ts, e_ts, summary, cal_name in rows:
+                clean_sum = re.sub(r"\s+", " ", str(summary or "(untitled)")).strip()
+                key = (int(s_ts), clean_sum.lower())
+                if key in seen_cache:
+                    continue
+                seen_cache.add(key)
+                db_events.append(
+                    {
+                        "start_ts": float(s_ts),
+                        "end_ts": float(e_ts),
+                        "summary": clean_sum,
+                        "cal_name": str(cal_name or "").strip(),
+                    }
+                )
+        except (PermissionError, sqlite3.Error, OSError):
+            db_ok = False
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    if db_ok:
+        _write_json_atomic(
+            CAL_CACHE_PATH,
+            {
+                "updated_at": now.isoformat(),
+                "updated_ts": now_ts,
+                "events": db_events[:100],
+            },
+        )
+        window_events = [e for e in db_events if e["end_ts"] >= now_ts and e["start_ts"] < end_ts]
+        return _format_cal_events(window_events, limit=limit)
+
+    # DB blocked (e.g. launchd TCC): fall back to gwscli (Google Calendar HTTP) + last-known-good local cache.
+    gws_ok, gws_events = _collect_gws_cal(days=days)
+    cached_events: list[dict] = []
+    cache_age_hours: float | None = None
+    if CAL_CACHE_PATH.is_file():
+        try:
+            payload = json.loads(CAL_CACHE_PATH.read_text(encoding="utf-8"))
+            upd_ts = float(payload.get("updated_ts") or 0)
+            if upd_ts > 0:
+                cache_age_hours = max(0.0, (now_ts - upd_ts) / 3600.0)
+            is_stale = cache_age_hours is not None and cache_age_hours > CAL_CACHE_STALE_HOURS
+            for ev in payload.get("events") or []:
+                if not isinstance(ev, dict):
+                    continue
+                s_ts = float(ev.get("start_ts") or 0)
+                e_ts = float(ev.get("end_ts") or s_ts)
+                if e_ts >= now_ts and s_ts < end_ts:
+                    item = dict(ev)
+                    item["from_stale_cache"] = is_stale
+                    cached_events.append(item)
+        except Exception:
+            cached_events = []
+
+    merged = gws_events + cached_events
+    if merged:
+        stale_arg = cache_age_hours if (cache_age_hours is not None and cache_age_hours > CAL_CACHE_STALE_HOURS) else None
+        return _format_cal_events(merged, limit=limit, stale_hours=stale_arg)
+
+    if gws_ok:
+        return [
+            f"- (Apple Calendar TCC-blocked; 0 Google Calendar events and no local cache) `[cal-tcc-blocked · {today_str}]`"
+        ]
+    return [
+        f"- (Apple Calendar TCC-blocked; gwscli and local cache unavailable) `[cal-tcc-blocked · {today_str}]`"
+    ]
+
+
+def _format_note_lines(items: list[dict], limit: int) -> list[str]:
+    lines: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for item in sorted(items, key=lambda n: float(n.get("ts", 0)), reverse=True):
+        clean_title = re.sub(r"[\s\u2028\u2029]+", " ", str(item.get("title") or "")).strip()[:70]
+        clean_snip = re.sub(r"[\s\u2028\u2029]+", " ", str(item.get("snip") or "")).strip()[:90]
+        if not clean_title:
+            continue
+        if (
+            SENSITIVE_NOTE_TITLE_RE.search(clean_title)
+            or SENSITIVE_NOTE_TITLE_RE.search(clean_snip)
+            or SENSITIVE_SNIPPET_RE.search(clean_snip)
+        ):
+            continue
+        d_str = datetime.datetime.fromtimestamp(float(item["ts"])).strftime("%Y-%m-%d")
+        key = (clean_title.lower(), d_str)
+        if key in seen:
+            continue
+        seen.add(key)
+        desc = f" — {clean_snip}" if clean_snip else ""
+        lines.append(f"- **{clean_title}**{desc} `[note:apple · {d_str}]`")
+        if len(lines) >= limit:
+            break
     return lines
 
 
 def _collect_recent_notes(days: int = 14, limit: int = 12) -> list[str]:
     notes_db = Path.home() / "Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"
-    if not notes_db.is_file() or not os.access(notes_db, os.R_OK):
-        return []
-    cutoff = (datetime.datetime.now().astimezone() - datetime.timedelta(days=days)).timestamp() - APPLE_EPOCH_OFFSET
-    lines: list[str] = []
-    try:
-        con = sqlite3.connect(f"file:{notes_db}?mode=ro", uri=True, timeout=1.5)
-        rows = con.execute(
-            """
-            SELECT ZMODIFICATIONDATE1 + ?, COALESCE(ZTITLE1, '(untitled)'), COALESCE(ZSNIPPET, '')
-            FROM ZICCLOUDSYNCINGOBJECT
-            WHERE ZTITLE1 IS NOT NULL
-              AND ZMARKEDFORDELETION != 1
-              AND ZMODIFICATIONDATE1 >= ?
-            ORDER BY ZMODIFICATIONDATE1 DESC
-            LIMIT 30
-            """,
-            (APPLE_EPOCH_OFFSET, cutoff),
-        ).fetchall()
-        con.close()
-        for ts, title, snip in rows:
-            clean_title = re.sub(r"[\s\u2028\u2029]+", " ", title).strip()[:70]
-            clean_snip = re.sub(r"[\s\u2028\u2029]+", " ", snip).strip()[:90]
-            if SENSITIVE_NOTE_TITLE_RE.search(clean_title) or SENSITIVE_SNIPPET_RE.search(clean_snip):
-                continue
-            d_str = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-            desc = f" — {clean_snip}" if clean_snip else ""
-            lines.append(f"- **{clean_title}**{desc} `[note:apple · {d_str}]`")
-            if len(lines) >= limit:
-                break
-    except Exception:
-        return []
-    return lines
+    now = datetime.datetime.now().astimezone()
+    now_ts = now.timestamp()
+    cutoff_unix = now_ts - days * 86400
+    cutoff_apple = cutoff_unix - APPLE_EPOCH_OFFSET
+    today_str = now.strftime("%Y-%m-%d")
+
+    db_ok = False
+    direct_items: list[dict] = []
+    if notes_db.is_file() and os.access(notes_db, os.R_OK):
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{notes_db}?mode=ro", uri=True, timeout=1.5)
+            rows = con.execute(
+                """
+                SELECT ZMODIFICATIONDATE1 + ?, COALESCE(ZTITLE1, '(untitled)'), COALESCE(ZSNIPPET, '')
+                FROM ZICCLOUDSYNCINGOBJECT
+                WHERE ZTITLE1 IS NOT NULL
+                  AND ZMARKEDFORDELETION != 1
+                  AND ZMODIFICATIONDATE1 >= ?
+                ORDER BY ZMODIFICATIONDATE1 DESC
+                LIMIT 30
+                """,
+                (APPLE_EPOCH_OFFSET, cutoff_apple),
+            ).fetchall()
+            db_ok = True
+            for ts, title, snip in rows:
+                clean_title = re.sub(r"[\s\u2028\u2029]+", " ", str(title or "")).strip()[:70]
+                clean_snip = re.sub(r"[\s\u2028\u2029]+", " ", str(snip or "")).strip()[:90]
+                if not clean_title:
+                    continue
+                if (
+                    SENSITIVE_NOTE_TITLE_RE.search(clean_title)
+                    or SENSITIVE_NOTE_TITLE_RE.search(clean_snip)
+                    or SENSITIVE_SNIPPET_RE.search(clean_snip)
+                ):
+                    continue
+                direct_items.append({"ts": float(ts), "title": clean_title, "snip": clean_snip})
+        except (PermissionError, sqlite3.Error, OSError):
+            db_ok = False
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    if db_ok:
+        _write_json_atomic(
+            NOTES_CACHE_PATH,
+            {"updated_at": now.isoformat(), "updated_ts": now_ts, "notes": direct_items[:30]},
+        )
+        return _format_note_lines(direct_items, limit=limit)
+
+    # DB blocked (e.g. launchd TCC): fall back to ~/.entity/notes-cache.json and ~/.entity/mac-live-recall.sqlite.
+    fallback_ok = False
+    fallback_items: list[dict] = []
+
+    if NOTES_CACHE_PATH.is_file():
+        try:
+            payload = json.loads(NOTES_CACHE_PATH.read_text(encoding="utf-8"))
+            fallback_ok = True
+            for n in payload.get("notes") or []:
+                if not isinstance(n, dict):
+                    continue
+                ts = float(n.get("ts") or 0)
+                if ts >= cutoff_unix:
+                    fallback_items.append(n)
+        except Exception:
+            pass
+
+    if NOTES_RECALL_DB.is_file() and os.access(NOTES_RECALL_DB, os.R_OK):
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{NOTES_RECALL_DB}?mode=ro", uri=True, timeout=1.5)
+            rows = con.execute(
+                """
+                SELECT event_ts, COALESCE(title, ''), COALESCE(body, '')
+                FROM notes
+                WHERE event_ts >= ?
+                  AND title IS NOT NULL
+                ORDER BY event_ts DESC
+                LIMIT 30
+                """,
+                (cutoff_unix,),
+            ).fetchall()
+            fallback_ok = True
+            for ts, title, body in rows:
+                t_raw = str(title or "").strip()
+                b_raw = str(body or "").strip()
+                if t_raw and b_raw.startswith(t_raw):
+                    b_raw = b_raw[len(t_raw):].lstrip(" \t\r\n—-")
+                fallback_items.append({"ts": float(ts), "title": t_raw, "snip": b_raw})
+        except (sqlite3.Error, OSError):
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    formatted = _format_note_lines(fallback_items, limit=limit)
+    if formatted:
+        return formatted
+    if not fallback_ok:
+        return [f"- (Apple Notes DB TCC-blocked; no local cache available) `[notes-tcc-blocked · {today_str}]`"]
+    return []
 
 
 def _collect_48h_activity() -> tuple[list[str], list[str], list[str], list[str]]:
@@ -523,6 +804,99 @@ def build_day_delta() -> str:
     return "\n".join(out) + "\n"
 
 
+def write_cloud_or_ssh(cloud_path: Path, text: str) -> None:
+    """Write into ~/Cloud/Documents/_state; fall back to Backdesk SSH if Apple FileProvider throws EDEADLK."""
+    try:
+        cloud_path.parent.mkdir(parents=True, exist_ok=True)
+        cloud_path.write_text(text, encoding="utf-8")
+        return
+    except OSError:
+        if IS_BACKDESK:
+            raise
+    remote_name = cloud_path.name
+    remote_cmd = (
+        f"mkdir -p ~/Mac-Live/Documents/_state && "
+        f"tmp=~/Mac-Live/Documents/_state/.{remote_name}.$$.tmp && "
+        f"cat > \"$tmp\" && mv -f \"$tmp\" ~/Mac-Live/Documents/_state/{remote_name}"
+    )
+    subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "backdesk", remote_cmd],
+        input=text,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+
+
+def sync_model_from_backdesk(cloud_model: Path, local_dir: Path) -> None:
+    """Pull Backdesk's fresh MODEL.md if newer than local ~/.entity/MODEL.md or Cloud copy."""
+    if IS_BACKDESK:
+        return
+    local_model = local_dir / "MODEL.md"
+
+    def _mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime if p.is_file() else 0.0
+        except OSError:
+            return 0.0
+
+    local_mt = _mtime(local_model)
+    cloud_mt = _mtime(cloud_model)
+    remote_cmd = (
+        "f=~/Mac-Live/Documents/_state/MODEL.md; "
+        "[ -f \"$f\" ] && stat -c '%Y' \"$f\" && cat \"$f\""
+    )
+    try:
+        r = subprocess.run(
+            [
+                "/usr/bin/ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=3",
+                "-o",
+                "ForwardAgent=no",
+                "backdesk",
+                remote_cmd,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+        )
+        if r.returncode != 0 or not r.stdout:
+            return
+        first_nl = r.stdout.find("\n")
+        if first_nl <= 0:
+            return
+        remote_mt = float(r.stdout[:first_nl].strip())
+        content = r.stdout[first_nl + 1 :]
+        if not content.strip():
+            return
+    except Exception:
+        return
+
+    if remote_mt <= local_mt and remote_mt <= cloud_mt:
+        return
+
+    try:
+        local_dir.mkdir(parents=True, exist_ok=True)
+        tmp = local_dir / f".MODEL.md.{os.getpid()}.tmp"
+        tmp.write_text(content, encoding="utf-8")
+        os.utime(tmp, (remote_mt, remote_mt))
+        os.replace(tmp, local_model)
+    except OSError:
+        pass
+
+    try:
+        cloud_model.parent.mkdir(parents=True, exist_ok=True)
+        cloud_model.write_text(content, encoding="utf-8")
+        os.utime(cloud_model, (remote_mt, remote_mt))
+    except OSError:
+        pass
+
+
 def main():
     p = argparse.ArgumentParser(prog="entity-state", description="Deterministic cross-project live state for T3 Code agents.")
     p.add_argument("--project", "-p", default=None, help="Filter to a single project (deep view with dirty files & commits)")
@@ -573,17 +947,18 @@ def main():
             local_tmp = local_dir / f".STATE.md.{os.getpid()}.tmp"
             local_tmp.write_text(txt, encoding="utf-8")
             os.replace(local_tmp, local_target)
-            # 2. Direct write into synced Nextcloud folder (avoids Apple FileProvider rename races)
+            # 2. Write into synced Nextcloud folder (with Backdesk SSH fallback on FileProvider EDEADLK)
             cloud_target = state_md_path()
-            cloud_target.parent.mkdir(parents=True, exist_ok=True)
-            cloud_target.write_text(txt, encoding="utf-8")
+            write_cloud_or_ssh(cloud_target, txt)
             # 3. On Mac, also refresh bounded day-delta.md so Backdesk has fresh Calendar/Notes/48h context
             if not IS_BACKDESK:
                 delta_txt = build_day_delta()
                 delta_local_tmp = local_dir / f".day-delta.md.{os.getpid()}.tmp"
                 delta_local_tmp.write_text(delta_txt, encoding="utf-8")
                 os.replace(delta_local_tmp, local_dir / "day-delta.md")
-                (cloud_target.parent / "day-delta.md").write_text(delta_txt, encoding="utf-8")
+                write_cloud_or_ssh(cloud_target.parent / "day-delta.md", delta_txt)
+                # 4. Pull fresh MODEL.md from Backdesk if newer than local/Cloud copies
+                sync_model_from_backdesk(cloud_target.parent / "MODEL.md", local_dir)
 
     if not args.quiet:
         sys.stdout.write(txt)

@@ -955,8 +955,69 @@ def embed_query_gemini(query: str, api_key: str) -> list[float] | None:
         return None
 
 
-def scan_int8_simd(q_vec: list[float], top_k: int = 80, allowed_indices: set[int] | None = None) -> tuple[list[tuple[int, float]], float]:
-    """Exact int8 SIMD cosine scan over ~/.entity/recall_vec.i8 (C NEON/AVX2 ~8-12ms for 32k x 768)."""
+_VEC_BOILERPLATE_TITLE_RE = re.compile(
+    r"^(?:"
+    r"new\s+note|untitled|\(untitled\)|note|"
+    r"\d{4}-\d{2}-\d{2}[t_ ]\d{2}[_:]\d{2}[_:]\d{2}[\d.\-+_z:]*|"
+    r"(?:pasted\s+graphic|download|screenshot|img|dsc|attachment|photo|image)[\s_\-\d.]*\.(?:png|jpe?g|heic|gif|webp|pdf|svg)|"
+    r"[0-9a-f]{16,}\.(?:png|jpe?g|heic|gif|webp|pdf)|"
+    r"[^/\s]+\.(?:png|jpe?g|heic|gif|webp|svg|mov|mp4)"
+    r")$",
+    re.IGNORECASE,
+)
+_VEC_SECRET_TOK_RE = re.compile(r"^(?:sk-|pcsk_|pk_|ghp_|gho_|xox[bpas]-|AIza|AKIA|[0-9a-f]{24,}$)", re.IGNORECASE)
+
+# Modality-aware (min_cos, min_margin_over_median) calibrated on gemini-embedding-2 distributions
+_SEM_THRESHOLDS: dict[str, tuple[float, float]] = {
+    "note": (0.56, 0.12),
+    "x": (0.56, 0.12),
+    "media": (0.46, 0.11),
+    "pdf": (0.45, 0.08),
+}
+
+
+def is_meaningful_text_for_vec(title: str, body: str) -> bool:
+    """Reject empty, U+FFFC-only, boilerplate-only, single-token/URL/secret stubs for non-media vector hits."""
+    t = (title or "").replace("\ufffc", " ").replace("\u2028", " ").replace("\u2029", " ").strip()
+    b = (body or "").replace("\ufffc", " ").replace("\u2028", " ").replace("\u2029", " ").strip()
+    if _VEC_BOILERPLATE_TITLE_RE.match(t):
+        t = ""
+    if b and t:
+        if b == t or b.startswith(t):
+            combined = b
+        elif t.startswith(b):
+            combined = t
+        else:
+            combined = f"{t} {b}"
+    else:
+        combined = b or t
+    if not combined:
+        return False
+    tokens = [tok for tok in combined.split() if any(ch.isalnum() for ch in tok)]
+    if len(tokens) < 2:
+        return False
+    if len(re.findall(r"[A-Za-z0-9]", combined)) < 15:
+        return False
+    if len(re.findall(r"[A-Za-z]", combined)) < 6:
+        return False
+    if all(_VEC_SECRET_TOK_RE.match(tok) or len(tok) > 40 for tok in tokens):
+        return False
+    return True
+
+
+def _sample_median(vals: list[float], max_samples: int = 513) -> float:
+    n = len(vals)
+    if n == 0:
+        return 0.0
+    if n > max_samples:
+        step = max(1, n // max_samples)
+        vals = vals[::step]
+    s = sorted(vals)
+    return s[len(s) // 2]
+
+
+def scan_int8_scores(q_vec: list[float]) -> tuple[list[float], float]:
+    """Compute exact int8 cosine scores for every row in recall.i8 (C NEON/AVX2 ~8-12ms for 32k x 768)."""
     if not VEC_BIN.is_file() or not VEC_DB.is_file():
         return [], 0.0
     fsize = VEC_BIN.stat().st_size
@@ -980,13 +1041,8 @@ def scan_int8_simd(q_vec: list[float], top_k: int = 80, allowed_indices: set[int
             out_arr = (ctypes.c_int32 * n)()
             lib.int8_dot_scores(raw, q_i8, out_arr, n, EMBED_DIMS)
             scale = 1.0 / (127.0 * 127.0)
-            if allowed_indices is not None:
-                scored = [(i, out_arr[i] * scale) for i in allowed_indices if i < n]
-            else:
-                scored = [(i, out_arr[i] * scale) for i in range(n)]
-            scored.sort(key=lambda x: x[1], reverse=True)
-            scan_ms = (time.perf_counter() - t0) * 1000.0
-            return scored[:top_k], scan_ms
+            scores = [out_arr[i] * scale for i in range(n)]
+            return scores, (time.perf_counter() - t0) * 1000.0
         except Exception:
             pass
 
@@ -1001,24 +1057,24 @@ def scan_int8_simd(q_vec: list[float], top_k: int = 80, allowed_indices: set[int
             end = min(n, start + blk)
             scores[start:end] = mat[start:end].astype(np.float32) @ qf
         scores *= (1.0 / 127.0)
-        if allowed_indices is not None:
-            cand = np.array([i for i in allowed_indices if i < n], dtype=np.int64)
-            if cand.size == 0:
-                return [], (time.perf_counter() - t0) * 1000.0
-            sub = scores[cand]
-            k = min(top_k, cand.size)
-            pos = np.argpartition(sub, -k)[-k:]
-            pos = pos[np.argsort(sub[pos])[::-1]]
-            scan_ms = (time.perf_counter() - t0) * 1000.0
-            return [(int(cand[p]), float(sub[p])) for p in pos], scan_ms
-        k = min(top_k, n)
-        idx = np.argpartition(scores, -k)[-k:]
-        idx = idx[np.argsort(scores[idx])[::-1]]
-        scan_ms = (time.perf_counter() - t0) * 1000.0
-        return [(int(i), float(scores[i])) for i in idx], scan_ms
+        return scores.tolist(), (time.perf_counter() - t0) * 1000.0
     except ImportError:
         pass
     return [], 0.0
+
+
+def scan_int8_simd(q_vec: list[float], top_k: int = 80, allowed_indices: set[int] | None = None) -> tuple[list[tuple[int, float]], float]:
+    """Exact int8 SIMD cosine scan over ~/.entity/recall.i8 returning top_k (vec_idx, cos)."""
+    scores, scan_ms = scan_int8_scores(q_vec)
+    if not scores:
+        return [], scan_ms
+    n = len(scores)
+    if allowed_indices is not None:
+        scored = [(i, scores[i]) for i in allowed_indices if i < n]
+    else:
+        scored = [(i, scores[i]) for i in range(n)]
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:top_k], scan_ms
 
 
 def query_semantic_manifold(
@@ -1028,7 +1084,7 @@ def query_semantic_manifold(
     until_ts: int | None,
     limit: int,
 ) -> tuple[list[dict], float]:
-    """Query Gemini Embedding 2 associative manifold with modality-aware filtering (fixes text vs image scale gap)."""
+    """Query Gemini Embedding 2 associative manifold with modality-aware floors, median margins, and junk-note filtering."""
     if source not in ("", "media", "note", "x", "pdf"):
         return [], 0.0
     if not VEC_BIN.is_file() or not VEC_DB.is_file():
@@ -1040,39 +1096,61 @@ def query_semantic_manifold(
     if not q_vec:
         return [], 0.0
 
+    scores, scan_ms = scan_int8_scores(q_vec)
+    if not scores:
+        return [], scan_ms
+    n = len(scores)
+
     try:
         con = sqlite3.connect(f"file:{VEC_DB}?mode=ro&immutable=1", uri=True, timeout=2.0)
     except Exception:
         con = sqlite3.connect(str(VEC_DB), timeout=2.0)
 
-    allowed: set[int] | None = None
+    # Group valid vector indices by source so each modality uses its own baseline median & top-K pool
     if source:
-        allowed = {r[0] for r in con.execute("SELECT vec_idx FROM vec_items WHERE source = ?", (source,))}
-        if not allowed:
-            con.close()
-            return [], 0.0
+        by_src: dict[str, list[int]] = {
+            source: [r[0] for r in con.execute("SELECT vec_idx FROM vec_items WHERE source = ?", (source,)) if r[0] < n]
+        }
+    else:
+        by_src = {}
+        for vidx, src in con.execute("SELECT vec_idx, source FROM vec_items"):
+            if vidx < n:
+                by_src.setdefault(src, []).append(vidx)
 
-    top_pairs, scan_ms = scan_int8_simd(q_vec, top_k=max(limit * 5, 120), allowed_indices=allowed)
-    if not top_pairs:
+    per_src_k = max(limit * 5, 60)
+    cand_indices: list[int] = []
+    src_stats: dict[str, tuple[float, int]] = {}
+    for src, idxs in by_src.items():
+        if not idxs:
+            continue
+        min_cos, min_gap = _SEM_THRESHOLDS.get(src, (0.56, 0.12))
+        s_vals = [scores[i] for i in idxs]
+        med = _sample_median(s_vals)
+        eff_floor = max(min_cos, med + min_gap) if len(idxs) >= 32 else min_cos
+        src_stats[src] = (med, len(idxs))
+        passing = [(i, scores[i]) for i in idxs if scores[i] >= eff_floor]
+        if not passing:
+            continue
+        passing.sort(key=lambda x: x[1], reverse=True)
+        cand_indices.extend(i for i, _ in passing[:per_src_k])
+
+    if not cand_indices:
         con.close()
         return [], scan_ms
 
-    # Fetch metadata for top candidate indices from recall_vec.sqlite
-    idx_list = [i for i, _ in top_pairs]
-    ph = ",".join("?" for _ in idx_list)
     meta_map = {}
-    for row in con.execute(
-        f"SELECT vec_idx, uri, source, subsource, title, snippet, path, event_ts FROM vec_items WHERE vec_idx IN ({ph})",
-        idx_list,
-    ):
-        meta_map[row[0]] = row
+    for start in range(0, len(cand_indices), 400):
+        chunk = cand_indices[start : start + 400]
+        ph = ",".join("?" for _ in chunk)
+        for row in con.execute(
+            f"SELECT vec_idx, uri, source, subsource, title, snippet, path, event_ts FROM vec_items WHERE vec_idx IN ({ph})",
+            chunk,
+        ):
+            meta_map[row[0]] = row
     con.close()
 
-    min_cos = 0.25 if source in ("media", "pdf") else 0.34
-    hits = []
-    for vec_idx, cos in top_pairs:
-        if cos < min_cos:
-            break
+    candidates: list[tuple[float, float, dict]] = []
+    for vec_idx in cand_indices:
         row = meta_map.get(vec_idx)
         if not row:
             continue
@@ -1083,7 +1161,12 @@ def query_semantic_manifold(
             continue
         if until_ts is not None and (not ev_ts or ev_ts >= until_ts):
             continue
-        hits.append({
+        if src not in ("media", "pdf") and not is_meaningful_text_for_vec(title, snip):
+            continue
+        cos = scores[vec_idx]
+        med, _ = src_stats.get(src, (0.0, 0))
+        margin = cos - med
+        candidates.append((margin, cos, {
             "uri": uri,
             "source": src,
             "subsource": sub,
@@ -1092,12 +1175,15 @@ def query_semantic_manifold(
             "author": "",
             "event_ts": ev_ts,
             "shared": 0,
-            "rank": len(hits) + 1,
             "cosine": round(cos, 4),
             "origin": "semantic:vec",
-        })
-        if len(hits) >= limit:
-            break
+        }))
+
+    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    hits = []
+    for rank, (_, _, it) in enumerate(candidates[:limit], start=1):
+        it["rank"] = rank
+        hits.append(it)
     return hits, scan_ms
 
 

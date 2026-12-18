@@ -1,0 +1,1701 @@
+#!/usr/bin/env python3
+"""
+entity-eval — Brutally honest 3-tier evaluation & Spotlight-style tool-ROI audit CLI.
+
+Tiers:
+  Tier 1 · Silent-Blindness, Vector-Noise & Token-Tax Gate (<5s, $0, deterministic)
+  Tier 2 · Real-Life A/B Recall & Living Model Quality Eval (~15-30s, $0)
+  Tier 3 · Spotlight-Style Real-World Adoption & Kill-Switch Audit (<3s, $0)
+
+Usage:
+  entity-eval [--tier 1|2|3|all] [--days 7] [--json] [--save]
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+HOST = socket.gethostname().split(".")[0]
+IS_BACKDESK = HOST == "backdesk"
+
+LOCAL_STATE_DIR = (
+    HOME / "Mac-Live/Documents/_state"
+    if IS_BACKDESK
+    else HOME / "Cloud/Documents/_state"
+)
+ENTITY_HOME = HOME / ".entity"
+PROBES_PATH = ENTITY_HOME / "eval-probes.json"
+HISTORY_PATH = ENTITY_HOME / "eval-history.jsonl"
+
+CALENDAR_DB = HOME / "Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb"
+NOTES_DB = HOME / "Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"
+BIRDCLAW_DB = HOME / ".birdclaw/birdclaw.sqlite"
+MAC_LIVE_RECALL_DB = ENTITY_HOME / "mac-live-recall.sqlite"
+VEC_DB = ENTITY_HOME / "recall_vec.sqlite"
+
+COCOA_EPOCH = datetime.datetime(2001, 1, 1, tzinfo=datetime.timezone.utc)
+
+NEGATIVE_PROBES = [
+    "xyzzy_nonexistent_991",
+    "backplane",
+    "qwerty_void_token_882",
+]
+
+BANNED_META_FILLER = [
+    "the bundle",
+    "the snapshot",
+    "no completion evidence",
+    "no clean checkpoint",
+    "completion state is",
+]
+
+TRACKED_TOOLS = [
+    "entity-recall",
+    "entity-state",
+    "entity-day",
+    "entity-files",
+    "birdclaw",
+    "MODEL.md",
+    "STATE.md",
+    "imsg",
+    "memo",
+    "gwscli",
+    "peekaboo",
+    "agent-browser",
+]
+
+FILE_TRACKED_TOOLS = {"MODEL.md", "STATE.md"}
+
+STOPWORDS = {
+    "about", "above", "after", "again", "against", "because", "before", "being",
+    "below", "between", "could", "doing", "during", "every", "first", "found",
+    "from", "further", "having", "https", "http", "into", "just", "like", "make",
+    "many", "more", "most", "much", "must", "only", "other", "over", "same",
+    "should", "since", "some", "such", "than", "that", "their", "them", "then",
+    "there", "these", "they", "this", "those", "through", "under", "until",
+    "very", "want", "were", "what", "when", "where", "which", "while", "with",
+    "would", "your", "also", "been", "call", "each", "even", "file", "good",
+    "have", "here", "know", "last", "list", "made", "need", "next", "note",
+    "notes", "page", "part", "take", "time", "used", "using", "well", "will",
+    "work", "year", "years", "true", "false", "null", "none", "image", "photo",
+}
+
+ENTITY_EXCLUDE_PATH_RE = re.compile(
+    r"(?:entity-flow|/Documents/entity(?:/|$)|-Users-shunyaekam-Documents-entity(?:-|$|/)|/entity/\.claude/worktrees)"
+)
+ENTITY_EXCLUDE_TEXT_RE = re.compile(
+    r"(?:Build Thread|scripts/entity-|entity-eval|entity-dream|entity_recall_|Review entity plan|dev\.entity\.|/Documents/entity(?:/|[\"'\s]|$)|\.local/bin/entity-)"
+)
+
+FRICTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("Command exited with code != 0", re.compile(r"Command exited with code (?!0\b)(\d+)")),
+    ("OperationalError", re.compile(r"\bOperationalError\b(?::\s*([^\n\"\\]{0,80}))?")),
+    ("PermissionError", re.compile(r"\bPermissionError\b(?::\s*([^\n\"\\]{0,80}))?")),
+    ("Resource deadlock", re.compile(r"Resource deadlock(?: avoided)?")),
+    ("not found", re.compile(r"(?:command not found|No such file or directory|ModuleNotFoundError[^\n\"\\]{0,60}|(?<!\w)not found(?!\w))", re.IGNORECASE)),
+]
+
+
+def build_tool_regex(tool: str) -> re.Pattern[str]:
+    escaped = re.escape(tool)
+    if tool in FILE_TRACKED_TOOLS:
+        return re.compile(rf"(?<![\w-]){escaped}(?![\w.-])")
+    if tool == "memo":
+        # Avoid false positives like "memo.txt", "memoize", "memory"
+        return re.compile(rf"(?:^|[;&|(\n]\s*|\$\(\s*|/bin/|/local/bin/|/opt/homebrew/bin/){escaped}(?=\s|$|[;&|)\n])")
+    return re.compile(rf"(?<![\w.-]){escaped}(?![\w.-])")
+
+
+TOOL_REGEXES: dict[str, re.Pattern[str]] = {t: build_tool_regex(t) for t in TRACKED_TOOLS}
+
+COS_TAG_RE = re.compile(r"\[cos=[0-9.]+\]")
+PROVENANCE_RE = re.compile(
+    r"\[(?:t3|git|cal|note|mail|pdf|chat|file|media|x|imsg|entity-state|office)[^\]]*\]",
+    re.IGNORECASE,
+)
+
+
+def count_clean_alnum(text: str) -> int:
+    """Count alphanumeric characters after stripping [cos=...] tags, \\ufffc, punctuation, and whitespace."""
+    cleaned = COS_TAG_RE.sub("", text or "")
+    cleaned = cleaned.replace("\ufffc", "")
+    return sum(1 for ch in cleaned if ch.isalnum())
+
+
+def now_utc() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def format_age_hours(mtime: float | None, now_ts: float | None = None) -> str:
+    if mtime is None:
+        return "missing"
+    ref = now_ts if now_ts is not None else time.time()
+    age_s = max(0.0, ref - mtime)
+    if age_s < 3600:
+        return f"{int(age_s // 60)}m"
+    return f"{age_s / 3600:.1f}h"
+
+
+def open_sqlite_ro(path: Path) -> sqlite3.Connection:
+    """Open SQLite DB strictly read-only, falling back to temp copy if immutable/locked fails."""
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3.0)
+        con.execute("SELECT 1").fetchone()
+        return con
+    except sqlite3.Error:
+        con = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, timeout=3.0)
+        con.execute("SELECT 1").fetchone()
+        return con
+
+
+def read_live_calendar_events(
+    cal_db: Path = CALENDAR_DB,
+    days: int = 7,
+    ref_utc: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Read upcoming Calendar events for the next `days` days from Apple Calendar SQLite."""
+    if not cal_db.exists():
+        return {"ok": False, "error": f"missing: {cal_db}", "events": [], "count": 0}
+    ref = ref_utc or now_utc()
+    start_cf = (ref - COCOA_EPOCH).total_seconds()
+    end_cf = start_cf + days * 86400
+    events_map: dict[tuple[str, str], dict[str, str]] = {}
+    try:
+        con = open_sqlite_ro(cal_db)
+        try:
+            tables = {
+                r[0]
+                for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "CalendarItem" in tables:
+                cols = {r[1] for r in con.execute("PRAGMA table_info(CalendarItem)").fetchall()}
+                status_sel = "ci.status" if "status" in cols else "0"
+                rows = con.execute(
+                    f"""
+                    SELECT ci.summary, ci.start_date, {status_sel}, COALESCE(c.title, '')
+                    FROM CalendarItem ci
+                    LEFT JOIN Calendar c ON ci.calendar_id = c.ROWID
+                    WHERE ci.start_date >= ? AND ci.start_date <= ?
+                      AND ci.summary IS NOT NULL AND trim(ci.summary) != ''
+                    ORDER BY ci.start_date ASC
+                    """,
+                    (start_cf, end_cf),
+                ).fetchall()
+                for summary, start_d, status, cal_title in rows:
+                    if status == 3:  # canceled
+                        continue
+                    dt = COCOA_EPOCH + datetime.timedelta(seconds=float(start_d))
+                    d_str = dt.strftime("%Y-%m-%d")
+                    title = str(summary).strip()
+                    events_map.setdefault(
+                        (title.lower(), d_str),
+                        {"date": d_str, "summary": title, "calendar": str(cal_title)},
+                    )
+            if "OccurrenceCache" in tables and "CalendarItem" in tables:
+                rows = con.execute(
+                    """
+                    SELECT ci.summary, oc.occurrence_start_date, COALESCE(c.title, '')
+                    FROM OccurrenceCache oc
+                    JOIN CalendarItem ci ON oc.event_id = ci.ROWID
+                    LEFT JOIN Calendar c ON oc.calendar_id = c.ROWID
+                    WHERE oc.occurrence_start_date >= ? AND oc.occurrence_start_date <= ?
+                      AND ci.summary IS NOT NULL AND trim(ci.summary) != ''
+                    ORDER BY oc.occurrence_start_date ASC
+                    """,
+                    (start_cf, end_cf),
+                ).fetchall()
+                for summary, start_d, cal_title in rows:
+                    dt = COCOA_EPOCH + datetime.timedelta(seconds=float(start_d))
+                    d_str = dt.strftime("%Y-%m-%d")
+                    title = str(summary).strip()
+                    events_map.setdefault(
+                        (title.lower(), d_str),
+                        {"date": d_str, "summary": title, "calendar": str(cal_title)},
+                    )
+        finally:
+            con.close()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "events": [], "count": 0}
+    events = sorted(events_map.values(), key=lambda e: (e["date"], e["summary"].lower()))
+    return {"ok": True, "error": None, "events": events, "count": len(events)}
+
+
+def read_live_notes_count(
+    notes_db: Path = NOTES_DB,
+    days: int = 14,
+    ref_utc: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Count non-deleted Apple Notes modified in the last `days` days."""
+    if not notes_db.exists():
+        return {"ok": False, "error": f"missing: {notes_db}", "count": 0, "sample": []}
+    ref = ref_utc or now_utc()
+    since_cf = (ref - COCOA_EPOCH).total_seconds() - days * 86400
+    try:
+        con = open_sqlite_ro(notes_db)
+        try:
+            row = con.execute(
+                """
+                SELECT COUNT(*)
+                FROM ZICCLOUDSYNCINGOBJECT
+                WHERE ZMODIFICATIONDATE1 >= ?
+                  AND ZTITLE1 IS NOT NULL
+                  AND trim(ZTITLE1) != ''
+                  AND COALESCE(ZMARKEDFORDELETION, 0) = 0
+                """,
+                (since_cf,),
+            ).fetchone()
+            sample = con.execute(
+                """
+                SELECT ZTITLE1
+                FROM ZICCLOUDSYNCINGOBJECT
+                WHERE ZMODIFICATIONDATE1 >= ?
+                  AND ZTITLE1 IS NOT NULL
+                  AND trim(ZTITLE1) != ''
+                  AND COALESCE(ZMARKEDFORDELETION, 0) = 0
+                ORDER BY ZMODIFICATIONDATE1 DESC
+                LIMIT 5
+                """,
+                (since_cf,),
+            ).fetchall()
+        finally:
+            con.close()
+        return {
+            "ok": True,
+            "error": None,
+            "count": int(row[0] if row else 0),
+            "sample": [str(s[0]).strip() for s in sample],
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "count": 0, "sample": []}
+
+
+def extract_markdown_section(md_text: str, heading_pattern: str) -> str:
+    """Return body lines under the first markdown H2 matching heading_pattern."""
+    lines = md_text.splitlines()
+    rx = re.compile(heading_pattern, re.IGNORECASE)
+    in_sec = False
+    out: list[str] = []
+    for line in lines:
+        if re.match(r"^##\s+", line):
+            if in_sec:
+                break
+            if rx.search(line):
+                in_sec = True
+                continue
+        elif in_sec:
+            out.append(line)
+    return "\n".join(out)
+
+
+def check_parity_against_docs(
+    cal_count: int,
+    notes_count: int,
+    day_delta_text: str,
+    model_text: str,
+) -> dict[str, Any]:
+    """Deterministic parity check comparing live Calendar/Notes counts against day-delta.md & MODEL.md."""
+    failures: list[str] = []
+    dd_low = (day_delta_text or "").lower()
+
+    cal_dd_empty = "(no upcoming events" in dd_low or "no upcoming events in next 7 days" in dd_low
+    deadlines_sec = extract_markdown_section(model_text or "", r"Hard Deadlines")
+    deadlines_lines = [
+        ln.strip() for ln in deadlines_sec.splitlines() if ln.strip() and not ln.strip().startswith("---")
+    ]
+    model_cal_none = any(re.match(r"^[-*]?\s*none\b", ln, re.IGNORECASE) for ln in deadlines_lines) or (
+        len(deadlines_lines) == 0 and bool(model_text.strip())
+    )
+
+    if cal_count >= 1 and cal_dd_empty:
+        failures.append(
+            f"Calendar blind spot: live DB has {cal_count} upcoming 7d event(s), but day-delta.md says no upcoming events."
+        )
+    if cal_count >= 1 and model_cal_none:
+        failures.append(
+            f"MODEL.md deadline blind spot: live Calendar has {cal_count} upcoming 7d event(s), but Hard Deadlines says None."
+        )
+
+    notes_dd_empty = "(no recently modified notes)" in dd_low or "no recently modified notes" in dd_low
+    if notes_count >= 1 and notes_dd_empty:
+        failures.append(
+            f"Notes blind spot: live NoteStore has {notes_count} note(s) modified in 14d, but day-delta.md says none."
+        )
+
+    return {
+        "status": "FAIL" if failures else "PASS",
+        "failures": failures,
+        "cal_dd_empty": cal_dd_empty,
+        "model_cal_none": model_cal_none,
+        "notes_dd_empty": notes_dd_empty,
+    }
+
+
+def parse_frontmatter_tax(skill_md: Path) -> tuple[int, int]:
+    """Return (bytes, chars) of name + description from YAML frontmatter of a SKILL.md."""
+    try:
+        text = skill_md.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return (0, 0)
+    if not text.startswith("---"):
+        return (0, 0)
+    end = text.find("\n---", 3)
+    if end == -1:
+        return (0, 0)
+    fm = text[3:end].strip()
+    kept_lines: list[str] = []
+    capture = False
+    for line in fm.splitlines():
+        if re.match(r"^(name|description)\s*:", line):
+            kept_lines.append(line)
+            capture = True
+        elif capture and (line.startswith(" ") or line.startswith("\t")):
+            kept_lines.append(line)
+        else:
+            capture = False
+    block = "\n".join(kept_lines)
+    return (len(block.encode("utf-8")), len(block))
+
+
+def measure_token_tax(
+    home: Path = HOME,
+    threshold_tokens: int = 1500,
+) -> dict[str, Any]:
+    """Measure always-on prompt bytes & estimated tokens (chars/4) per provider."""
+    provider_defs: dict[str, tuple[Path, list[Path]]] = {
+        "gemini": (
+            home / ".gemini/GEMINI.md",
+            sorted((home / ".gemini/skills").glob("entity-*/SKILL.md")) if (home / ".gemini/skills").exists() else [],
+        ),
+        "claude": (
+            home / ".claude/CLAUDE.md",
+            sorted((home / ".claude/skills").glob("entity-*/SKILL.md")) if (home / ".claude/skills").exists() else [],
+        ),
+        "codex": (
+            home / ".codex/AGENTS.md",
+            sorted((home / ".codex/skills").glob("entity-*/SKILL.md")) if (home / ".codex/skills").exists() else [],
+        ),
+    }
+    ag_root = home / ".t3/userdata/providers/antigravity"
+    ag_skills: dict[str, Path] = {}
+    if ag_root.exists():
+        for p in sorted(ag_root.glob("*/config/skills/entity-*/SKILL.md")):
+            ag_skills[p.parent.name] = p
+    provider_defs["antigravity"] = (home / ".gemini/GEMINI.md", list(ag_skills.values()))
+
+    providers: dict[str, dict[str, Any]] = {}
+    any_fail = False
+    for name, (rule_file, skill_files) in provider_defs.items():
+        if rule_file.exists():
+            txt = rule_file.read_text(encoding="utf-8", errors="replace")
+            rule_bytes = len(txt.encode("utf-8"))
+            rule_chars = len(txt)
+        else:
+            rule_bytes = 0
+            rule_chars = 0
+        skill_bytes = 0
+        skill_chars = 0
+        seen: set[str] = set()
+        for sf in skill_files:
+            if sf.parent.name in seen:
+                continue
+            seen.add(sf.parent.name)
+            sb, sc = parse_frontmatter_tax(sf)
+            skill_bytes += sb
+            skill_chars += sc
+        total_bytes = rule_bytes + skill_bytes
+        total_chars = rule_chars + skill_chars
+        total_tokens = int(round(total_chars / 4))
+        status = "FAIL" if total_tokens > threshold_tokens else "PASS"
+        if status == "FAIL":
+            any_fail = True
+        providers[name] = {
+            "rule_file": str(rule_file),
+            "rule_bytes": rule_bytes,
+            "rule_tokens": int(round(rule_chars / 4)),
+            "skill_count": len(seen),
+            "skill_bytes": skill_bytes,
+            "skill_tokens": int(round(skill_chars / 4)),
+            "total_bytes": total_bytes,
+            "total_tokens": total_tokens,
+            "status": status,
+        }
+    return {
+        "status": "FAIL" if any_fail else "PASS",
+        "threshold_tokens": threshold_tokens,
+        "providers": providers,
+    }
+
+
+def probe_backdesk_tier1() -> dict[str, Any]:
+    """Single fast SSH call to inspect Backdesk _state freshness, systemd timers, and disk free GB."""
+    if IS_BACKDESK:
+        state_dir = HOME / "Mac-Live/Documents/_state"
+        files = {}
+        for fn in ("STATE.md", "day-delta.md", "MODEL.md"):
+            p = state_dir / fn
+            files[fn] = p.stat().st_mtime if p.exists() else None
+        du = shutil.disk_usage("/")
+        free_gb = round(du.free / (1024 ** 3), 1)
+        timers = {}
+        for t in ("entity-dream.timer", "entity-files-index.timer"):
+            r = subprocess.run(
+                ["systemctl", "--user", "show", t, "-p", "ActiveState,SubState"],
+                capture_output=True, text=True, timeout=5,
+            )
+            timers[t] = r.stdout.strip().replace("\n", " ") if r.returncode == 0 else "unknown"
+        return {"ok": True, "files": files, "free_gb": free_gb, "timers": timers}
+
+    remote_py = r"""
+import json, os, shutil, subprocess
+from pathlib import Path
+home = Path.home()
+sdir = home / "Mac-Live/Documents/_state"
+files = {}
+for fn in ("STATE.md", "day-delta.md", "MODEL.md"):
+    p = sdir / fn
+    files[fn] = p.stat().st_mtime if p.exists() else None
+du = shutil.disk_usage("/")
+timers = {}
+for t in ("entity-dream.timer", "entity-files-index.timer"):
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "show", t, "-p", "ActiveState,SubState,LastTriggerUSec"],
+            capture_output=True, text=True, timeout=4,
+        )
+        kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
+        timers[t] = kv
+    except Exception as e:
+        timers[t] = {"error": str(e)}
+print(json.dumps({"ok": True, "files": files, "free_gb": round(du.free / (1024**3), 1), "timers": timers}))
+"""
+    try:
+        proc = subprocess.run(
+            [
+                "/usr/bin/ssh",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=4",
+                "backdesk",
+                "python3 -",
+            ],
+            input=remote_py,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return {"ok": False, "error": proc.stderr.strip() or f"ssh exit {proc.returncode}"}
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def check_mac_launchagents() -> list[dict[str, Any]]:
+    if sys.platform != "darwin":
+        return []
+    try:
+        proc = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=5)
+        if proc.returncode != 0:
+            return []
+    except Exception:
+        return []
+    agents: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        pid, exit_code, label = parts
+        if label.startswith("dev.entity."):
+            try:
+                code_int = int(exit_code)
+            except ValueError:
+                code_int = -1
+            agents.append({
+                "label": label,
+                "pid": pid,
+                "exit_code": code_int,
+                "status": "PASS" if code_int == 0 else "WARN",
+            })
+    return sorted(agents, key=lambda a: a["label"])
+
+
+def run_entity_recall_json(query: str, source: str = "", limit: int = 10, timeout: int = 15) -> dict[str, Any]:
+    cmd = ["entity-recall", query, "-n", str(limit), "--json"]
+    if source:
+        cmd.extend(["--source", source])
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        wall_ms = int(round((time.monotonic() - t0) * 1000))
+        if proc.returncode != 0:
+            return {"ok": False, "error": proc.stderr.strip() or f"exit {proc.returncode}", "hits": [], "elapsed_ms": wall_ms}
+        data = json.loads(proc.stdout)
+        data["ok"] = True
+        data["wall_ms"] = wall_ms
+        data.setdefault("elapsed_ms", wall_ms)
+        return data
+    except Exception as exc:
+        wall_ms = int(round((time.monotonic() - t0) * 1000))
+        return {"ok": False, "error": str(exc), "hits": [], "elapsed_ms": wall_ms}
+
+
+def run_vector_noise_probe(queries: list[str] | None = None) -> dict[str, Any]:
+    qs = queries or NEGATIVE_PROBES
+    junk_hits: list[dict[str, Any]] = []
+    per_query: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futs = {q: pool.submit(run_entity_recall_json, q, "", 10, 15) for q in qs}
+        for q, fut in futs.items():
+            res = fut.result()
+            if not res.get("ok"):
+                errors.append(f"{q}: {res.get('error')}")
+                per_query.append({"query": q, "ok": False, "count": 0, "junk_count": 0, "elapsed_ms": res.get("elapsed_ms", 0)})
+                continue
+            hits = res.get("hits", [])
+            q_junk = 0
+            for h in hits:
+                if h.get("source") == "media":
+                    continue
+                alnum = count_clean_alnum(f"{h.get('title', '')} {h.get('snippet', '')}")
+                if alnum < 15:
+                    q_junk += 1
+                    junk_hits.append({
+                        "query": q,
+                        "uri": h.get("uri", ""),
+                        "source": h.get("source", ""),
+                        "title": (h.get("title") or "")[:40],
+                        "snippet": (h.get("snippet") or "")[:60],
+                        "alnum": alnum,
+                        "cosine": h.get("cosine"),
+                    })
+            per_query.append({
+                "query": q,
+                "ok": True,
+                "count": len(hits),
+                "junk_count": q_junk,
+                "elapsed_ms": res.get("elapsed_ms", 0),
+            })
+
+    status = "FAIL" if (junk_hits or errors) else "PASS"
+    return {
+        "status": status,
+        "queries": per_query,
+        "junk_count": len(junk_hits),
+        "junk_hits": junk_hits[:12],
+        "errors": errors,
+    }
+
+
+def run_tier1() -> dict[str, Any]:
+    t0 = time.monotonic()
+    now_ts = time.time()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        bd_fut = pool.submit(probe_backdesk_tier1)
+        noise_fut = pool.submit(run_vector_noise_probe)
+        agents_fut = pool.submit(check_mac_launchagents)
+        cal_res = read_live_calendar_events()
+        notes_res = read_live_notes_count()
+        bd = bd_fut.result()
+        noise = noise_fut.result()
+        agents = agents_fut.result()
+
+    local_files: dict[str, dict[str, Any]] = {}
+    limits_h = {"STATE.md": 2.0, "day-delta.md": 2.0, "MODEL.md": 24.0}
+    texts: dict[str, str] = {}
+    stale_failures: list[str] = []
+    for fn, max_h in limits_h.items():
+        p = LOCAL_STATE_DIR / fn
+        if p.exists():
+            mt = p.stat().st_mtime
+            age_h = max(0.0, (now_ts - mt) / 3600.0)
+            texts[fn] = p.read_text(encoding="utf-8", errors="replace")
+            st = "FAIL" if age_h > max_h else "PASS"
+            if st == "FAIL":
+                stale_failures.append(f"local {fn} is {age_h:.1f}h old (limit <{max_h:g}h)")
+            bd_mt = bd.get("files", {}).get(fn) if bd.get("ok") else None
+            bd_age_h = max(0.0, (now_ts - bd_mt) / 3600.0) if bd_mt else None
+            if bd_age_h is not None and bd_age_h > max_h:
+                stale_failures.append(f"backdesk {fn} is {bd_age_h:.1f}h old (limit <{max_h:g}h)")
+                st = "FAIL"
+            local_files[fn] = {
+                "local_age": format_age_hours(mt, now_ts),
+                "backdesk_age": format_age_hours(bd_mt, now_ts) if bd.get("ok") else "unreachable",
+                "limit_h": max_h,
+                "status": st,
+            }
+        else:
+            texts[fn] = ""
+            stale_failures.append(f"local {fn} missing at {p}")
+            local_files[fn] = {"local_age": "missing", "backdesk_age": "?", "limit_h": max_h, "status": "FAIL"}
+
+    parity = check_parity_against_docs(
+        cal_count=cal_res.get("count", 0) if cal_res.get("ok") else 0,
+        notes_count=notes_res.get("count", 0) if notes_res.get("ok") else 0,
+        day_delta_text=texts.get("day-delta.md", ""),
+        model_text=texts.get("MODEL.md", ""),
+    )
+
+    token_tax = measure_token_tax()
+
+    mac_free_gb = round(shutil.disk_usage("/").free / (1024 ** 3), 1)
+    bd_free_gb = bd.get("free_gb") if bd.get("ok") else None
+    agent_warns = [a for a in agents if a["status"] != "PASS"]
+    timer_issues: list[str] = []
+    if bd.get("ok"):
+        for tn, tv in bd.get("timers", {}).items():
+            if isinstance(tv, dict):
+                if tv.get("ActiveState") != "active":
+                    timer_issues.append(f"{tn}={tv.get('ActiveState', 'unknown')}")
+            elif "active" not in str(tv):
+                timer_issues.append(f"{tn}={tv}")
+    else:
+        timer_issues.append(f"backdesk unreachable: {bd.get('error', '?')}")
+
+    fleet_status = "PASS"
+    if mac_free_gb < 10 or (bd_free_gb is not None and bd_free_gb < 10):
+        fleet_status = "FAIL"
+    elif agent_warns or timer_issues or mac_free_gb < 20 or (bd_free_gb is not None and bd_free_gb < 20):
+        fleet_status = "WARN"
+
+    overall = "PASS"
+    if (
+        parity["status"] == "FAIL"
+        or noise["status"] == "FAIL"
+        or token_tax["status"] == "FAIL"
+        or stale_failures
+        or fleet_status == "FAIL"
+    ):
+        overall = "FAIL"
+    elif fleet_status == "WARN":
+        overall = "WARN"
+
+    return {
+        "status": overall,
+        "elapsed_ms": int(round((time.monotonic() - t0) * 1000)),
+        "parity": {
+            **parity,
+            "live_calendar_7d": cal_res.get("count", 0) if cal_res.get("ok") else None,
+            "calendar_events": cal_res.get("events", [])[:8],
+            "calendar_error": cal_res.get("error"),
+            "live_notes_14d": notes_res.get("count", 0) if notes_res.get("ok") else None,
+            "notes_error": notes_res.get("error"),
+            "freshness": local_files,
+            "stale_failures": stale_failures,
+        },
+        "vector_noise": noise,
+        "token_tax": token_tax,
+        "fleet": {
+            "status": fleet_status,
+            "mac_free_gb": mac_free_gb,
+            "backdesk_free_gb": bd_free_gb,
+            "backdesk_ok": bool(bd.get("ok")),
+            "backdesk_error": bd.get("error"),
+            "launchagents": agents,
+            "timers": bd.get("timers", {}),
+            "timer_issues": timer_issues,
+        },
+    }
+
+
+def extract_distinctive_phrase(text: str, max_words: int = 3) -> str:
+    """Extract a distinctive 2-3 word phrase suitable for an unambiguous recall probe."""
+    cleaned = re.sub(r"https?://\S+", " ", text or "")
+    cleaned = re.sub(r"[^A-Za-z0-9\s-]", " ", cleaned)
+    words = [
+        w for w in cleaned.split()
+        if len(w) >= 4 and w.lower() not in STOPWORDS and not w.isdigit()
+    ]
+    if len(words) < 2:
+        words = [w for w in cleaned.split() if len(w) >= 3 and w.lower() not in STOPWORDS]
+    return " ".join(words[:max_words])
+
+
+def generate_local_probes(probes_path: Path = PROBES_PATH) -> list[dict[str, Any]]:
+    """Auto-generate 15 grounded private eval probes (5 symbolic, 5 media, 5 A/B vs mdfind)."""
+    probes: list[dict[str, Any]] = []
+
+    # 1. Pull 1 PDF, 1 Mail, 1 File + 5 A/B candidates from Backdesk recall.sqlite via single fast SSH call
+    remote_py = r"""
+import json, sqlite3
+from pathlib import Path
+db = Path.home() / ".entity/recall.sqlite"
+con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+out = {}
+for src in ("pdf", "mail", "file"):
+    row = con.execute(
+        '''
+        SELECT uri, title, substr(body, 1, 500), path
+        FROM items
+        WHERE source = ? AND superseded_at IS NULL AND length(body) >= 120
+        LIMIT 1
+        ''',
+        (src,),
+    ).fetchone()
+    if row:
+        out[src] = {"uri": row[0], "title": row[1], "snippet": row[2], "path": row[3]}
+ab_rows = con.execute(
+    '''
+    SELECT uri, title, substr(body, 1, 300), path
+    FROM items
+    WHERE source = 'pdf' AND superseded_at IS NULL AND uri LIKE 'pdf://~/Mac-Live/Documents/%' AND length(body) >= 120
+    LIMIT 60
+    '''
+).fetchall()
+out["ab_pdfs"] = [{"uri": r[0], "title": r[1], "snippet": r[2], "path": r[3]} for r in ab_rows]
+print(json.dumps(out))
+"""
+    bd_samples: dict[str, dict[str, str]] = {}
+    if not IS_BACKDESK:
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "backdesk", "python3 -"],
+                input=remote_py,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                bd_samples = json.loads(proc.stdout.strip().splitlines()[-1])
+        except Exception:
+            bd_samples = {}
+    else:
+        try:
+            db = HOME / ".entity/recall.sqlite"
+            if db.exists():
+                con = open_sqlite_ro(db)
+                for src in ("pdf", "mail", "file"):
+                    row = con.execute(
+                        "SELECT uri, title, substr(body, 1, 500), path FROM items WHERE source=? AND superseded_at IS NULL AND length(body) >= 120 ORDER BY event_ts DESC LIMIT 1",
+                        (src,),
+                    ).fetchone()
+                    if row:
+                        bd_samples[src] = {"uri": row[0], "title": row[1], "snippet": row[2], "path": row[3]}
+                con.close()
+        except Exception:
+            pass
+
+    for src in ("pdf", "mail", "file"):
+        s = bd_samples.get(src)
+        if s:
+            q = extract_distinctive_phrase(f"{s.get('title', '')} {s.get('snippet', '')}", 3)
+            if q:
+                probes.append({
+                    "id": f"sym_{src}",
+                    "kind": "symbolic",
+                    "source": src,
+                    "query": q,
+                    "expected_uri_substr": s["uri"][:80],
+                })
+
+    # Local X bookmark probe from birdclaw.sqlite
+    if BIRDCLAW_DB.exists():
+        try:
+            con = open_sqlite_ro(BIRDCLAW_DB)
+            row = con.execute(
+                "SELECT id, text FROM tweets WHERE length(text) >= 80 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            con.close()
+            if row:
+                q = extract_distinctive_phrase(str(row[1]), 3)
+                if q:
+                    probes.append({
+                        "id": "sym_x",
+                        "kind": "symbolic",
+                        "source": "x",
+                        "query": q,
+                        "expected_uri_substr": str(row[0]),
+                    })
+        except Exception:
+            pass
+
+    # Local Apple Note probe from mac-live-recall.sqlite
+    if MAC_LIVE_RECALL_DB.exists():
+        try:
+            con = open_sqlite_ro(MAC_LIVE_RECALL_DB)
+            row = con.execute(
+                "SELECT uri, title, substr(body, 1, 400) FROM notes WHERE length(body) >= 100 ORDER BY pk DESC LIMIT 1"
+            ).fetchone()
+            con.close()
+            if row:
+                q = extract_distinctive_phrase(f"{row[1]} {row[2]}", 3)
+                if q:
+                    probes.append({
+                        "id": "sym_note",
+                        "kind": "symbolic",
+                        "source": "note",
+                        "query": q,
+                        "expected_uri_substr": str(row[0]),
+                    })
+        except Exception:
+            pass
+
+    # Pad symbolic probes to 5 if any local source was unavailable
+    fallback_symbolic = [
+        {"id": "sym_fb1", "kind": "symbolic", "source": "note", "query": "Physics Workbench", "expected_source": "note"},
+        {"id": "sym_fb2", "kind": "symbolic", "source": "x", "query": "quantum computer qubits", "expected_source": "x"},
+        {"id": "sym_fb3", "kind": "symbolic", "source": "pdf", "query": "statement of intent", "expected_source": "pdf"},
+    ]
+    for fb in fallback_symbolic:
+        if sum(1 for p in probes if p["kind"] == "symbolic") >= 5:
+            break
+        probes.append(fb)
+
+    # 2. 5 visual/media probes (mix of natural visual scenes + real location if present)
+    media_queries = [
+        "sunset beach",
+        "mountain landscape",
+        "whiteboard notes",
+        "laptop coffee desk",
+        "city street night",
+    ]
+    if VEC_DB.exists():
+        try:
+            con = open_sqlite_ro(VEC_DB)
+            row = con.execute(
+                "SELECT title, snippet FROM vec_items WHERE source='media' AND snippet LIKE '% in %' LIMIT 1"
+            ).fetchone()
+            con.close()
+            if row and " in " in str(row[1]):
+                loc = str(row[1]).split(" in ", 1)[1].split(",")[0].strip()
+                if loc and len(loc) >= 3:
+                    media_queries[-1] = f"photo {loc}"
+        except Exception:
+            pass
+    for idx, mq in enumerate(media_queries[:5], 1):
+        probes.append({
+            "id": f"media_{idx}",
+            "kind": "media",
+            "source": "media",
+            "query": mq,
+            "expected_source": "media",
+        })
+
+    # 3. 5 cross-source A/B probes vs macOS mdfind (zero disk walking: use recall.sqlite PDFs + mdfind + mail/note)
+    seen_queries: set[str] = set()
+    ab_added = 0
+    for row in bd_samples.get("ab_pdfs", []):
+        p_name = Path(str(row.get("path") or row.get("uri") or "")).name
+        if "#" in p_name:
+            p_name = p_name.split("#", 1)[0]
+        if not p_name or p_name.lower() in seen_queries:
+            continue
+        stem = Path(p_name).stem.replace("_", " ").replace("-", " ")
+        q = extract_distinctive_phrase(stem, 3)
+        if not q or len(q) < 8 or q.lower() in seen_queries:
+            continue
+        seen_queries.add(p_name.lower())
+        seen_queries.add(q.lower())
+        ab_added += 1
+        probes.append({
+            "id": f"ab_pdf_{ab_added}",
+            "kind": "ab",
+            "source": "",
+            "query": q,
+            "expected_path_substr": Path(p_name).stem[:24],
+        })
+        if ab_added >= 3:
+            break
+
+    # Add 1 Mail + 1 Note A/B probe (tests cross-source advantage over Spotlight!)
+    mail_s = bd_samples.get("mail")
+    if mail_s:
+        mq = extract_distinctive_phrase(f"{mail_s.get('title', '')} {mail_s.get('snippet', '')}", 3)
+        if mq:
+            probes.append({
+                "id": "ab_mail",
+                "kind": "ab",
+                "source": "",
+                "query": mq,
+                "expected_uri_substr": mail_s["uri"][:80],
+                "expected_path_substr": mail_s["uri"].split("/")[-1][:24],
+            })
+    if MAC_LIVE_RECALL_DB.exists():
+        try:
+            con = open_sqlite_ro(MAC_LIVE_RECALL_DB)
+            row = con.execute(
+                "SELECT uri, title, substr(body, 1, 300) FROM notes WHERE length(body) >= 120 AND length(title) >= 6 LIMIT 1 OFFSET 5"
+            ).fetchone()
+            con.close()
+            if row:
+                nq = extract_distinctive_phrase(f"{row[1]} {row[2]}", 3)
+                if nq:
+                    probes.append({
+                        "id": "ab_note",
+                        "kind": "ab",
+                        "source": "",
+                        "query": nq,
+                        "expected_uri_substr": str(row[0]),
+                        "expected_path_substr": str(row[1])[:24],
+                    })
+        except Exception:
+            pass
+
+    while sum(1 for p in probes if p["kind"] == "ab") < 5:
+        n = sum(1 for p in probes if p["kind"] == "ab") + 1
+        fb_q = ["statement intent", "pcb safety", "redshift curvature", "resume", "entity recall"][n - 1]
+        probes.append({
+            "id": f"ab_fb_{n}",
+            "kind": "ab",
+            "source": "",
+            "query": fb_q,
+            "expected_path_substr": fb_q.split()[0],
+        })
+
+    probes_path.parent.mkdir(parents=True, exist_ok=True)
+    probes_path.write_text(json.dumps({"generated_at": now_utc().isoformat(), "probes": probes}, indent=2) + "\n")
+    try:
+        os.chmod(probes_path, 0o600)
+    except OSError:
+        pass
+    return probes
+
+
+def load_or_create_probes(probes_path: Path = PROBES_PATH) -> list[dict[str, Any]]:
+    if probes_path.exists():
+        try:
+            data = json.loads(probes_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("probes"), list) and data["probes"]:
+                return data["probes"]
+        except Exception:
+            pass
+    return generate_local_probes(probes_path)
+
+
+def run_mdfind(query: str, limit: int = 5, timeout: int = 5) -> tuple[list[str], int]:
+    mdfind_bin = shutil.which("mdfind")
+    if not mdfind_bin:
+        return ([], 0)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run([mdfind_bin, query], capture_output=True, text=True, timeout=timeout)
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        if proc.returncode != 0:
+            return ([], elapsed_ms)
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()][:limit]
+        return (lines, elapsed_ms)
+    except Exception:
+        return ([], int(round((time.monotonic() - t0) * 1000)))
+
+
+def evaluate_model_md_rubric(
+    model_text: str,
+    live_cal_events: list[dict[str, str]] | None = None,
+    today: datetime.date | None = None,
+) -> dict[str, Any]:
+    """5 deterministic signal-quality checks for MODEL.md."""
+    ref_today = today or datetime.date.today()
+    lines = model_text.splitlines()
+    checks: list[dict[str, Any]] = []
+
+    # 1. Line cap <= 120
+    c1_pass = 0 < len(lines) <= 120
+    checks.append({
+        "name": "line_cap_120",
+        "status": "PASS" if c1_pass else "FAIL",
+        "detail": f"{len(lines)} lines (limit <= 120)",
+    })
+
+    # 2. Zero expired dates in Hard Deadlines
+    deadlines_sec = extract_markdown_section(model_text, r"Hard Deadlines")
+    expired: list[str] = []
+    for ds in re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", deadlines_sec):
+        try:
+            d = datetime.date.fromisoformat(ds)
+            if d < ref_today:
+                expired.append(ds)
+        except ValueError:
+            pass
+    checks.append({
+        "name": "no_expired_deadlines",
+        "status": "PASS" if not expired else "FAIL",
+        "detail": "none" if not expired else f"expired: {', '.join(expired)}",
+    })
+
+    # 3. Zero missed upcoming 7-day Calendar events
+    cal_events = live_cal_events or []
+    missed: list[str] = []
+    dl_low = deadlines_sec.lower()
+    if cal_events:
+        for ev in cal_events:
+            summary = ev.get("summary", "").strip()
+            toks = [t.lower() for t in re.findall(r"[A-Za-z0-9]{3,}", summary) if t.lower() not in STOPWORDS]
+            if not toks:
+                continue
+            if not any(t in dl_low for t in toks[:3]):
+                missed.append(f"{ev.get('date', '')} {summary}".strip())
+    checks.append({
+        "name": "calendar_coverage",
+        "status": "PASS" if not missed else "FAIL",
+        "detail": (
+            f"covers {len(cal_events)}/{len(cal_events)} upcoming event(s)"
+            if not missed
+            else f"missed {len(missed)}/{len(cal_events)}: {', '.join(missed[:3])}"
+        ),
+    })
+
+    # 4. Zero banned bureaucratic meta-filler phrases
+    low_all = model_text.lower()
+    found_filler = [p for p in BANNED_META_FILLER if p in low_all]
+    checks.append({
+        "name": "no_meta_filler",
+        "status": "PASS" if not found_filler else "FAIL",
+        "detail": "clean" if not found_filler else f"found: {', '.join(found_filler)}",
+    })
+
+    # 5. 100% provenance citation coverage on Active Attractors & Tensions bullets
+    attractors_sec = extract_markdown_section(model_text, r"Active Attractors")
+    tensions_sec = extract_markdown_section(model_text, r"Tensions")
+    bullets = [
+        ln.strip()
+        for ln in (attractors_sec + "\n" + tensions_sec).splitlines()
+        if re.match(r"^[-*]\s+", ln.strip())
+    ]
+    uncited = [b[:50] for b in bullets if not PROVENANCE_RE.search(b)]
+    pct = 100.0 if not bullets else round(100.0 * (len(bullets) - len(uncited)) / len(bullets), 1)
+    checks.append({
+        "name": "provenance_coverage_100pct",
+        "status": "PASS" if (bullets and not uncited) else "FAIL",
+        "detail": f"{len(bullets) - len(uncited)}/{len(bullets)} bullets cited ({pct}%)",
+    })
+
+    passed = sum(1 for c in checks if c["status"] == "PASS")
+    return {
+        "status": "PASS" if passed == len(checks) else "FAIL",
+        "passed": passed,
+        "total": len(checks),
+        "checks": checks,
+    }
+
+
+def _hit_matches_probe(hit: dict[str, Any], probe: dict[str, Any]) -> bool:
+    exp_uri = probe.get("expected_uri_substr", "").lower()
+    exp_path = probe.get("expected_path_substr", "").lower()
+    exp_src = probe.get("expected_source", "").lower()
+    uri = str(hit.get("uri", "")).lower()
+    title = str(hit.get("title", "")).lower()
+    src = str(hit.get("source", "")).lower()
+    if exp_uri and exp_uri in uri:
+        return True
+    if exp_path and (exp_path in uri or exp_path in title):
+        return True
+    if not exp_uri and not exp_path and exp_src and src == exp_src:
+        if exp_src == "media":
+            return uri.startswith("media://")
+        return True
+    return False
+
+
+def _pct_ms(values: list[int], pct: float) -> int:
+    if not values:
+        return 0
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int(round((pct / 100.0) * (len(s) - 1)))))
+    return s[idx]
+
+
+def run_tier2() -> dict[str, Any]:
+    t0 = time.monotonic()
+    probes = load_or_create_probes()
+
+    recall_latencies: list[int] = []
+    mdfind_latencies: list[int] = []
+    hits_at_5 = 0
+    total_returned_hits = 0
+    noise_hits = 0
+
+    ab_recall_hits = 0
+    ab_mdfind_hits = 0
+    ab_wins = 0
+    ab_ties = 0
+    ab_losses = 0
+    ab_total = 0
+
+    probe_results: list[dict[str, Any]] = []
+    # Run probes sequentially so latency & hit-rate reflect real single-agent usage
+    # without self-inflicted SSH/SQLite contention on Backdesk.
+    for p in probes:
+        res = run_entity_recall_json(p["query"], p.get("source", ""), 5, 18)
+        lat = int(res.get("elapsed_ms", 0))
+        recall_latencies.append(lat)
+        hits = res.get("hits", []) if res.get("ok") else []
+        matched = any(_hit_matches_probe(h, p) for h in hits[:5])
+        if matched:
+            hits_at_5 += 1
+
+        p_noise = 0
+        req_src = (p.get("source") or "").lower()
+        for h in hits[:5]:
+            total_returned_hits += 1
+            h_src = str(h.get("source", "")).lower()
+            if req_src and h_src != req_src:
+                p_noise += 1
+            elif h_src != "media" and count_clean_alnum(f"{h.get('title', '')} {h.get('snippet', '')}") < 15:
+                p_noise += 1
+        noise_hits += p_noise
+
+        entry: dict[str, Any] = {
+            "id": p["id"],
+            "kind": p["kind"],
+            "query": p["query"],
+            "hit5": matched,
+            "noise": p_noise,
+            "count": len(hits),
+            "latency_ms": lat,
+        }
+        if p["kind"] == "ab":
+            ab_total += 1
+            md_paths, md_ms = run_mdfind(p["query"], 5, 5)
+            mdfind_latencies.append(md_ms)
+            exp_sub = p.get("expected_path_substr", "").lower()
+            md_matched = any(exp_sub in mp.lower() for mp in md_paths) if exp_sub else bool(md_paths)
+            if matched:
+                ab_recall_hits += 1
+            if md_matched:
+                ab_mdfind_hits += 1
+            if matched and not md_matched:
+                ab_wins += 1
+                verdict = "WIN"
+            elif md_matched and not matched:
+                ab_losses += 1
+                verdict = "LOSS"
+            else:
+                ab_ties += 1
+                verdict = "TIE"
+            entry["mdfind_hit5"] = md_matched
+            entry["mdfind_ms"] = md_ms
+            entry["ab_verdict"] = verdict
+        probe_results.append(entry)
+
+    model_path = LOCAL_STATE_DIR / "MODEL.md"
+    model_text = model_path.read_text(encoding="utf-8", errors="replace") if model_path.exists() else ""
+    cal_res = read_live_calendar_events()
+    rubric = evaluate_model_md_rubric(model_text, live_cal_events=cal_res.get("events", []))
+
+    hit_rate = round(100.0 * hits_at_5 / len(probes), 1) if probes else 0.0
+    noise_rate = round(100.0 * noise_hits / total_returned_hits, 1) if total_returned_hits else 0.0
+    ab_win_rate = round(100.0 * ab_wins / ab_total, 1) if ab_total else 0.0
+
+    overall = "PASS"
+    if rubric["status"] == "FAIL" or hit_rate < 60.0 or noise_rate > 20.0:
+        overall = "FAIL"
+    elif hit_rate < 80.0 or noise_rate > 5.0:
+        overall = "WARN"
+
+    return {
+        "status": overall,
+        "elapsed_ms": int(round((time.monotonic() - t0) * 1000)),
+        "probes_path": str(PROBES_PATH),
+        "probe_count": len(probes),
+        "hit_at_5_pct": hit_rate,
+        "hits_at_5": hits_at_5,
+        "noise_at_5_pct": noise_rate,
+        "noise_hits": noise_hits,
+        "total_hits_checked": total_returned_hits,
+        "latency_p50_ms": _pct_ms(recall_latencies, 50),
+        "latency_p95_ms": _pct_ms(recall_latencies, 95),
+        "ab": {
+            "total": ab_total,
+            "recall_hits": ab_recall_hits,
+            "mdfind_hits": ab_mdfind_hits,
+            "wins": ab_wins,
+            "ties": ab_ties,
+            "losses": ab_losses,
+            "win_rate_pct": ab_win_rate,
+            "mdfind_p50_ms": _pct_ms(mdfind_latencies, 50),
+            "mdfind_p95_ms": _pct_ms(mdfind_latencies, 95),
+        },
+        "model_rubric": rubric,
+        "probes": probe_results,
+    }
+
+
+def _parse_iso_ts(val: Any) -> float | None:
+    if not isinstance(val, str) or not val:
+        return None
+    try:
+        s = val.replace("Z", "+00:00")
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def _is_entity_text_or_cwd(path_str: str, header_sample: str, cwds: set[str]) -> bool:
+    if ENTITY_EXCLUDE_PATH_RE.search(path_str):
+        return True
+    for cwd in cwds:
+        if ENTITY_EXCLUDE_PATH_RE.search(cwd):
+            return True
+    if ENTITY_EXCLUDE_TEXT_RE.search(header_sample):
+        return True
+    return False
+
+
+def _extract_tool_fields(obj: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    """
+    Extract (command_strings, path_strings, tool_output_strings) strictly from structured
+    tool calls / tool results — NEVER from system prompts or prose.
+    """
+    cmds: list[str] = []
+    paths: list[str] = []
+    outputs: list[str] = []
+
+    def harvest_args(args: Any) -> None:
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args)
+                if isinstance(parsed, dict):
+                    args = parsed
+                else:
+                    return
+            except Exception:
+                return
+        if not isinstance(args, dict):
+            return
+        for k in ("CommandLine", "command", "cmd", "script"):
+            v = args.get(k)
+            if isinstance(v, str) and v.strip():
+                cmds.append(v)
+        for k in ("Path", "path", "file_path", "target_file"):
+            v = args.get(k)
+            if isinstance(v, str) and v.strip():
+                paths.append(v)
+
+    # Antigravity format
+    tcs = obj.get("tool_calls")
+    if isinstance(tcs, list):
+        for tc in tcs:
+            if isinstance(tc, dict):
+                harvest_args(tc.get("args"))
+    if obj.get("type") in ("GENERIC", "TOOL_RESPONSE", "RUN_COMMAND", "COMMAND_STATUS"):
+        c = obj.get("content")
+        if isinstance(c, str):
+            outputs.append(c)
+
+    # Codex format
+    if obj.get("type") == "response_item":
+        pl = obj.get("payload")
+        if isinstance(pl, dict):
+            pt = pl.get("type")
+            if pt in ("function_call", "custom_tool_call"):
+                harvest_args(pl.get("arguments") or pl.get("input"))
+            elif pt in ("function_call_output", "custom_tool_call_output"):
+                out = pl.get("output")
+                if isinstance(out, str):
+                    outputs.append(out)
+
+    # Claude format
+    msg = obj.get("message")
+    if isinstance(msg, dict):
+        content = msg.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                it = item.get("type")
+                if it == "tool_use":
+                    harvest_args(item.get("input"))
+                elif it == "tool_result":
+                    rc = item.get("content")
+                    if isinstance(rc, str):
+                        outputs.append(rc)
+                    elif isinstance(rc, list):
+                        for sub in rc:
+                            if isinstance(sub, dict) and isinstance(sub.get("text"), str):
+                                outputs.append(sub["text"])
+
+    return cmds, paths, outputs
+
+
+def iter_transcript_files(roots: list[Path], cutoff_ts: float) -> list[Path]:
+    files: list[Path] = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for p in root.rglob("*.jsonl"):
+            s = str(p)
+            if p.name == "transcript_full.jsonl" or "/chunks/" in s:
+                continue
+            if "entity-flow" in s:
+                continue
+            try:
+                if p.stat().st_mtime < cutoff_ts:
+                    continue
+            except OSError:
+                continue
+            files.append(p)
+    return files
+
+
+def scan_adoption_transcripts(
+    roots: list[Path] | None = None,
+    days: int = 7,
+    ref_ts: float | None = None,
+) -> dict[str, Any]:
+    """Tier 3 Spotlight-style audit over strict non-Entity transcripts."""
+    t0 = time.monotonic()
+    now_t = ref_ts if ref_ts is not None else time.time()
+    short_days = max(1, days)
+    long_days = max(14, short_days)
+    cutoff_short = now_t - short_days * 86400
+    cutoff_long = now_t - long_days * 86400
+
+    scan_roots = roots or [
+        HOME / ".t3/userdata/providers/antigravity",
+        HOME / ".codex/sessions",
+        HOME / ".claude/projects",
+    ]
+
+    files = iter_transcript_files(scan_roots, cutoff_long)
+    counts_short: Counter[str] = Counter()
+    counts_long: Counter[str] = Counter()
+    friction_counts: Counter[str] = Counter()
+    friction_examples: dict[str, str] = {}
+
+    scanned = 0
+    excluded_entity = 0
+
+    for fp in files:
+        fp_str = str(fp)
+        if ENTITY_EXCLUDE_PATH_RE.search(fp_str):
+            excluded_entity += 1
+            continue
+        try:
+            raw_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+
+        header_parts: list[str] = []
+        cwds: set[str] = set()
+        parsed_objs: list[tuple[float, dict[str, Any]]] = []
+        file_mtime = fp.stat().st_mtime
+
+        for idx, line in enumerate(raw_lines):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if isinstance(obj.get("cwd"), str):
+                cwds.add(obj["cwd"])
+            if obj.get("type") == "session_meta" and isinstance(obj.get("payload"), dict):
+                pcwd = obj["payload"].get("cwd")
+                if isinstance(pcwd, str):
+                    cwds.add(pcwd)
+            if idx < 20:
+                header_parts.append(line[:1500])
+
+            rec_ts = (
+                _parse_iso_ts(obj.get("timestamp"))
+                or _parse_iso_ts(obj.get("created_at"))
+                or file_mtime
+            )
+            parsed_objs.append((rec_ts, obj))
+
+        if _is_entity_text_or_cwd(fp_str, "\n".join(header_parts)[:16000], cwds):
+            excluded_entity += 1
+            continue
+
+        # Also exclude sessions whose own tool calls build/edit Entity scripts or repo
+        is_entity_builder = False
+        session_records: list[tuple[float, list[str], list[str], list[str]]] = []
+        for rec_ts, obj in parsed_objs:
+            if rec_ts < cutoff_long:
+                continue
+            cmds, paths, outputs = _extract_tool_fields(obj)
+            for p_item in paths:
+                if ENTITY_EXCLUDE_PATH_RE.search(p_item) or "scripts/entity-" in p_item or "entity-eval" in p_item:
+                    is_entity_builder = True
+                    break
+            for c_item in cmds:
+                if "scripts/entity-" in c_item or "entity-eval" in c_item or ".local/bin/entity-" in c_item:
+                    is_entity_builder = True
+                    break
+            if is_entity_builder:
+                break
+            session_records.append((rec_ts, cmds, paths, outputs))
+
+        if is_entity_builder:
+            excluded_entity += 1
+            continue
+
+        scanned += 1
+        for rec_ts, cmds, paths, outputs in session_records:
+            # Only match CLI tools against command strings; match FILE_TRACKED_TOOLS against both cmds and paths
+            cmd_blob = "\n".join(cmds)
+            path_blob = "\n".join(paths)
+            in_short = rec_ts >= cutoff_short
+            for tool in TRACKED_TOOLS:
+                rx = TOOL_REGEXES[tool]
+                hit_count = len(rx.findall(cmd_blob))
+                if tool in FILE_TRACKED_TOOLS and path_blob:
+                    hit_count += len(rx.findall(path_blob))
+                if hit_count > 0:
+                    counts_long[tool] += hit_count
+                    if in_short:
+                        counts_short[tool] += hit_count
+
+            if outputs and in_short:
+                out_blob = "\n".join(outputs)[:6000]
+                for label, rx in FRICTION_PATTERNS:
+                    m = rx.search(out_blob)
+                    if m:
+                        friction_counts[label] += 1
+                        if label not in friction_examples:
+                            snip = m.group(0).strip().replace("\n", " ")[:90]
+                            friction_examples[label] = snip
+
+    tools_report: list[dict[str, Any]] = []
+    for tool in TRACKED_TOOLS:
+        c7 = counts_short[tool]
+        c14 = counts_long[tool]
+        if c7 >= 3:
+            verdict = "KEEP"
+        elif c14 >= 1:
+            verdict = "WATCH"
+        else:
+            verdict = "KILL CANDIDATE"
+        tools_report.append({
+            "tool": tool,
+            f"calls_{short_days}d": c7,
+            f"calls_{long_days}d": c14,
+            "calls_short": c7,
+            "calls_long": c14,
+            "verdict": verdict,
+        })
+
+    top_friction = [
+        {"pattern": label, "count": cnt, "example": friction_examples.get(label, "")}
+        for label, cnt in friction_counts.most_common(3)
+    ]
+
+    kills = sum(1 for t in tools_report if t["verdict"] == "KILL CANDIDATE")
+    keeps = sum(1 for t in tools_report if t["verdict"] == "KEEP")
+    overall = "PASS" if kills == 0 else ("WARN" if keeps > 0 else "FAIL")
+
+    return {
+        "status": overall,
+        "elapsed_ms": int(round((time.monotonic() - t0) * 1000)),
+        "window_days": short_days,
+        "kill_window_days": long_days,
+        "transcripts_scanned": scanned,
+        "transcripts_excluded_entity": excluded_entity,
+        "tools": tools_report,
+        "keep_count": keeps,
+        "watch_count": sum(1 for t in tools_report if t["verdict"] == "WATCH"),
+        "kill_count": kills,
+        "top_friction": top_friction,
+    }
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    out: list[str] = []
+    ts = report.get("timestamp", "")
+    out.append(f"# entity-eval Scorecard ({ts} · host: {report.get('host', HOST)})")
+    out.append(f"- **Overall:** **{report['overall']}** · Tier(s): `{report['tier']}` · Elapsed: `{report['elapsed_ms']}ms`")
+
+    if "tier1" in report:
+        t1 = report["tier1"]
+        out.append("")
+        out.append(f"## Tier 1 · Silent-Blindness, Vector-Noise & Token-Tax — **{t1['status']}** (`{t1['elapsed_ms']}ms`)")
+        par = t1["parity"]
+        out.append(
+            f"- **Live DBs:** Calendar 7d = `{par['live_calendar_7d']}` · Notes 14d = `{par['live_notes_14d']}` · Parity = **{par['status']}**"
+        )
+        for f in par["failures"]:
+            out.append(f"  - FAIL: {f}")
+        for f in par["stale_failures"]:
+            out.append(f"  - STALE: {f}")
+
+        out.append("")
+        out.append("| State File | Local Age | Backdesk Age | Limit | Status |")
+        out.append("| --- | --- | --- | --- | --- |")
+        for fn, info in par["freshness"].items():
+            out.append(f"| `{fn}` | {info['local_age']} | {info['backdesk_age']} | <{info['limit_h']:g}h | **{info['status']}** |")
+
+        vn = t1["vector_noise"]
+        out.append("")
+        out.append(f"- **Vector-Noise Probe:** **{vn['status']}** · junk hits (`<15` alnum, non-media) = `{vn['junk_count']}`")
+        for q in vn["queries"]:
+            out.append(f"  - `{q['query']}`: `{q['count']}` hits · `{q['junk_count']}` junk · `{q['elapsed_ms']}ms`")
+        for jh in vn["junk_hits"][:5]:
+            out.append(f"    - JUNK `{jh['uri']}` title=`{jh['title']}` alnum=`{jh['alnum']}` cos=`{jh.get('cosine')}`")
+
+        tt = t1["token_tax"]
+        out.append("")
+        out.append(f"- **Always-On Prompt Token Tax (limit `<= {tt['threshold_tokens']}`):** **{tt['status']}**")
+        out.append("| Provider | Rule Bytes | Rule Tok | Entity Skills | Skill Tok | Total Tok | Status |")
+        out.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for prov, info in tt["providers"].items():
+            out.append(
+                f"| `{prov}` | {info['rule_bytes']} | {info['rule_tokens']} | {info['skill_count']} | {info['skill_tokens']} | **{info['total_tokens']}** | **{info['status']}** |"
+            )
+
+        fl = t1["fleet"]
+        out.append("")
+        bd_disk = f"{fl['backdesk_free_gb']}G" if fl["backdesk_free_gb"] is not None else "unreachable"
+        out.append(f"- **Fleet Health:** **{fl['status']}** · Mac free = `{fl['mac_free_gb']}G` · Backdesk free = `{bd_disk}`")
+        if fl["launchagents"]:
+            ag_s = ", ".join(f"{a['label']}={a['exit_code']}" for a in fl["launchagents"])
+            out.append(f"  - LaunchAgents: {ag_s}")
+        if fl["timer_issues"]:
+            out.append(f"  - Timers: WARN ({'; '.join(fl['timer_issues'])})")
+        elif fl["timers"]:
+            out.append(f"  - Timers: OK ({', '.join(fl['timers'].keys())})")
+
+    if "tier2" in report:
+        t2 = report["tier2"]
+        ab = t2["ab"]
+        out.append("")
+        out.append(f"## Tier 2 · A/B Recall & MODEL.md Rubric — **{t2['status']}** (`{t2['elapsed_ms']}ms`)")
+        out.append(
+            f"- **Probes (`{t2['probe_count']}`):** Hit@5 = **{t2['hit_at_5_pct']}%** (`{t2['hits_at_5']}/{t2['probe_count']}`) · "
+            f"Noise@5 = **{t2['noise_at_5_pct']}%** (`{t2['noise_hits']}/{t2['total_hits_checked']}`) · "
+            f"Latency p50/p95 = `{t2['latency_p50_ms']}ms` / `{t2['latency_p95_ms']}ms`"
+        )
+        out.append(
+            f"- **A/B vs macOS `mdfind` ({ab['total']} probes):** "
+            f"entity-recall `{ab['recall_hits']}/{ab['total']}` vs mdfind `{ab['mdfind_hits']}/{ab['total']}` · "
+            f"W/T/L = `{ab['wins']}/{ab['ties']}/{ab['losses']}` (Win rate **{ab['win_rate_pct']}%**) · "
+            f"mdfind p50/p95 = `{ab['mdfind_p50_ms']}ms` / `{ab['mdfind_p95_ms']}ms`"
+        )
+        mr = t2["model_rubric"]
+        out.append(f"- **`MODEL.md` Rubric:** **{mr['status']}** (`{mr['passed']}/{mr['total']}` passed)")
+        for c in mr["checks"]:
+            out.append(f"  - **{c['status']}** `{c['name']}`: {c['detail']}")
+
+    if "tier3" in report:
+        t3 = report["tier3"]
+        d_s = t3["window_days"]
+        d_l = t3["kill_window_days"]
+        out.append("")
+        out.append(
+            f"## Tier 3 · Adoption & Kill-Switch Audit — **{t3['status']}** "
+            f"(`{t3['transcripts_scanned']}` non-Entity scanned · `{t3['transcripts_excluded_entity']}` Entity excluded)"
+        )
+        out.append(f"| Tool | Calls ({d_s}d) | Calls ({d_l}d) | Verdict |")
+        out.append("| --- | --- | --- | --- |")
+        for row in t3["tools"]:
+            out.append(f"| `{row['tool']}` | {row['calls_short']} | {row['calls_long']} | **{row['verdict']}** |")
+        out.append(f"- **Summary:** KEEP=`{t3['keep_count']}` · WATCH=`{t3['watch_count']}` · KILL CANDIDATE=`{t3['kill_count']}`")
+        if t3["top_friction"]:
+            out.append("- **Top 3 Agent Friction Patterns:**")
+            for fr in t3["top_friction"]:
+                out.append(f"  - `{fr['pattern']}` (`{fr['count']}x`) — `{fr['example']}`")
+        else:
+            out.append("- **Top 3 Agent Friction Patterns:** none detected in window.")
+
+    return "\n".join(out)
+
+
+def save_history(report: dict[str, Any], history_path: Path = HISTORY_PATH) -> None:
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    summary: dict[str, Any] = {
+        "timestamp": report["timestamp"],
+        "host": report["host"],
+        "tier": report["tier"],
+        "overall": report["overall"],
+        "elapsed_ms": report["elapsed_ms"],
+    }
+    if "tier1" in report:
+        t1 = report["tier1"]
+        summary["t1_status"] = t1["status"]
+        summary["t1_parity"] = t1["parity"]["status"]
+        summary["t1_junk_hits"] = t1["vector_noise"]["junk_count"]
+        summary["t1_max_tokens"] = max(
+            (p["total_tokens"] for p in t1["token_tax"]["providers"].values()), default=0
+        )
+    if "tier2" in report:
+        t2 = report["tier2"]
+        summary["t2_status"] = t2["status"]
+        summary["t2_hit5_pct"] = t2["hit_at_5_pct"]
+        summary["t2_noise5_pct"] = t2["noise_at_5_pct"]
+        summary["t2_ab_win_pct"] = t2["ab"]["win_rate_pct"]
+        summary["t2_model_passed"] = f"{t2['model_rubric']['passed']}/{t2['model_rubric']['total']}"
+    if "tier3" in report:
+        t3 = report["tier3"]
+        summary["t3_status"] = t3["status"]
+        summary["t3_keep"] = t3["keep_count"]
+        summary["t3_watch"] = t3["watch_count"]
+        summary["t3_kill"] = t3["kill_count"]
+        summary["t3_scanned"] = t3["transcripts_scanned"]
+
+    with history_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(summary) + "\n")
+    try:
+        os.chmod(history_path, 0o600)
+    except OSError:
+        pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Entity 3-tier eval & tool-ROI audit CLI")
+    parser.add_argument("--tier", choices=["1", "2", "3", "all"], default="all", help="Which tier(s) to run")
+    parser.add_argument("--days", type=int, default=7, help="Primary window in days for Tier 3 adoption telemetry")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    parser.add_argument("--save", action="store_true", help="Append compact summary to ~/.entity/eval-history.jsonl")
+    args = parser.parse_args(argv)
+
+    t0 = time.monotonic()
+    report: dict[str, Any] = {
+        "timestamp": now_utc().strftime("%Y-%m-%d %H:%M UTC"),
+        "host": HOST,
+        "tier": args.tier,
+    }
+    statuses: list[str] = []
+
+    if args.tier in ("1", "all"):
+        r1 = run_tier1()
+        report["tier1"] = r1
+        statuses.append(r1["status"])
+    if args.tier in ("2", "all"):
+        r2 = run_tier2()
+        report["tier2"] = r2
+        statuses.append(r2["status"])
+    if args.tier in ("3", "all"):
+        r3 = scan_adoption_transcripts(days=args.days)
+        report["tier3"] = r3
+        statuses.append(r3["status"])
+
+    if "FAIL" in statuses:
+        overall = "FAIL"
+    elif "WARN" in statuses:
+        overall = "WARN"
+    else:
+        overall = "PASS"
+    report["overall"] = overall
+    report["elapsed_ms"] = int(round((time.monotonic() - t0) * 1000))
+
+    if args.save:
+        save_history(report)
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_markdown(report))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

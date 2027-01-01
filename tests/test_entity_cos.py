@@ -553,6 +553,184 @@ class TestEntityCos(unittest.TestCase):
             self.assertIn(long_u, ctx)
             self.assertIn("Phone and text channels are both wired", ctx)
 
+    def test_two_stage_triage_push_and_file_rules(self):
+        # Stage 1: Quiet FILE rules
+        newsletter = {
+            "source": "mail",
+            "kind": "mail_unread",
+            "title": "Weekly AI Digest: 50% off inside",
+            "summary": "From newsletter@substack.com: Click here to unsubscribe",
+            "meta": {"sender": "newsletter@substack.com", "labels": ["CATEGORY_PROMOTIONS"]},
+        }
+        tr = entity_cos.triage_event(newsletter)
+        self.assertEqual(tr["decision"], "FILE")
+        self.assertEqual(tr["status"], "filed")
+
+        receipt = {
+            "source": "mail",
+            "kind": "mail_unread",
+            "title": "Your receipt for order #1234",
+            "summary": "From auto-confirm@amazon.com: Order confirmation",
+            "meta": {"sender": "auto-confirm@amazon.com", "body": "Order confirmation for USB cable"},
+        }
+        self.assertEqual(entity_cos.triage_event(receipt)["decision"], "FILE")
+
+        group_noise = {
+            "source": "imsg",
+            "kind": "imsg_group",
+            "title": "the singularity",
+            "summary": "5 unread messages in group the singularity",
+            "meta": {"is_group": True, "sender": "the singularity", "body": "lmao look at this meme"},
+        }
+        tr_grp = entity_cos.triage_event(group_noise)
+        self.assertEqual(tr_grp["decision"], "FILE")
+        self.assertEqual(tr_grp["decision_reason"], "file:imsg_group_chatter")
+
+        heartbeat = {
+            "source": "synthesis",
+            "kind": "cross_silo_synthesis",
+            "title": "Cross-silo (t3, mail)",
+            "summary": "routine heartbeat",
+        }
+        self.assertEqual(entity_cos.triage_event(heartbeat)["decision"], "FILE")
+
+        # Stage 2: Explicit PUSH rules
+        dm = {
+            "source": "imsg",
+            "kind": "imsg_dm",
+            "title": "Mom",
+            "summary": "1 unread message in Mom: Call me when free",
+            "meta": {"is_group": False, "sender": "Mom", "body": "Call me when free"},
+        }
+        self.assertEqual(entity_cos.triage_event(dm)["decision"], "PUSH")
+
+        group_direct = {
+            "source": "imsg",
+            "kind": "imsg_group",
+            "title": "the singularity",
+            "meta": {"is_group": True, "sender": "the singularity", "body": "@aryan are you coming tonight?"},
+        }
+        self.assertEqual(entity_cos.triage_event(group_direct)["decision"], "PUSH")
+
+        human_mail = {
+            "source": "mail",
+            "kind": "mail_urgent",
+            "title": "Interview schedule for Friday",
+            "meta": {"sender": "recruiter@deepmind.com", "body": "Can we confirm 2pm EST?", "labels": ["IMPORTANT"], "urgent": True},
+        }
+        self.assertEqual(entity_cos.triage_event(human_mail)["decision"], "PUSH")
+
+        cal = {
+            "source": "calendar",
+            "kind": "calendar_imminent",
+            "title": "Physics Lab Sync",
+            "summary": "Starts at 14:00 (in 10m)",
+        }
+        self.assertEqual(entity_cos.triage_event(cal)["decision"], "PUSH")
+
+        t3_done = {
+            "source": "t3",
+            "kind": "run_completed",
+            "title": "Entity Hardening (Entity)",
+            "summary": "All unit tests passed.",
+        }
+        self.assertEqual(entity_cos.triage_event(t3_done)["decision"], "PUSH")
+
+        sys_err = {
+            "source": "system",
+            "kind": "disk_error",
+            "title": "Backdesk root disk at 96%",
+            "summary": "Disk full warning on /",
+            "priority": 0.9,
+        }
+        self.assertEqual(entity_cos.triage_event(sys_err)["decision"], "PUSH")
+
+    def test_event_inbox_persistence_and_dispatch_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            inbox = entity_cos.EventInbox(db_path=tmp / "inbox.db")
+
+            # Verify exact required columns exist in inbox_events
+            cols = [r["name"] for r in inbox.query_sql("PRAGMA table_info(inbox_events)")]
+            for req in ("id", "ts", "source", "sender", "title", "body", "category", "priority", "status", "decision_reason"):
+                self.assertIn(req, cols)
+
+            # Enqueue 1 FILE + 1 PUSH event
+            filed_row = inbox.enqueue(
+                {
+                    "dedupe_key": "imsg:grp1",
+                    "source": "imsg",
+                    "kind": "imsg_group",
+                    "title": "the singularity",
+                    "meta": {"is_group": True, "sender": "the singularity", "body": "random chatter"},
+                }
+            )
+            push_row = inbox.enqueue(
+                {
+                    "dedupe_key": "imsg:dm1",
+                    "source": "imsg",
+                    "kind": "imsg_dm",
+                    "title": "Alex",
+                    "meta": {"is_group": False, "sender": "Alex", "body": "Are we still on for 5?"},
+                }
+            )
+            self.assertIsNotNone(filed_row)
+            self.assertIsNotNone(push_row)
+            self.assertEqual(filed_row["status"], "filed")
+            self.assertEqual(push_row["status"], "push_pending")
+
+            # Dedupe prevents duplicate rows
+            self.assertIsNone(
+                inbox.enqueue(
+                    {
+                        "dedupe_key": "imsg:dm1",
+                        "source": "imsg",
+                        "kind": "imsg_dm",
+                        "title": "Alex",
+                    }
+                )
+            )
+
+            # Persistence across fresh EventInbox instance (simulating thread rotation / restart)
+            inbox2 = entity_cos.EventInbox(db_path=tmp / "inbox.db")
+            self.assertEqual(inbox2.counts()["filed"], 1)
+            self.assertEqual(inbox2.counts()["push_pending"], 1)
+            self.assertEqual(len(inbox2.pending_pushes()), 1)
+
+            # Smoke test CoS _run_cos_turn hard fallback when LLM returns NO_REPLY on a PUSH event
+            board = entity_cos.T3Board(t3_db=tmp / "missing_t3.sqlite", board_db=tmp / "board.sqlite")
+
+            class FakeCos:
+                thread_id = "mcp:test-cos"
+                def __init__(self):
+                    self.prompts = []
+                def send_and_stream(self, prompt, on_sentence=None, cancel_event=None, timeout_s=90.0):
+                    self.prompts.append(prompt)
+                    return "NO_REPLY"
+
+            fake_cos = FakeCos()
+            daemon = entity_cos.EntityCosDaemon(cos=fake_cos, board=board, face_bin="/bin/true")
+            daemon.inbox = inbox2
+            spoken = []
+            daemon.speak = lambda txt: spoken.append(txt)
+            daemon._record_cos_turn = lambda: None
+            daemon._maybe_rotate_if_idle = lambda: None
+
+            push_ev = dict(push_row)
+            push_ev["inbox_id"] = push_row["id"]
+            daemon._run_cos_turn("[PROACTIVE_PUSH] test", is_proactive=True, proactive_event=push_ev)
+
+            # Even though FakeCos returned NO_REPLY, fallback spoke aloud and marked event 'pushed'
+            self.assertEqual(len(spoken), 1)
+            self.assertIn("Alex", spoken[0])
+            self.assertEqual(inbox2.counts()["pushed"], 1)
+            self.assertEqual(inbox2.counts()["push_pending"], 0)
+
+            # Acknowledge handled
+            acked = inbox2.ack_events(event_ids=[push_row["id"]])
+            self.assertEqual(acked, 1)
+            self.assertEqual(inbox2.counts()["handled"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

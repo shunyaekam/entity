@@ -52,6 +52,7 @@ COS_TOKEN_PATH = SECRETS_DIR / "cos_token"
 CONFIG_PATH = COS_DIR / "config.json"
 VOICEPRINT_PATH = COS_DIR / "voiceprint.json"
 BOARD_DB_PATH = COS_DIR / "board.sqlite"
+INBOX_DB_PATH = COS_DIR / "inbox.db"
 TURNS_DB_PATH = COS_DIR / "turns.sqlite"
 TURNS_JSONL_PATH = COS_DIR / "turns.jsonl"
 JOURNAL_PATH = COS_DIR / "journal.jsonl"
@@ -88,10 +89,11 @@ SPOKEN RULES (CRISP, NATURAL CHIEF-OF-STAFF VOICE):
 - 1–3 natural spoken sentences: concise for routine checks, fuller when explaining, connecting dots, or proposing next steps. Warm, direct, active voice—never robotic, clipped, or padded with filler ("Sure", "Here's an update").
 - Plain speech only: NO markdown, bullets, tables, code, backticks, URLs, or file paths. Round numbers.
 - Answer directly from hot context (Living Model, recent verbatim conversation, T3 board) without unnecessary tool calls.
-- For deep thread/note/email/past-voice details, call `t3_thread_read`, `entity-recall`, `entity-day`, or `entity-cos history --search "..."`, then summarize naturally in speech.
+- For deep thread/note/email/past-voice/notification details, call `t3_thread_read`, `entity-recall`, `entity-day`, `entity-cos history --search "..."`, or `entity-cos inbox`, then summarize naturally in speech.
 - For thread commands, run `t3_thread_send` / `t3_thread_launch` / `t3_thread_interrupt` / `t3_thread_organize` and confirm in one short sentence.
 - HARD GATE: Never send external messages/emails, spend money, publish, or delete original files without explicit spoken confirmation.
-- `[PROACTIVE_EVENT]` / `[AMBIENT_HEARTBEAT]`: reply `NO_REPLY` unless worth interrupting; else 1 crisp sentence.
+- `[PROACTIVE_PUSH]`: already triaged on the explicit push list. ALWAYS speak ONE crisp, natural 1-sentence alert (who/what + key detail); NEVER reply `NO_REPLY`.
+- `[AMBIENT_HEARTBEAT]`: reply `NO_REPLY` unless genuinely valuable right now; else 1 crisp sentence.
 - `[VOICE]`: answer concisely; reply `NO_REPLY` only for side conversations not addressed to you.
 - `[INTERRUPTED; Aryan heard: ...]`: continue from what he heard without repeating.
 
@@ -1384,7 +1386,13 @@ class AppStreamWatcher:
                         "title": subject[:90],
                         "summary": f"From {sender}: {snippet}",
                         "priority": 0.72 if urgent else 0.45,
-                        "meta": {"thread_id": tid, "sender": sender, "urgent": urgent},
+                        "meta": {
+                            "thread_id": tid,
+                            "sender": sender,
+                            "body": snippet,
+                            "labels": sorted(labels),
+                            "urgent": urgent,
+                        },
                     }
                 )
         return out
@@ -1430,6 +1438,10 @@ class AppStreamWatcher:
             if unread > 0 and (last_at != prev_at or unread > prev_unread):
                 is_group = bool(ch.get("is_group"))
                 name = str(ch.get("display_name") or ch.get("name") or ch.get("identifier") or "iMessage").strip()
+                msg_text = clean_for_speech(str(ch.get("last_message_text") or ch.get("text") or ch.get("snippet") or ""))[:220]
+                summary = f"{unread} unread message{'s' if unread != 1 else ''} in {'group ' if is_group else ''}{name}"
+                if msg_text:
+                    summary = f"{summary}: {msg_text}"
                 key = "imsg:" + hashlib.sha256(f"{cid}:{last_at}:{unread}".encode()).hexdigest()[:14]
                 if self.board.record_dedupe_key(key):
                     out.append(
@@ -1438,9 +1450,16 @@ class AppStreamWatcher:
                             "kind": "imsg_group" if is_group else "imsg_dm",
                             "dedupe_key": key,
                             "title": name[:70],
-                            "summary": f"{unread} unread message{'s' if unread != 1 else ''} in {'group ' if is_group else ''}{name}",
+                            "summary": summary,
                             "priority": 0.45 if is_group else 0.75,
-                            "meta": {"chat_id": cid, "unread_count": unread, "is_group": is_group},
+                            "meta": {
+                                "chat_id": cid,
+                                "sender": name,
+                                "body": msg_text or summary,
+                                "unread_count": unread,
+                                "is_group": is_group,
+                                "mentions_me": bool(ch.get("mentions_me")),
+                            },
                         }
                     )
         return out
@@ -1667,6 +1686,476 @@ class SignalBus:
             "summary": r[6],
             "priority": float(r[7]),
             "meta": meta,
+        }
+
+
+# --------------------------------------------------------------------------- machine-native event inbox & 2-stage triage
+
+_MAIL_NOISE_LABELS = {
+    "CATEGORY_PROMOTIONS",
+    "CATEGORY_SOCIAL",
+    "CATEGORY_UPDATES",
+    "CATEGORY_FORUMS",
+    "SPAM",
+}
+
+_MAIL_NOISE_SENDER_RE = re.compile(
+    r"(no[-_.]?reply|do[-_.]?not[-_.]?reply|newsletter|digest|marketing|promo|promotions|"
+    r"notifications?@|updates?@|mailer-daemon|substack\.com|beehiiv\.com|mailchimp|"
+    r"auto-confirm@amazon|receipts?@|billing@|news@|deals@|offers@)",
+    re.I,
+)
+
+_MAIL_NOISE_TEXT_RE = re.compile(
+    r"\b(unsubscribe|newsletter|weekly digest|daily digest|promo|promotion|% off|sale ends|"
+    r"limited time|order confirmation|your receipt|receipt for|shipping confirmation|"
+    r"out for delivery|has been delivered|delivered:|tracking number|statement is ready|"
+    r"automated notification|view in browser)\b",
+    re.I,
+)
+
+_MAIL_URGENT_OVERRIDE_RE = re.compile(
+    r"\b(urgent|asap|action required|payment failed|card declined|security alert|"
+    r"suspicious sign[- ]?in|fraud|overdue|interview|offer|deadline|verification code)\b",
+    re.I,
+)
+
+_IMSG_DIRECT_OR_URGENT_RE = re.compile(
+    r"(@aryan\b|\baryan\b|\burgent\b|\bemergency\b|\basap\b|\bcall me\b|\b911\b|\bhelp me\b)",
+    re.I,
+)
+
+_SYSTEM_ERROR_RE = re.compile(
+    r"\b(error|fail|failed|failure|crash|crashed|down|offline|disk full|disk space|"
+    r"out of memory|oom|critical|alert|unreachable|panic)\b",
+    re.I,
+)
+
+
+def _extract_event_sender(event: dict[str, Any]) -> str:
+    meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+    sender = str(event.get("sender") or meta.get("sender") or meta.get("from") or meta.get("project") or "").strip()
+    if sender:
+        return sender[:140]
+    summary = str(event.get("summary") or "")
+    m = re.match(r"^From\s+([^:]{1,100}):", summary)
+    if m:
+        return m.group(1).strip()
+    src = str(event.get("source") or "external").strip().lower()
+    if src == "imsg":
+        return str(event.get("title") or "iMessage").strip()[:140]
+    return src
+
+
+def _extract_event_body(event: dict[str, Any]) -> str:
+    meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+    raw = str(event.get("body") or meta.get("body") or event.get("summary") or event.get("snippet") or meta.get("snippet") or "")
+    return clean_for_speech(raw)[:600]
+
+
+def triage_event(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Deterministic two-stage triage for every incoming background event:
+      - Stage 1 (Quiet File): newsletters/promos/receipts, routine group-chat chatter
+        (e.g. 'the singularity' unless Aryan is directly addressed or urgent), and routine
+        zero-change heartbeats -> decision='FILE', status='filed' (0 voice interruption).
+      - Stage 2 (Explicit Push List): 1:1 iMessages, important/actionable emails,
+        upcoming calendar events/deadlines, T3 completions/failures/inputs, and real
+        system/disk/service errors -> decision='PUSH', status='push_pending'.
+    """
+    source = str(event.get("source") or "external").strip().lower() or "external"
+    kind = str(event.get("kind") or "event").strip().lower() or "event"
+    title = str(event.get("title") or kind).strip()
+    sender = _extract_event_sender(event)
+    body = _extract_event_body(event)
+    meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+    try:
+        priority = max(0.0, min(1.0, float(event.get("priority", 0.5))))
+    except (TypeError, ValueError):
+        priority = 0.5
+
+    combined = f"{title} {body}".strip()
+
+    # ---------------- Stage 1: Explicit Quiet-File Rules (never pollute voice thread) ----------------
+    if source == "synthesis" or kind in {"heartbeat", "cross_silo_synthesis", "noop", "zero_change"}:
+        if not meta.get("urgent") and not meta.get("actionable"):
+            return {
+                "decision": "FILE",
+                "status": "filed",
+                "category": "heartbeat",
+                "priority": min(priority, 0.30),
+                "decision_reason": "file:routine_heartbeat",
+            }
+
+    if source == "mail":
+        labels = {str(x).upper() for x in (meta.get("labels") or [])}
+        has_urgent_override = bool(_MAIL_URGENT_OVERRIDE_RE.search(combined))
+        is_noise_label = bool(labels & _MAIL_NOISE_LABELS) and not ("IMPORTANT" in labels and has_urgent_override)
+        is_noise_sender = bool(_MAIL_NOISE_SENDER_RE.search(sender))
+        is_noise_text = bool(_MAIL_NOISE_TEXT_RE.search(combined))
+        if (is_noise_label or is_noise_sender or is_noise_text) and not has_urgent_override:
+            reason = "file:mail_promo_or_receipt"
+            if "newsletter" in combined.lower() or "digest" in combined.lower() or "substack" in sender.lower():
+                reason = "file:mail_newsletter"
+            elif "CATEGORY_PROMOTIONS" in labels:
+                reason = "file:mail_promotion"
+            return {
+                "decision": "FILE",
+                "status": "filed",
+                "category": "mail_noise",
+                "priority": min(priority, 0.25),
+                "decision_reason": reason,
+            }
+
+    if source == "imsg":
+        is_group = bool(meta.get("is_group")) or kind == "imsg_group"
+        if is_group:
+            addressed = bool(meta.get("mentions_me")) or bool(_IMSG_DIRECT_OR_URGENT_RE.search(body))
+            if not addressed:
+                return {
+                    "decision": "FILE",
+                    "status": "filed",
+                    "category": "imsg_group",
+                    "priority": min(priority, 0.25),
+                    "decision_reason": "file:imsg_group_chatter",
+                }
+            return {
+                "decision": "PUSH",
+                "status": "push_pending",
+                "category": "imsg_group_urgent",
+                "priority": max(priority, 0.78),
+                "decision_reason": "push:imsg_group_direct_or_urgent",
+            }
+        # 1:1 direct human iMessage -> Explicit Push List
+        return {
+            "decision": "PUSH",
+            "status": "push_pending",
+            "category": "imsg_dm",
+            "priority": max(priority, 0.80),
+            "decision_reason": "push:imsg_direct_human",
+        }
+
+    # ---------------- Stage 2: Explicit Push List ----------------
+    if source == "mail":
+        urgent = bool(meta.get("urgent")) or bool(_MAIL_URGENT_OVERRIDE_RE.search(combined))
+        return {
+            "decision": "PUSH",
+            "status": "push_pending",
+            "category": "mail_actionable",
+            "priority": max(priority, 0.78 if urgent else 0.65),
+            "decision_reason": "push:mail_urgent" if urgent else "push:mail_actionable",
+        }
+
+    if source == "calendar" or kind in {"calendar_imminent", "deadline", "health_milestone"}:
+        return {
+            "decision": "PUSH",
+            "status": "push_pending",
+            "category": "calendar",
+            "priority": max(priority, 0.85),
+            "decision_reason": "push:calendar_imminent",
+        }
+
+    if source == "t3":
+        if kind in {"run_completed", "run_failed", "waiting_for_input"}:
+            cat = "t3_needs_input" if kind == "waiting_for_input" else ("t3_error" if kind == "run_failed" else "t3_completion")
+            prio = 0.85 if kind == "waiting_for_input" else (0.78 if kind == "run_failed" else 0.68)
+            return {
+                "decision": "PUSH",
+                "status": "push_pending",
+                "category": cat,
+                "priority": max(priority, prio),
+                "decision_reason": f"push:t3_{kind}",
+            }
+        return {
+            "decision": "FILE",
+            "status": "filed",
+            "category": "t3_other",
+            "priority": min(priority, 0.35),
+            "decision_reason": "file:t3_routine",
+        }
+
+    if source in {"system", "ops", "fleet", "monitor", "health"}:
+        is_sys_err = bool(_SYSTEM_ERROR_RE.search(f"{kind} {combined}")) or priority >= 0.75
+        if is_sys_err:
+            return {
+                "decision": "PUSH",
+                "status": "push_pending",
+                "category": "system_error",
+                "priority": max(priority, 0.85),
+                "decision_reason": "push:system_error",
+            }
+        return {
+            "decision": "FILE",
+            "status": "filed",
+            "category": "health_routine" if source == "health" else "system_routine",
+            "priority": min(priority, 0.35),
+            "decision_reason": "file:routine_system_or_health",
+        }
+
+    # Custom/external emitted signals: push only if high priority, else file quietly
+    if priority >= 0.65:
+        return {
+            "decision": "PUSH",
+            "status": "push_pending",
+            "category": source,
+            "priority": priority,
+            "decision_reason": "push:high_priority_signal",
+        }
+    return {
+        "decision": "FILE",
+        "status": "filed",
+        "category": source,
+        "priority": priority,
+        "decision_reason": "file:low_priority_signal",
+    }
+
+
+def format_fallback_push_alert(ev: dict[str, Any]) -> str:
+    """Deterministic 1-sentence spoken fallback if LLM fails/returns NO_REPLY on a PUSH event."""
+    src = str(ev.get("source") or "system").strip().lower()
+    title = clean_for_speech(str(ev.get("title") or "")).strip()
+    sender = clean_for_speech(str(ev.get("sender") or _extract_event_sender(ev))).strip()
+    body = clean_for_speech(str(ev.get("body") or ev.get("summary") or "")).strip()
+    if src == "imsg":
+        return f"New iMessage from {sender or title}."
+    if src == "mail":
+        who = sender or "someone"
+        return f"New email from {who}: {title}."
+    if src == "calendar":
+        return f"Upcoming calendar event: {title}. {body[:80]}".strip()
+    if src == "t3":
+        kind = str(ev.get("kind") or "")
+        if kind == "waiting_for_input":
+            return f"Your T3 thread {title} is waiting for your input."
+        if kind == "run_failed":
+            return f"Your T3 thread {title} hit an error."
+        return f"Your T3 thread {title} just finished."
+    return f"Alert from {src}: {title}."
+
+
+class EventInbox:
+    """
+    Machine-native SQLite background event queue (~/.entity/cos/inbox.db).
+    Persists every incoming signal across thread rotations and restarts with explicit
+    triage status ('push_pending', 'pushed', 'unread', 'filed', 'handled').
+    """
+
+    def __init__(self, db_path: Path = INBOX_DB_PATH):
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _connect(self, readonly: bool = False) -> sqlite3.Connection:
+        if readonly:
+            con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
+        else:
+            con = sqlite3.connect(self.db_path, timeout=2.0)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
+            con.execute("PRAGMA busy_timeout=2000")
+        return con
+
+    def _init_db(self) -> None:
+        with self._lock:
+            con = self._connect()
+            try:
+                con.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS inbox_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts REAL NOT NULL,
+                        dedupe_key TEXT UNIQUE,
+                        source TEXT NOT NULL,
+                        sender TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL,
+                        body TEXT NOT NULL DEFAULT '',
+                        category TEXT NOT NULL DEFAULT 'general',
+                        priority REAL NOT NULL DEFAULT 0.5,
+                        status TEXT NOT NULL DEFAULT 'unread',
+                        decision_reason TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_inbox_status_ts ON inbox_events(status, ts DESC);
+                    CREATE INDEX IF NOT EXISTS idx_inbox_source_ts ON inbox_events(source, ts DESC);
+                    """
+                )
+                con.commit()
+            finally:
+                con.close()
+
+    def enqueue(self, event: dict[str, Any], triage: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Persist a triaged event into inbox_events. Returns row dict or None if deduped."""
+        tr = triage or triage_event(event)
+        ts = float(event.get("ts") or time.time())
+        source = str(event.get("source") or "external").strip().lower() or "external"
+        sender = _extract_event_sender(event)
+        title = str(event.get("title") or event.get("kind") or "event").strip()[:160]
+        body = _extract_event_body(event)
+        category = str(tr.get("category") or source)
+        priority = float(tr.get("priority", event.get("priority", 0.5)))
+        status = str(tr.get("status") or "unread")
+        reason = str(tr.get("decision_reason") or "")
+        dedupe_key = str(event.get("dedupe_key") or "").strip()
+        if not dedupe_key:
+            hour_bucket = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H")
+            dedupe_key = f"inbox:{source}:" + hashlib.sha256(f"{source}:{sender}:{title}:{body[:80]}:{hour_bucket}".encode()).hexdigest()[:16]
+
+        with self._lock:
+            con = self._connect()
+            try:
+                try:
+                    cur = con.execute(
+                        """
+                        INSERT INTO inbox_events(ts, dedupe_key, source, sender, title, body, category, priority, status, decision_reason)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (ts, dedupe_key, source, sender, title, body, category, priority, status, reason),
+                    )
+                    con.commit()
+                    eid = int(cur.lastrowid)
+                except sqlite3.IntegrityError:
+                    return None
+            finally:
+                con.close()
+        return {
+            "id": eid,
+            "ts": ts,
+            "dedupe_key": dedupe_key,
+            "source": source,
+            "sender": sender,
+            "title": title,
+            "body": body,
+            "category": category,
+            "priority": priority,
+            "status": status,
+            "decision_reason": reason,
+            "decision": tr.get("decision", "PUSH" if status == "push_pending" else "FILE"),
+        }
+
+    def mark_status(self, event_id: int, status: str, decision_reason: str | None = None) -> None:
+        with self._lock:
+            con = self._connect()
+            try:
+                if decision_reason is not None:
+                    con.execute(
+                        "UPDATE inbox_events SET status = ?, decision_reason = ? WHERE id = ?",
+                        (status, decision_reason, int(event_id)),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE inbox_events SET status = ? WHERE id = ?",
+                        (status, int(event_id)),
+                    )
+                con.commit()
+            finally:
+                con.close()
+
+    def list_events(
+        self,
+        status: str | None = None,
+        source: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status != "all":
+            if status == "unread":
+                clauses.append("status IN ('unread', 'push_pending')")
+            else:
+                clauses.append("status = ?")
+                params.append(status)
+        if source:
+            clauses.append("source = ?")
+            params.append(source.strip().lower())
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(max(1, min(500, int(limit))))
+        with self._lock:
+            con = self._connect(readonly=True)
+            try:
+                rows = con.execute(
+                    f"""
+                    SELECT id, ts, source, sender, title, body, category, priority, status, decision_reason
+                    FROM inbox_events
+                    {where}
+                    ORDER BY ts DESC, id DESC
+                    LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
+            finally:
+                con.close()
+        return [self._row_to_dict(r) for r in rows]
+
+    def pending_pushes(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            con = self._connect(readonly=True)
+            try:
+                rows = con.execute(
+                    """
+                    SELECT id, ts, source, sender, title, body, category, priority, status, decision_reason
+                    FROM inbox_events
+                    WHERE status = 'push_pending'
+                    ORDER BY ts ASC, id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            finally:
+                con.close()
+        return [self._row_to_dict(r) for r in rows]
+
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            con = self._connect(readonly=True)
+            try:
+                rows = con.execute("SELECT status, COUNT(*) FROM inbox_events GROUP BY status").fetchall()
+            finally:
+                con.close()
+        out = {"unread": 0, "push_pending": 0, "pushed": 0, "filed": 0, "handled": 0}
+        for st, cnt in rows:
+            out[str(st)] = int(cnt)
+        return out
+
+    def ack_events(self, event_ids: list[int] | None = None, all_unread: bool = False) -> int:
+        with self._lock:
+            con = self._connect()
+            try:
+                if all_unread:
+                    cur = con.execute("UPDATE inbox_events SET status = 'handled' WHERE status IN ('unread', 'push_pending', 'pushed')")
+                elif event_ids:
+                    qs = ",".join("?" for _ in event_ids)
+                    cur = con.execute(f"UPDATE inbox_events SET status = 'handled' WHERE id IN ({qs})", [int(i) for i in event_ids])
+                else:
+                    return 0
+                con.commit()
+                return int(cur.rowcount)
+            finally:
+                con.close()
+
+    def query_sql(self, sql: str) -> list[dict[str, Any]]:
+        clean = (sql or "").strip()
+        if not re.match(r"^(SELECT|WITH|PRAGMA)\b", clean, re.I):
+            raise ValueError("Only read-only SELECT/WITH/PRAGMA SQL queries are allowed.")
+        con = self._connect(readonly=True)
+        try:
+            con.row_factory = sqlite3.Row
+            return [dict(r) for r in con.execute(clean).fetchall()]
+        finally:
+            con.close()
+
+    @staticmethod
+    def _row_to_dict(r: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "id": int(r[0]),
+            "ts": float(r[1]),
+            "source": r[2],
+            "sender": r[3],
+            "title": r[4],
+            "body": r[5],
+            "category": r[6],
+            "priority": float(r[7]),
+            "status": r[8],
+            "decision_reason": r[9],
         }
 
 
@@ -1967,6 +2456,7 @@ class EntityCosDaemon:
         self.voice_state = "idle"
         self.seen_heartbeat_keys: set[str] = set()
         self.signal_bus = SignalBus(db_path=self.board.board_db)
+        self.inbox = EventInbox(db_path=self.board.board_db.parent / "inbox.db")
         self.proactive_gate = ProactiveGate()
         self.app_watcher = AppStreamWatcher(board=self.board)
         self.last_proactive_event: dict[str, Any] | None = None
@@ -2379,26 +2869,63 @@ class EntityCosDaemon:
                     self.signal_bus.publish(ev)
                 self._push_live_state_to_face()
 
-                # 2. Single consumer: drain ALL pending signals (internal + external POST /api/signals)
+                # 2. Single consumer: drain ALL pending signals -> persist in inbox.db -> 2-stage triage
                 pending = self.signal_bus.consume_pending(limit=20)
-                if self.proactive and not self.muted and not self.is_phone_call_active and pending:
+                if pending:
                     for ev in pending:
                         append_journal("stream.event", ev)
+                        triage = triage_event(ev)
+                        stored = self.inbox.enqueue(ev, triage=triage)
+                        if stored is None:
+                            continue
+                        if triage["decision"] == "FILE":
+                            # Stage 1 quiet-file: persisted in inbox.db, 0 voice interruption, never pollutes CoS context
+                            append_journal(
+                                "inbox.filed",
+                                {
+                                    "inbox_id": stored["id"],
+                                    "source": stored["source"],
+                                    "category": stored["category"],
+                                    "title": stored["title"],
+                                    "reason": stored["decision_reason"],
+                                },
+                            )
+                            continue
+                        # Stage 2 explicit PUSH path
+                        ev_push = dict(ev)
+                        ev_push["inbox_id"] = stored["id"]
+                        ev_push["sender"] = stored["sender"]
+                        ev_push["body"] = stored["body"]
+                        ev_push["category"] = stored["category"]
+                        ev_push["priority"] = stored["priority"]
+                        ev_push["decision_reason"] = stored["decision_reason"]
+                        if not self.proactive or self.muted or self.is_phone_call_active:
+                            self.inbox.mark_status(stored["id"], "unread", f"{stored['decision_reason']}|deferred_muted_or_call")
+                            continue
                         allow, reason = self.proactive_gate.should_barge_in(
-                            ev, last_barge_mono=self.last_proactive_mono
+                            ev_push, last_barge_mono=self.last_proactive_mono
                         )
                         if not allow:
-                            append_journal("proactive.gated", {"source": ev.get("source"), "kind": ev.get("kind"), "reason": reason})
+                            self.inbox.mark_status(stored["id"], "unread", f"{stored['decision_reason']}|gated:{reason}")
+                            append_journal(
+                                "proactive.gated",
+                                {
+                                    "inbox_id": stored["id"],
+                                    "source": ev_push.get("source"),
+                                    "kind": ev_push.get("kind"),
+                                    "reason": reason,
+                                },
+                            )
                             continue
                         # Only defer proactive speech while actively talking or within 6s of Aryan speaking
                         mid_speech = self.cos_speaking or (time.monotonic() - self.last_user_at < 6.0)
                         if mid_speech:
                             with self.pending_proactive_lock:
-                                self.pending_proactive.append(ev)
+                                self.pending_proactive.append(ev_push)
                                 self.pending_proactive = self.pending_proactive[-6:]
-                            print(f"[cos] buffered proactive event while speaking: {ev['source']}:{ev['title']}", file=sys.stderr, flush=True)
+                            print(f"[cos] buffered proactive event while speaking: {ev_push['source']}:{ev_push['title']}", file=sys.stderr, flush=True)
                         else:
-                            self.turn_queue.put({"kind": "proactive", "event": ev})
+                            self.turn_queue.put({"kind": "proactive", "event": ev_push})
                 # Flush any deferred proactive events once the room has been quiet >= 8s
                 if self.proactive and not self.muted and not self.is_phone_call_active and not self.cos_speaking and (time.monotonic() - self.last_user_at >= 8.0):
                     with self.pending_proactive_lock:
@@ -2417,9 +2944,11 @@ class EntityCosDaemon:
             try:
                 if self.proactive and not self.muted and not self.is_phone_call_active:
                     recent = self.signal_bus.recent(since_s=SYNTHESIS_INTERVAL_S, limit=15)
-                    sources = sorted({str(e.get("source") or "") for e in recent if e.get("source") and e.get("source") != "synthesis"})
-                    if len(sources) >= 2 or len(recent) >= 3:
-                        ctx = build_cross_silo_synthesis_context(recent)
+                    # Exclude routine filed noise from triggering ambient synthesis heartbeats
+                    actionable_recent = [e for e in recent if triage_event(e)["decision"] == "PUSH"]
+                    sources = sorted({str(e.get("source") or "") for e in actionable_recent if e.get("source") and e.get("source") != "synthesis"})
+                    if len(sources) >= 2:
+                        ctx = build_cross_silo_synthesis_context(actionable_recent)
                         skey = "synth:" + hashlib.sha256(ctx.encode()).hexdigest()[:12]
                         if skey not in self.seen_heartbeat_keys:
                             ev = {
@@ -2430,14 +2959,9 @@ class EntityCosDaemon:
                                 "summary": ctx[:300],
                                 "priority": 0.45,
                             }
-                            allow, reason = self.proactive_gate.should_barge_in(
-                                ev, last_barge_mono=self.last_proactive_mono
-                            )
-                            if allow:
-                                self.seen_heartbeat_keys.add(skey)
-                                self.turn_queue.put({"kind": "heartbeat", "signals": [ctx], "event": ev})
-                            else:
-                                append_journal("proactive.gated", {"source": "synthesis", "reason": reason})
+                            self.inbox.enqueue(ev)
+                            self.seen_heartbeat_keys.add(skey)
+                            append_journal("inbox.filed", {"source": "synthesis", "title": ev["title"], "reason": "file:routine_heartbeat"})
             except Exception as e:
                 print(f"[cos] heartbeat err: {e}", file=sys.stderr, flush=True)
             self.stop_event.wait(SYNTHESIS_INTERVAL_S)
@@ -2569,13 +3093,18 @@ class EntityCosDaemon:
                 self.last_proactive_event = ev
                 self.last_proactive_mono = time.monotonic()
                 src = ev.get("source", "t3")
+                sender = ev.get("sender") or _extract_event_sender(ev)
+                detail = ev.get("body") or ev.get("summary") or ev.get("snippet") or "(none)"
                 prompt = (
-                    f"[PROACTIVE_EVENT] source={src} kind={ev.get('kind', '')} priority={ev.get('priority', 0.5):.2f}\n"
+                    f"[PROACTIVE_PUSH] id={ev.get('inbox_id', '')} source={src} "
+                    f"category={ev.get('category', ev.get('kind', ''))} "
+                    f"reason={ev.get('decision_reason', 'push:explicit')} priority={ev.get('priority', 0.5):.2f}\n"
+                    f"From: {sender}\n"
                     f"Title: {ev.get('title', '')}\n"
-                    f"Detail: {ev.get('summary') or ev.get('snippet') or '(none)'}\n"
-                    "Speak ONE short executive update if worth interrupting the room, else reply NO_REPLY."
+                    f"Detail: {detail}\n"
+                    "This event passed triage on Aryan's explicit push list. Speak ONE crisp, natural 1-sentence alert right now. Do NOT reply NO_REPLY."
                 )
-                self._run_cos_turn(prompt, is_proactive=True)
+                self._run_cos_turn(prompt, is_proactive=True, proactive_event=ev)
 
             elif item["kind"] == "heartbeat":
                 if self.cos_speaking or (time.monotonic() - self.last_user_at < 10.0) or not self.turn_queue.empty():
@@ -2590,12 +3119,19 @@ class EntityCosDaemon:
                 )
                 self._run_cos_turn(prompt, is_proactive=True)
 
-    def _run_cos_turn(self, prompt: str, is_proactive: bool, user_utterance: str = "") -> None:
+    def _run_cos_turn(
+        self,
+        prompt: str,
+        is_proactive: bool,
+        user_utterance: str = "",
+        proactive_event: dict[str, Any] | None = None,
+    ) -> None:
         cancel = threading.Event()
         self.active_cancel = cancel
         self.last_spoken_text = ""
         spoken_any = False
         done_ev = threading.Event()
+        inbox_id = proactive_event.get("inbox_id") if isinstance(proactive_event, dict) else None
 
         def on_sentence(sent: str) -> None:
             nonlocal spoken_any
@@ -2623,14 +3159,30 @@ class EntityCosDaemon:
             reply = self.cos.send_and_stream(prompt, on_sentence=on_sentence, cancel_event=cancel, timeout_s=90.0)
             done_ev.set()
             if is_proactive and is_no_reply(reply):
-                append_journal("proactive.no_reply", {"prompt_head": prompt[:120]})
+                if inbox_id is not None and proactive_event is not None and not cancel.is_set():
+                    # Hard guard: explicit PUSH events must NEVER be silently dropped by LLM NO_REPLY
+                    fallback = format_fallback_push_alert(proactive_event)
+                    spoken_any = True
+                    self.cos_speaking = True
+                    self.speak(fallback)
+                    self.wake_now(45.0)
+                    self.inbox.mark_status(int(inbox_id), "pushed", f"{proactive_event.get('decision_reason', 'push')}|fallback_spoken")
+                    append_journal("proactive.fallback_spoken", {"inbox_id": inbox_id, "text": fallback})
+                else:
+                    append_journal("proactive.no_reply", {"prompt_head": prompt[:120]})
             elif not spoken_any and reply and not cancel.is_set():
                 if is_no_reply(reply):
                     append_journal("voice.no_reply", {"proactive": is_proactive})
                 else:
+                    spoken_any = True
                     self.cos_speaking = True
                     self.speak(reply)
                     self.wake_now(45.0 if is_proactive else self.active_window_s)
+            if inbox_id is not None:
+                if spoken_any:
+                    self.inbox.mark_status(int(inbox_id), "pushed")
+                elif cancel.is_set():
+                    self.inbox.mark_status(int(inbox_id), "unread")
             if not is_proactive and user_utterance and reply:
                 # Synchronous atomic SQLite WAL write (<1 ms) BEFORE rotation so turn N is never lost across rotations
                 append_voice_memory(
@@ -2643,6 +3195,8 @@ class EntityCosDaemon:
         except Exception as e:
             done_ev.set()
             print(f"[cos] brain err: {e}", file=sys.stderr, flush=True)
+            if inbox_id is not None:
+                self.inbox.mark_status(int(inbox_id), "unread")
             if not is_proactive and not cancel.is_set():
                 self.speak("I hit a snag reaching T3. Try again in a second.")
         finally:
@@ -2798,6 +3352,7 @@ class EntityCosDaemon:
                             "tts": f"{daemon.tts_engine}/{daemon.voice}",
                             "voice_state": daemon.voice_state,
                             "face_alive": bool(daemon.face_proc and daemon.face_proc.poll() is None),
+                            "inbox_counts": daemon.inbox.counts(),
                             "board": daemon.board.snapshot(limit=15),
                             "transcript": daemon.recent_transcript[-20:],
                         },
@@ -2806,6 +3361,18 @@ class EntityCosDaemon:
                     self._json(200, read_voiceprint_summary(Path(daemon.voiceprint_path)))
                 elif path == "/api/proactive/gate":
                     self._json(200, daemon.proactive_gate.snapshot())
+                elif path == "/api/inbox":
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    status = (qs.get("status") or ["all"])[0]
+                    source = (qs.get("source") or [""])[0] or None
+                    lim = max(1, min(100, int((qs.get("limit") or ["30"])[0])))
+                    self._json(
+                        200,
+                        {
+                            "counts": daemon.inbox.counts(),
+                            "events": daemon.inbox.list_events(status=status, source=source, limit=lim),
+                        },
+                    )
                 elif path == "/api/signals":
                     qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                     lim = max(1, min(100, int((qs.get("limit") or ["25"])[0])))
@@ -3434,6 +4001,51 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_inbox(args: argparse.Namespace) -> int:
+    inbox = EventInbox()
+    if args.ack:
+        if args.ack.strip().lower() == "all":
+            n = inbox.ack_events(all_unread=True)
+        else:
+            ids = [int(x.strip()) for x in args.ack.split(",") if x.strip().isdigit()]
+            n = inbox.ack_events(event_ids=ids)
+        if args.json:
+            print(json.dumps({"acked": n, "counts": inbox.counts()}, indent=2))
+        else:
+            print(f"Marked {n} inbox event(s) as handled.")
+        return 0
+    if args.sql:
+        rows = inbox.query_sql(args.sql)
+        if args.json:
+            print(json.dumps(rows, indent=2, ensure_ascii=False))
+        else:
+            for r in rows:
+                print(json.dumps(r, ensure_ascii=False))
+        return 0
+    events = inbox.list_events(status=args.status, source=args.source or None, limit=args.limit)
+    counts = inbox.counts()
+    if args.json:
+        print(json.dumps({"counts": counts, "events": events}, indent=2, ensure_ascii=False))
+        return 0
+    print(
+        f"Inbox ({inbox.db_path}): "
+        f"unread={counts['unread'] + counts['push_pending']} "
+        f"pushed={counts['pushed']} filed={counts['filed']} handled={counts['handled']}"
+    )
+    if not events:
+        print("(no matching inbox events)")
+        return 0
+    for ev in events:
+        ts_str = datetime.datetime.fromtimestamp(ev["ts"]).strftime("%m-%d %H:%M")
+        who = f" ({ev['sender']})" if ev.get("sender") and ev["sender"] != ev["source"] else ""
+        print(f"#{ev['id']:<4} [{ev['status']:<12}] {ts_str} [{ev['source']}/{ev['category']}]{who} {ev['title']}")
+        if ev.get("body"):
+            print(f"       {ev['body'][:140]}  ({ev['decision_reason']})")
+        else:
+            print(f"       ({ev['decision_reason']})")
+    return 0
+
+
 def cmd_history(args: argparse.Namespace) -> int:
     tl = CosTurnLog()
     if args.sql:
@@ -3490,6 +4102,15 @@ def main() -> int:
     psig.add_argument("--since-s", type=float, default=86400.0)
     psig.add_argument("--json", action="store_true")
     psig.set_defaults(func=cmd_signals)
+
+    pinb = sub.add_parser("inbox", help="Inspect or acknowledge triaged events in ~/.entity/cos/inbox.db")
+    pinb.add_argument("--status", default="all", choices=["all", "unread", "push_pending", "pushed", "filed", "handled"])
+    pinb.add_argument("--source", default="", help="Filter by source (mail, imsg, calendar, t3, system, health)")
+    pinb.add_argument("-n", "--limit", type=int, default=20)
+    pinb.add_argument("--ack", default="", help="Mark event IDs (comma-separated) or 'all' unread as handled")
+    pinb.add_argument("--sql", default="", help="Read-only SQL query against inbox_events")
+    pinb.add_argument("--json", action="store_true")
+    pinb.set_defaults(func=cmd_inbox)
 
     phist = sub.add_parser("history", help="Query immutable verbatim Chief-of-Staff turn log (recent, FTS5 search, or read-only SQL)")
     phist.add_argument("-n", "--limit", type=int, default=12)

@@ -1428,21 +1428,31 @@ class AppStreamWatcher:
             cid = str(ch.get("id") or ch.get("guid") or "")
             if not cid:
                 continue
-            last_at = str(ch.get("last_message_at") or "")
+            last_msg_id = str(ch.get("last_message_id") or ch.get("last_rowid") or ch.get("rowid") or "").strip()
             unread = int(ch.get("unread_count") or 0)
             prev = self._imsg_state.get(cid)
-            self._imsg_state[cid] = (last_at, unread)
+            self._imsg_state[cid] = (last_msg_id, unread)
             if seed_only or prev is None:
                 continue
-            prev_at, prev_unread = prev
-            if unread > 0 and (last_at != prev_at or unread > prev_unread):
+            prev_msg_id, prev_unread = prev
+            # Only fire when unread count strictly increases, or an explicit incoming message ROWID advances without unread dropping
+            new_incoming = unread > prev_unread or (
+                bool(last_msg_id) and last_msg_id != prev_msg_id and unread > 0 and unread >= prev_unread and not ch.get("is_from_me")
+            )
+            if new_incoming:
                 is_group = bool(ch.get("is_group"))
-                name = str(ch.get("display_name") or ch.get("name") or ch.get("identifier") or "iMessage").strip()
+                name = str(
+                    ch.get("display_name") or ch.get("contact_name") or ch.get("name") or ch.get("identifier") or "iMessage"
+                ).strip()
                 msg_text = clean_for_speech(str(ch.get("last_message_text") or ch.get("text") or ch.get("snippet") or ""))[:220]
                 summary = f"{unread} unread message{'s' if unread != 1 else ''} in {'group ' if is_group else ''}{name}"
                 if msg_text:
                     summary = f"{summary}: {msg_text}"
-                key = "imsg:" + hashlib.sha256(f"{cid}:{last_at}:{unread}".encode()).hexdigest()[:14]
+                if last_msg_id:
+                    dedupe_raw = f"{cid}:msg:{last_msg_id}"
+                else:
+                    dedupe_raw = f"{cid}:unread:{unread}"
+                key = "imsg:" + hashlib.sha256(dedupe_raw.encode()).hexdigest()[:14]
                 if self.board.record_dedupe_key(key):
                     out.append(
                         {
@@ -1454,6 +1464,7 @@ class AppStreamWatcher:
                             "priority": 0.45 if is_group else 0.75,
                             "meta": {
                                 "chat_id": cid,
+                                "last_message_id": last_msg_id,
                                 "sender": name,
                                 "body": msg_text or summary,
                                 "unread_count": unread,

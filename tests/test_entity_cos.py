@@ -731,6 +731,44 @@ class TestEntityCos(unittest.TestCase):
             self.assertEqual(acked, 1)
             self.assertEqual(inbox2.counts()["handled"], 1)
 
+    def test_imsg_poller_does_not_spam_on_unchanged_or_decreasing_unread(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            board = entity_cos.T3Board(t3_db=tmp / "missing_t3.sqlite", board_db=tmp / "board.sqlite")
+            watcher = entity_cos.AppStreamWatcher(board=board)
+
+            # Seed at unread=33
+            chat = {
+                "id": 555,
+                "name": "+16477643275",
+                "contact_name": "Hayden Wong",
+                "display_name": "",
+                "is_group": False,
+                "last_message_at": "2027-01-01T01:20:00.000Z",
+                "unread_count": 33,
+            }
+            self.assertEqual(watcher.parse_imsg_chats([chat], seed_only=True), [])
+
+            # Unread drops 33 -> 32 and last_message_at bumps: MUST NOT fire
+            chat_32a = dict(chat, last_message_at="2027-01-01T01:21:00.000Z", unread_count=32)
+            self.assertEqual(watcher.parse_imsg_chats([chat_32a], seed_only=False), [])
+
+            # Unread stays 32 while last_message_at keeps changing every 30s: MUST NOT fire
+            chat_32b = dict(chat, last_message_at="2027-01-01T01:21:30.000Z", unread_count=32)
+            chat_32c = dict(chat, last_message_at="2027-01-01T01:22:00.000Z", unread_count=32)
+            self.assertEqual(watcher.parse_imsg_chats([chat_32b], seed_only=False), [])
+            self.assertEqual(watcher.parse_imsg_chats([chat_32c], seed_only=False), [])
+
+            # Genuine new incoming message: unread increases 32 -> 33 -> fires ONCE with contact_name
+            chat_33 = dict(chat, last_message_at="2027-01-01T01:22:30.000Z", unread_count=33)
+            evs = watcher.parse_imsg_chats([chat_33], seed_only=False)
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["title"], "Hayden Wong")
+
+            # Even if unread bounces 32 -> 33 again, dedupe key (chat_id, unread=33) prevents re-firing
+            self.assertEqual(watcher.parse_imsg_chats([chat_32c], seed_only=False), [])
+            self.assertEqual(watcher.parse_imsg_chats([dict(chat_33, last_message_at="2027-01-01T01:23:00.000Z")], seed_only=False), [])
+
 
 if __name__ == "__main__":
     unittest.main()

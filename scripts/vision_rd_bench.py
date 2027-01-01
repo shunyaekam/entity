@@ -388,8 +388,14 @@ class DistortionScorer:
         )
         self._clip.eval()
 
-        # LPIPS runs reliably on CPU/MPS
-        self._lpips = lpips.LPIPS(net="alex").eval().to("cpu")
+        # LPIPS 0.1.4 bundles a legacy pre-1.6 pickle checkpoint; allow weights_only=False for its init
+        import torch
+        _orig_load = torch.load
+        try:
+            torch.load = lambda *a, **kw: _orig_load(*a, **{**kw, "weights_only": False})
+            self._lpips = lpips.LPIPS(net="alex").eval().to("cpu")
+        finally:
+            torch.load = _orig_load
 
     @staticmethod
     def lighting_similarity(img_a: Image.Image, img_b: Image.Image) -> float:

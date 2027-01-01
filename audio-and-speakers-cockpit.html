@@ -1,0 +1,916 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ENTITY // VOICE IDENTITY &amp; ROOM ACOUSTICS</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #05070b; color: #e4ecf7;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+    user-select: none;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: default; }
+
+  /* Whisper-quiet top phase tag */
+  .phase-tag {
+    position: fixed; top: 24px; left: 50%; transform: translateX(-50%);
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 11px; letter-spacing: 0.22em; text-transform: uppercase;
+    color: rgba(130, 215, 255, 0.82);
+    pointer-events: none; transition: opacity 0.35s;
+    text-shadow: 0 0 18px rgba(98, 212, 255, 0.35);
+    white-space: nowrap;
+  }
+
+  /* Minimal single-line ASD-STE100 subtitle */
+  .sub-wrap {
+    position: fixed; bottom: 78px; left: 50%; transform: translateX(-50%);
+    width: min(780px, 90vw); text-align: center;
+    pointer-events: none;
+  }
+  .sub {
+    display: inline-block;
+    font-size: 15.5px; font-weight: 450; line-height: 1.48;
+    color: rgba(235, 242, 252, 0.94);
+    background: rgba(5, 7, 11, 0.68);
+    backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    padding: 8px 20px; border-radius: 999px;
+    transition: opacity 0.3s;
+  }
+
+  /* Floating bottom black-glass player */
+  .player {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    width: min(720px, 92vw);
+    display: flex; align-items: center; gap: 12px;
+    background: rgba(10, 14, 22, 0.78);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 999px;
+    padding: 8px 16px;
+    z-index: 10;
+  }
+  .ctrl-btn {
+    background: none; border: none; color: #c7d6ea;
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 11px; letter-spacing: 0.06em;
+    cursor: pointer; padding: 4px 8px; border-radius: 999px;
+    transition: color 0.15s, background 0.15s;
+    white-space: nowrap;
+  }
+  .ctrl-btn:hover { color: #62d4ff; background: rgba(98, 212, 255, 0.08); }
+  .ctrl-btn.on { color: #4ce3a0; }
+  .play-btn {
+    font-size: 13px; width: 28px; height: 26px; padding: 0;
+    display: grid; place-items: center;
+  }
+  .scrub {
+    flex: 1; height: 5px; background: rgba(255, 255, 255, 0.12);
+    border-radius: 999px; cursor: pointer; position: relative;
+  }
+  .scrub-fill {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg, #62d4ff, #4ce3a0);
+    border-radius: 999px; pointer-events: none;
+  }
+  .beat-dot {
+    position: absolute; top: 50%; transform: translate(-50%, -50%);
+    width: 7px; height: 7px; border-radius: 50%;
+    background: rgba(255, 255, 255, 0.28);
+    pointer-events: none;
+  }
+  .time {
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 11px; color: #8da0ba; min-width: 74px; text-align: right;
+  }
+
+  /* Subtle pause/barge-in status pill */
+  .freeze-pill {
+    position: fixed; top: 22px; right: 24px;
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 10.5px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: rgba(251, 191, 36, 0.92);
+    background: rgba(251, 191, 36, 0.10);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    padding: 5px 12px; border-radius: 999px;
+    opacity: 0; pointer-events: none; transition: opacity 0.25s;
+  }
+  .freeze-pill.show { opacity: 1; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="phase-tag" id="phase">01 · WHY CAM++ COLLAPSED</div>
+<div class="freeze-pill" id="freeze-pill">FROZEN · SPACE TO RESUME</div>
+<div class="sub-wrap"><div class="sub" id="sub"></div></div>
+
+<div class="player">
+  <button class="ctrl-btn play-btn" id="play-btn" title="Play / Freeze (Space)" onclick="togglePlay()">❚❚</button>
+  <div class="scrub" id="scrub">
+    <div class="scrub-fill" id="scrub-fill"></div>
+  </div>
+  <button class="ctrl-btn" id="voice-btn" title="Toggle Spoken Narration" onclick="toggleVoice()">🔊 OFF</button>
+  <button class="ctrl-btn" id="mic-btn" title="Mic Barge-In Freeze" onclick="toggleMic()">🎙 OFF</button>
+  <button class="ctrl-btn" id="deals-btn" title="Jump to GTA Speaker Map" onclick="jumpBeat(5)">DEALS</button>
+  <div class="time" id="time">0:00 / 1:12</div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+const TOTAL = 72.0;
+const BEATS = [
+  {
+    id: 0, start: 0, end: 12,
+    tag: '01 · WHY CAM++ COLLAPSED',
+    sub: 'Crude RMS trim, slow 87 ms CPU CAM++, and a phone-polluted bank made your voice (0.28–0.45) collide straight into TV audio (0.26–0.45).'
+  },
+  {
+    id: 1, start: 12, end: 24,
+    tag: '02 · 3-PIECE FRONTIER CORE (APPLE NEURAL ENGINE)',
+    sub: 'One 3s CoreML backbone (ResNet293-LM or ReDimNet2+) finishes in 12–17 ms on ANE—hiding completely behind 44–92 ms STT with zero added lag.'
+  },
+  {
+    id: 2, start: 24, end: 36,
+    tag: '03 · PURE ROOM-MIC CENTROID + ZERO-TRAINING AS-NORM',
+    sub: '35 pure room-mic vectors form your tight centroid; normalizing against 200 room/TV impostors snaps short clips apart to ≥99% accuracy in <0.1 ms.'
+  },
+  {
+    id: 3, start: 36, end: 48,
+    tag: '04 · BEDROOM ACOUSTICS: CHEAP 5.1 VS 2.1 STUDIO + SUB',
+    sub: 'Cheap 5.1 scatters 5 wired plastic satellites with a hollow midrange; two 5" studio monitors plus a sub fill your room cleanly with zero rear wires.'
+  },
+  {
+    id: 4, start: 48, end: 60,
+    tag: '05 · LIVE ACOUSTIC SPECTRUM (20 HZ – 20 KHZ)',
+    sub: 'Studio 2.1 stays flat from 35 Hz to 20 kHz for honest music mixing and cinema punch; cheap 5.1 scoops out 120–250 Hz vocals behind a boomy 90 Hz hump.'
+  },
+  {
+    id: 5, start: 60, end: 72,
+    tag: '06 · VERIFIED GTA SPEAKERS (CLICK ANY NODE TO OPEN)',
+    sub: 'Click any glowing node on the price-vs-fidelity field: M-Audio BX5 (C$60, offer C$50) sits right on the Pareto frontier—zero amp needed.'
+  }
+];
+
+// Verified GTA Speaker Listings (spatial coordinates: x = price C$, y = fidelity 0..10)
+const LISTINGS = [
+  { name: 'M-Audio BX5 (Pair)', price: 60, score: 9.2, cat: 'monitor', badge: '★ #1 PICK · OFFER C$50', loc: 'Toronto · FB', url: 'https://www.facebook.com/marketplace/item/1200071329276849/' },
+  { name: 'IK iLoud Micro', price: 100, score: 9.6, cat: 'monitor', badge: 'PRO OUTLIER · C$450 RETAIL', loc: 'Mississauga · Karrot', url: 'https://www.karrotmarket.com/ca/buy-sell/zm95ut71mgt2/' },
+  { name: 'Edifier MR3 Pair', price: 75, score: 8.5, cat: 'monitor', badge: 'MODERN FLAT · BT 5.4', loc: 'Toronto · Kijiji', url: 'https://www.kijiji.ca/v-pro-audio-recording/city-of-toronto/edifer-mr3-monitor-pair/1747299195' },
+  { name: 'Yamaha DVR-S150 5.1', price: 40, score: 5.6, cat: 'surround', badge: '5.1 UNDER $50 · SPDIF', loc: 'Etobicoke · Karrot', url: 'https://www.karrotmarket.com/ca/buy-sell/ti6mz8jek3fn/' },
+  { name: 'Logitech Z506 (Tor)', price: 35, score: 4.5, cat: 'surround', badge: 'CHEAPEST 5.1', loc: 'Toronto · FB', url: 'https://www.facebook.com/marketplace/item/4633921336880146/' },
+  { name: 'Logitech Z506 (Miss)', price: 50, score: 4.7, cat: 'surround', badge: 'CLOSEST · OFFER C$35', loc: 'Mississauga · FB', url: 'https://www.facebook.com/marketplace/item/4620093334917883/' },
+  { name: 'Logitech Z680 THX', price: 75, score: 7.4, cat: 'surround', badge: '505W THX SUB', loc: 'Pickering · Kijiji', url: 'https://www.kijiji.ca/v-general-electronics/oshawa-durham-region/logitech-z680-speakers-5-1-surround-system/1746269217' },
+  { name: 'Sony STR-KS370 5.1', price: 100, score: 7.8, cat: 'surround', badge: '3× HDMI NATIVE', loc: 'Toronto · FB', url: 'https://www.facebook.com/marketplace/item/2284783932394846/' }
+];
+
+// Add beat marker dots to scrub bar
+const scrubEl = document.getElementById('scrub');
+BEATS.forEach(b => {
+  const d = document.createElement('div');
+  d.className = 'beat-dot';
+  d.style.left = `${(b.start / TOTAL) * 100}%`;
+  scrubEl.appendChild(d);
+});
+
+let playing = true;
+let simTime = 0;
+let lastTs = performance.now();
+let lastBeatId = -1;
+let voiceEnabled = false;
+let micActive = false, micStream = null, micAnalyser = null, micData = null;
+let hoverListing = null;
+let screenListingCoords = [];
+
+function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+function easeOut(t) { return 1 - Math.pow(1 - clamp01(t), 3); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function fmt(s) {
+  const m = Math.floor(s / 60);
+  const sec = Math.floor(s % 60);
+  return `${m}:${sec < 10 ? '0' : ''}${sec}`;
+}
+
+function speakBeat(text) {
+  if (!voiceEnabled || !('speechSynthesis' in window)) return;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.rate = 1.06; u.pitch = 0.98;
+  window.speechSynthesis.speak(u);
+}
+
+function toggleVoice() {
+  voiceEnabled = !voiceEnabled;
+  const btn = document.getElementById('voice-btn');
+  btn.textContent = voiceEnabled ? '🔊 ON' : '🔊 OFF';
+  btn.classList.toggle('on', voiceEnabled);
+  if (!voiceEnabled && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+  if (voiceEnabled && playing) {
+    const b = BEATS.find(x => simTime >= x.start && simTime < x.end) || BEATS[0];
+    speakBeat(b.sub);
+  }
+}
+
+async function toggleMic() {
+  const btn = document.getElementById('mic-btn');
+  if (micActive) {
+    micActive = false;
+    if (micStream) micStream.getTracks().forEach(t => t.stop());
+    micStream = null; micAnalyser = null;
+    btn.textContent = '🎙 OFF'; btn.classList.remove('on');
+    return;
+  }
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(micStream);
+    micAnalyser = ac.createAnalyser();
+    micAnalyser.fftSize = 512;
+    src.connect(micAnalyser);
+    micData = new Float32Array(micAnalyser.fftSize);
+    micActive = true;
+    btn.textContent = '🎙 LIVE'; btn.classList.add('on');
+  } catch {
+    btn.textContent = '🎙 N/A';
+  }
+}
+
+function freezeNow() {
+  playing = false;
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  updateUI();
+}
+
+function togglePlay() {
+  if (playing) {
+    freezeNow();
+  } else {
+    if (simTime >= TOTAL - 0.1) simTime = 0;
+    playing = true;
+    updateUI();
+    if (voiceEnabled) {
+      const b = BEATS.find(x => simTime >= x.start && simTime < x.end) || BEATS[0];
+      speakBeat(b.sub);
+    }
+  }
+}
+
+function jumpBeat(idx) {
+  const b = BEATS[idx];
+  simTime = b.start + 0.05;
+  lastBeatId = -1;
+  playing = true;
+  updateUI();
+}
+
+function updateUI() {
+  document.getElementById('play-btn').textContent = playing ? '❚❚' : '▶';
+  document.getElementById('freeze-pill').classList.toggle('show', !playing);
+}
+
+scrubEl.addEventListener('click', e => {
+  const r = e.currentTarget.getBoundingClientRect();
+  const u = clamp01((e.clientX - r.left) / r.width);
+  simTime = u * TOTAL;
+  lastBeatId = -1;
+});
+
+window.addEventListener('keydown', e => {
+  if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+  if (e.key === 'ArrowRight') { simTime = Math.min(TOTAL - 0.1, simTime + 4); lastBeatId = -1; }
+  if (e.key === 'ArrowLeft') { simTime = Math.max(0, simTime - 4); lastBeatId = -1; }
+});
+
+canvas.addEventListener('mousemove', e => {
+  const mx = e.clientX, my = e.clientY;
+  hoverListing = null;
+  for (const item of screenListingCoords) {
+    if (Math.hypot(mx - item.x, my - item.y) < item.r + 12) {
+      hoverListing = item;
+      break;
+    }
+  }
+  canvas.style.cursor = hoverListing ? 'pointer' : 'default';
+});
+
+canvas.addEventListener('click', () => {
+  if (hoverListing) {
+    window.open(hoverListing.l.url, '_blank', 'noopener');
+  }
+});
+
+// Deterministic 3D hypersphere vectors for Beat 3
+const aryanVecs = Array.from({ length: 35 }, (_, i) => ({
+  a: (i * 2.39996) % (Math.PI * 2),
+  r: 0.08 + ((i * 19) % 100) / 420,
+  z: (((i * 31) % 100) / 100 - 0.5) * 0.35
+}));
+const impostorVecs = Array.from({ length: 120 }, (_, i) => ({
+  a: (i * 2.39996) % (Math.PI * 2),
+  r: 0.32 + ((i * 29) % 100) / 155,
+  z: (((i * 47) % 100) / 100 - 0.5) * 1.1
+}));
+
+// Drawing helpers
+function drawGlowCircle(x, y, r, color, alpha = 1) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color);
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawMonoTag(text, x, y, color = '#8da0ba', align = 'center', size = 11) {
+  ctx.save();
+  ctx.font = `600 ${size}px "SF Mono", Menlo, monospace`;
+  ctx.fillStyle = color;
+  ctx.textAlign = align;
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+function drawLabel(text, x, y, color = '#e4ecf7', align = 'center', size = 13, weight = 600) {
+  ctx.save();
+  ctx.font = `${weight} ${size}px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif`;
+  ctx.fillStyle = color;
+  ctx.textAlign = align;
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+function drawWave(x0, x1, cy, amp, freq, phase, color, lw = 2.2, alpha = 1, noisy = 0) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lw;
+  ctx.beginPath();
+  const steps = 110;
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const x = lerp(x0, x1, u);
+    const env = Math.sin(u * Math.PI);
+    let y = Math.sin(u * freq * Math.PI * 2 - phase) * amp * env;
+    if (noisy > 0) y += Math.sin(u * freq * 5.7 + phase * 1.9) * amp * 0.35 * noisy * env;
+    if (i === 0) ctx.moveTo(x, cy + y);
+    else ctx.lineTo(x, cy + y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+// ---------------- BEAT 1: WHY CAM++ COLLAPSED ----------------
+function renderBeat1(t, localT, alpha) {
+  const cy = H * 0.48;
+  const left = W * 0.09, right = W * 0.91;
+  const p1 = easeOut(localT / 1.8);
+  const p2 = easeOut((localT - 2.0) / 2.2);
+  const p3 = easeOut((localT - 4.5) / 2.5);
+  const p4 = easeOut((localT - 7.0) / 2.5);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // Stage 1: Acoustic waves enter from empty space
+  const micX = lerp(left, right, 0.28);
+  drawWave(left, lerp(left, micX, p1), cy - 55, 24, 3.2, t * 5.5, '#38bdf8', 2.4, p1);
+  drawWave(left, lerp(left, micX, p1), cy + 55, 22, 4.8, t * 7.2, '#f87171', 2.2, p1, 0.8);
+  drawMonoTag('ARYAN ROOM VOICE', left + 10, cy - 92, '#38bdf8', 'left', 10.5);
+  drawMonoTag('YOUTUBE / TV AUDIO', left + 10, cy + 98, '#f87171', 'left', 10.5);
+
+  // MacBook mic capsule (physical circle + diaphragm rings)
+  if (p1 > 0.2) {
+    drawGlowCircle(micX, cy, 46 * p1, 'rgba(56,189,248,0.18)');
+    ctx.strokeStyle = 'rgba(228,236,247,0.55)'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(micX, cy, 18 * p1, 0, Math.PI * 2); ctx.stroke();
+    drawMonoTag('MAC MIC', micX, cy + 36, '#8da0ba', 'center', 10);
+    if (p2 > 0) {
+      drawMonoTag('CRUDE RMS TRIM + LOOP PAD', micX, cy - 32, 'rgba(248,113,113,0.85)', 'center', 10);
+    }
+  }
+
+  // Stage 2: Slow CPU CAM++ bottleneck (87 ms)
+  if (p2 > 0.05) {
+    const camX = lerp(left, right, 0.52);
+    // Crawling red pulses
+    for (let i = 0; i < 6; i++) {
+      const u = ((t * 0.32 + i / 6) % 1);
+      const px = lerp(micX + 20, camX - 28, u);
+      drawGlowCircle(px, cy + Math.sin(u * 6 + i) * 14, 7, 'rgba(248,113,113,0.75)', p2);
+    }
+    // Spinning CPU bottleneck ring
+    ctx.save();
+    ctx.translate(camX, cy);
+    ctx.rotate(t * 0.7);
+    ctx.strokeStyle = 'rgba(248,113,113,0.8)'; ctx.lineWidth = 2.5;
+    ctx.setLineDash([12, 8]);
+    ctx.beginPath(); ctx.arc(0, 0, 34 * p2, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+    drawLabel('CAM++ (CPU)', camX, cy - 4, '#fca5a5', 'center', 12.5, 700);
+    drawMonoTag('87 ms LAG', camX, cy + 14, '#f87171', 'center', 11);
+    drawMonoTag('POLLUTED BANK: 6 ROOM + 22 PHONE', camX, cy + 56, 'rgba(248,113,113,0.75)', 'center', 10);
+  }
+
+  // Stage 3 & 4: Overlapping cosine distributions colliding on the right
+  if (p3 > 0.05) {
+    const gx0 = lerp(left, right, 0.67), gx1 = right;
+    const baseY = cy + 68;
+    // Axis
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(gx0, baseY); ctx.lineTo(gx1, baseY); ctx.stroke();
+    drawMonoTag('COSINE SCORE', (gx0 + gx1) / 2, baseY + 26, '#8da0ba', 'center', 10);
+
+    // Gaussian helper
+    const drawBell = (mu, sig, color, fill) => {
+      ctx.beginPath();
+      for (let i = 0; i <= 80; i++) {
+        const u = i / 80;
+        const x = lerp(gx0, gx1, u);
+        const val = Math.exp(-0.5 * Math.pow((u - mu) / sig, 2)) * 125 * p3;
+        if (i === 0) ctx.moveTo(x, baseY - val);
+        else ctx.lineTo(x, baseY - val);
+      }
+      ctx.lineTo(gx1, baseY); ctx.lineTo(gx0, baseY); ctx.closePath();
+      ctx.fillStyle = fill; ctx.fill();
+      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke();
+    };
+
+    // Colliding bells!
+    drawBell(0.46, 0.14, '#f87171', 'rgba(248,113,113,0.22)');
+    drawBell(0.54, 0.13, '#38bdf8', 'rgba(56,189,248,0.22)');
+    drawMonoTag('TV 0.26–0.45', lerp(gx0, gx1, 0.26), baseY - 102, '#f87171', 'center', 10.5);
+    drawMonoTag('ARYAN 0.28–0.45', lerp(gx0, gx1, 0.74), baseY - 102, '#38bdf8', 'center', 10.5);
+
+    if (p4 > 0.05) {
+      const pulse = 0.65 + 0.35 * Math.sin(t * 7);
+      drawGlowCircle(lerp(gx0, gx1, 0.50), baseY - 52, 54 * p4, `rgba(248,113,113,${0.32 * pulse})`);
+      drawMonoTag('OVERLAP COLLAPSE → VERIFY OFF', (gx0 + gx1) / 2, baseY - 134, '#f87171', 'center', 11.5);
+    }
+  }
+  ctx.restore();
+}
+
+// ---------------- BEAT 2: 3-PIECE FRONTIER CORE (12 MS ANE) ----------------
+function renderBeat2(t, localT, alpha) {
+  const cy = H * 0.48;
+  const left = W * 0.10, right = W * 0.90;
+  const p1 = easeOut(localT / 1.8);
+  const p2 = easeOut((localT - 2.2) / 2.2);
+  const p3 = easeOut((localT - 5.2) / 2.5);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // Clean AEC3 + Silero-VAD wave gliding in
+  const chipX = W * 0.34;
+  drawWave(left, lerp(left, chipX - 40, p1), cy, 24, 3.5, t * 6.5, '#4ce3a0', 2.5, p1);
+  drawMonoTag('POST-AEC3 + SILERO VAD VOICED FRAMES', (left + chipX) / 2 - 20, cy - 48, '#4ce3a0', 'center', 10.5);
+
+  // Apple Silicon ANE core (clean concentric geometric silicon pulse)
+  if (p1 > 0.15) {
+    drawGlowCircle(chipX, cy, 80 * p1, 'rgba(76,227,160,0.16)');
+    ctx.strokeStyle = 'rgba(76,227,160,0.85)'; ctx.lineWidth = 2;
+    const s = 44 * p1;
+    ctx.strokeRect(chipX - s, cy - s, s * 2, s * 2);
+    ctx.strokeStyle = 'rgba(98,212,255,0.45)'; ctx.lineWidth = 1;
+    ctx.strokeRect(chipX - s * 0.65, cy - s * 0.65, s * 1.3, s * 1.3);
+    drawLabel('APPLE ANE', chipX, cy - 4, '#e4ecf7', 'center', 13, 700);
+    drawMonoTag('ResNet293-LM / ReDimNet2+', chipX, cy + 14, '#4ce3a0', 'center', 9.5);
+    drawMonoTag('SINGLE 3s COREML MODEL', chipX, cy + 64, '#8da0ba', 'center', 10);
+  }
+
+  // Real-time latency race (parallel beams from chipX+65 to right)
+  if (p2 > 0.05) {
+    const rx0 = W * 0.50, rx1 = right;
+    const lanes = [
+      { name: 'ResNet293-LM (ANE)', ms: 14, maxMs: 95, color: '#4ce3a0', y: cy - 72, note: '12–17 ms · 0 ms ADDED' },
+      { name: 'ReDimNet2+ (3s ANE)', ms: 15, maxMs: 95, color: '#38bdf8', y: cy - 16, note: '~14 ms · 0 ms ADDED' },
+      { name: 'Phonon-2.5 STT Budget', ms: 68, maxMs: 95, color: '#fbbf24', y: cy + 40, note: '44–92 ms PARALLEL WINDOW' },
+      { name: 'Old CAM++ (CPU)', ms: 87, maxMs: 95, color: '#f87171', y: cy + 96, note: '87 ms · BLOCKS TURN' }
+    ];
+    const raceCycle = (t * 0.55) % 1.35; // continuous repeating race
+    lanes.forEach(l => {
+      const targetX = lerp(rx0, rx1, l.ms / l.maxMs);
+      const curU = clamp01(raceCycle / (l.ms / l.maxMs));
+      const headX = lerp(rx0, targetX, curU) * p2 + rx0 * (1 - p2);
+
+      // Track
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(rx0, l.y); ctx.lineTo(rx1, l.y); ctx.stroke();
+
+      // Active beam
+      ctx.strokeStyle = l.color; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(rx0, l.y); ctx.lineTo(headX, l.y); ctx.stroke();
+      drawGlowCircle(headX, l.y, 12, l.color, 0.75 * p2);
+
+      drawMonoTag(l.name, rx0, l.y - 12, '#e4ecf7', 'left', 10.5);
+      drawMonoTag(l.note, rx1, l.y - 12, l.color, 'right', 10);
+    });
+  }
+
+  // Stripped-out Red-Team Kill List drifting away faded at bottom-left
+  if (p3 > 0.05) {
+    const ky = H * 0.77;
+    const kills = ['✗ 192-d iPhone Memo MLP (mic shortcut trap)', '✗ Dual-Backbone Ensemble (2× RAM bloat)', '✗ 6s Fixed Loop-Pad CoreML'];
+    kills.forEach((k, i) => {
+      drawMonoTag(k, left, ky + i * 19, `rgba(248,113,113,${0.55 * p3})`, 'left', 10.5);
+    });
+  }
+
+  ctx.restore();
+}
+
+// ---------------- BEAT 3: PURE ROOM-MIC BANK + AS-NORM ----------------
+function renderBeat3(t, localT, alpha) {
+  const cx = W * 0.35, cy = H * 0.48;
+  const R = Math.min(W, H) * 0.25;
+  const p1 = easeOut(localT / 2.0);
+  const p2 = easeOut((localT - 2.5) / 2.5);
+  const p3 = easeOut((localT - 5.2) / 2.8);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // Hypersphere wireframe rings rotating gently
+  ctx.strokeStyle = 'rgba(130,215,255,0.12)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(cx, cy, R * p1, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.ellipse(cx, cy, R * p1, R * 0.36 * p1, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.ellipse(cx, cy, R * 0.36 * p1, R * p1, 0, 0, Math.PI * 2); ctx.stroke();
+
+  // Aryan pure room-mic cluster (upper-right pole)
+  const aPoleX = cx + R * 0.48, aPoleY = cy - R * 0.36;
+  drawGlowCircle(aPoleX, aPoleY, 64 * p1, 'rgba(76,227,160,0.22)');
+  aryanVecs.forEach((v, i) => {
+    const ang = v.a + t * 0.35;
+    const vx = aPoleX + Math.cos(ang) * R * v.r * p1;
+    const vy = aPoleY + Math.sin(ang) * R * v.r * 0.72 * p1;
+    ctx.fillStyle = i % 3 === 0 ? '#38bdf8' : '#4ce3a0';
+    ctx.beginPath(); ctx.arc(vx, vy, 2.7, 0, Math.PI * 2); ctx.fill();
+  });
+  // Centroid beacon
+  ctx.strokeStyle = '#4ce3a0'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(aPoleX, aPoleY, 9 * p1, 0, Math.PI * 2); ctx.stroke();
+  drawMonoTag('ARYAN CENTROID c (35 ROOM VECS)', aPoleX, aPoleY - 46, '#4ce3a0', 'center', 10.5);
+
+  // 200 Room/TV/Guest Impostor Cohort (lower-left hemisphere)
+  if (p2 > 0.05) {
+    const iPoleX = cx - R * 0.35, iPoleY = cy + R * 0.30;
+    impostorVecs.forEach(v => {
+      const ang = v.a - t * 0.18;
+      const vx = iPoleX + Math.cos(ang) * R * v.r * 0.65 * p2;
+      const vy = iPoleY + Math.sin(ang) * R * v.r * 0.50 * p2;
+      ctx.fillStyle = 'rgba(248,113,113,0.52)';
+      ctx.beginPath(); ctx.arc(vx, vy, 2.1, 0, Math.PI * 2); ctx.fill();
+    });
+    drawMonoTag('200 ROOM / TV IMPOSTOR COHORT', iPoleX, iPoleY + R * 0.44, '#f87171', 'center', 10.5);
+  }
+
+  // Right side: Live AS-Norm Z-Score Separation (stretching apart!)
+  if (p3 > 0.05) {
+    const gx0 = W * 0.62, gx1 = W * 0.91;
+    const baseY = cy + 68;
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(gx0, baseY); ctx.lineTo(gx1, baseY); ctx.stroke();
+    drawMonoTag('z = (cos(e,c) − μ₅₀) / σ₅₀  ·  <0.1 ms', (gx0 + gx1) / 2, baseY + 28, '#38bdf8', 'center', 11);
+
+    const drawBell = (mu, sig, color, fill) => {
+      ctx.beginPath();
+      for (let i = 0; i <= 80; i++) {
+        const u = i / 80;
+        const x = lerp(gx0, gx1, u);
+        const val = Math.exp(-0.5 * Math.pow((u - mu) / sig, 2)) * 135 * p3;
+        if (i === 0) ctx.moveTo(x, baseY - val);
+        else ctx.lineTo(x, baseY - val);
+      }
+      ctx.lineTo(gx1, baseY); ctx.lineTo(gx0, baseY); ctx.closePath();
+      ctx.fillStyle = fill; ctx.fill();
+      ctx.strokeStyle = color; ctx.lineWidth = 2.2; ctx.stroke();
+    };
+
+    // Watch the distributions physically pull apart!
+    const sep = easeOut((localT - 5.5) / 3.2);
+    const muTV = lerp(0.46, 0.22, sep);
+    const muAr = lerp(0.54, 0.80, sep);
+    drawBell(muTV, 0.10, '#f87171', 'rgba(248,113,113,0.18)');
+    drawBell(muAr, 0.09, '#4ce3a0', 'rgba(76,227,160,0.22)');
+
+    // Clean gate line
+    const gateX = lerp(gx0, gx1, 0.52);
+    ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.setLineDash([5, 5]); ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(gateX, baseY); ctx.lineTo(gateX, baseY - 150 * sep); ctx.stroke();
+    ctx.setLineDash([]);
+
+    drawMonoTag('TV / GUESTS REJECTED', lerp(gx0, gx1, muTV), baseY - 144, '#f87171', 'center', 10);
+    drawMonoTag('ARYAN ≥99% (FRR ≤1%)', lerp(gx0, gx1, muAr), baseY - 144, '#4ce3a0', 'center', 10.5);
+  }
+
+  ctx.restore();
+}
+
+// ---------------- BEAT 4: BEDROOM ACOUSTICS (5.1 VS 2.1) ----------------
+function renderBeat4(t, localT, alpha) {
+  const cy = H * 0.48;
+  const p1 = easeOut(localT / 1.8);
+  const p2 = easeOut((localT - 2.6) / 2.2);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  const boxW = Math.min(W * 0.37, 410);
+  const boxH = Math.min(H * 0.48, 310);
+
+  // LEFT ROOM: Cheap 5.1 HTiB
+  const lx = W * 0.27;
+  ctx.strokeStyle = 'rgba(248,113,113,0.28)'; ctx.lineWidth = 1.4;
+  ctx.strokeRect(lx - boxW / 2, cy - boxH / 2, boxW, boxH);
+  drawMonoTag('CHEAP 5.1 KIT (C$35–50)', lx, cy - boxH / 2 - 14, '#fbbf24', 'center', 11);
+
+  const lTop = cy - boxH / 2 + 28, lBot = cy + boxH / 2 - 28;
+  const lLeft = lx - boxW / 2 + 28, lRight = lx + boxW / 2 - 28;
+  const sats = [[lLeft, lTop, 'FL'], [lx, lTop, 'C'], [lRight, lTop, 'FR'], [lLeft, lBot, 'RL'], [lRight, lBot, 'RR']];
+
+  // Messy wires to rear
+  ctx.strokeStyle = 'rgba(251,191,36,0.28)'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(lx, lTop); ctx.lineTo(lLeft, lBot);
+  ctx.moveTo(lx, lTop); ctx.lineTo(lRight, lBot);
+  ctx.stroke(); ctx.setLineDash([]);
+
+  // Boomy mud sub pulse + weak ragged satellite waves
+  const rBoom = ((t * 58) % 95);
+  ctx.strokeStyle = `rgba(248,113,113,${(1 - rBoom / 95) * 0.45 * p1})`; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.arc(lx - 55, lTop + 14, 12 + rBoom, 0, Math.PI * 2); ctx.stroke();
+
+  sats.forEach(([sx, sy, lbl]) => {
+    const rw = ((t * 65 + sx) % 55);
+    ctx.strokeStyle = `rgba(251,191,36,${(1 - rw / 55) * 0.35 * p1})`; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.arc(sx, sy, 8 + rw, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(sx - 6, sy - 6, 12, 12);
+    drawMonoTag(lbl, sx, sy + 18, 'rgba(251,191,36,0.75)', 'center', 9);
+  });
+
+  // Listener
+  ctx.strokeStyle = '#8da0ba'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(lx, cy + 16, 14, 0, Math.PI * 2); ctx.stroke();
+  drawMonoTag('YOU', lx, cy + 20, '#e4ecf7', 'center', 9.5);
+  drawMonoTag('HOLLOW MIDRANGE · 5 LONG WIRES · MIXING 3.5/10', lx, cy + boxH / 2 + 22, '#f87171', 'center', 10);
+
+  // RIGHT ROOM: 2.1 Studio Monitors + Sub
+  if (p2 > 0.05) {
+    const rx = W * 0.73;
+    ctx.globalAlpha = alpha * p2;
+    ctx.strokeStyle = 'rgba(76,227,160,0.45)'; ctx.lineWidth = 1.6;
+    ctx.strokeRect(rx - boxW / 2, cy - boxH / 2, boxW, boxH);
+    drawMonoTag('★ 2.1 STUDIO MONITORS + SUB (C$75–95)', rx, cy - boxH / 2 - 14, '#4ce3a0', 'center', 11);
+
+    const rTop = cy - boxH / 2 + 36;
+    const spL = rx - boxW * 0.30, spR = rx + boxW * 0.30;
+    const youY = cy + 36;
+
+    // Deep violet sub waves (35–80 Hz) smoothly filling the whole room
+    for (let k = 0; k < 3; k++) {
+      const rw = ((t * 48 + k * 52) % 156);
+      ctx.strokeStyle = `rgba(167,139,250,${(1 - rw / 156) * 0.42})`; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(rx, rTop + 6, 16 + rw, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    // Coherent stereo wavefront arcs from BX5 L & R straight to listener
+    for (let k = 0; k < 4; k++) {
+      const rw = ((t * 72 + k * 34) % 136);
+      const a = (1 - rw / 136) * 0.65;
+      ctx.strokeStyle = `rgba(76,227,160,${a})`; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(spL, rTop, 14 + rw, 0.35, 1.35); ctx.stroke();
+      ctx.beginPath(); ctx.arc(spR, rTop, 14 + rw, Math.PI - 1.35, Math.PI - 0.35); ctx.stroke();
+    }
+
+    // Physical monitor cones + sub box
+    ctx.fillStyle = '#0d2b22'; ctx.strokeStyle = '#4ce3a0'; ctx.lineWidth = 2;
+    ctx.fillRect(spL - 16, rTop - 12, 32, 24); ctx.strokeRect(spL - 16, rTop - 12, 32, 24);
+    ctx.fillRect(spR - 16, rTop - 12, 32, 24); ctx.strokeRect(spR - 16, rTop - 12, 32, 24);
+    drawMonoTag('BX5 L', spL, rTop - 18, '#4ce3a0', 'center', 9.5);
+    drawMonoTag('BX5 R', spR, rTop - 18, '#4ce3a0', 'center', 9.5);
+
+    ctx.fillStyle = '#1d1433'; ctx.strokeStyle = '#a78bfa';
+    ctx.fillRect(rx - 22, rTop - 10, 44, 22); ctx.strokeRect(rx - 22, rTop - 10, 44, 22);
+    drawMonoTag('SUB', rx, rTop + 4, '#a78bfa', 'center', 9.5);
+
+    // Sweet-spot listener glow
+    drawGlowCircle(rx, youY, 36, 'rgba(76,227,160,0.22)');
+    ctx.strokeStyle = '#4ce3a0'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(rx, youY, 15, 0, Math.PI * 2); ctx.stroke();
+    drawMonoTag('YOU', rx, youY + 4, '#e4ecf7', 'center', 9.5);
+    drawMonoTag('CLEAN STEREO + CHEST BASS · ZERO REAR WIRES · MIXING 9.5/10', rx, cy + boxH / 2 + 22, '#4ce3a0', 'center', 10);
+  }
+
+  ctx.restore();
+}
+
+// ---------------- BEAT 5: FREQUENCY RESPONSE (20 HZ - 20 KHZ) ----------------
+function renderBeat5(t, localT, alpha) {
+  const x0 = W * 0.12, x1 = W * 0.88;
+  const yTop = H * 0.24, yBot = H * 0.68;
+  const yMid = lerp(yTop, yBot, 0.42);
+  const p1 = easeOut(localT / 2.2);
+  const p2 = easeOut((localT - 2.6) / 2.4);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // Grid lines (20Hz, 80Hz, 200Hz, 1kHz, 5kHz, 20kHz)
+  const ticks = [
+    [0.00, '20 Hz'], [0.20, '80 Hz (SUB)'], [0.38, '200 Hz (MIDS)'],
+    [0.60, '1 kHz (VOCALS)'], [0.80, '5 kHz'], [1.00, '20 kHz']
+  ];
+  ticks.forEach(([u, lbl]) => {
+    const x = lerp(x0, x1, u);
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, yTop); ctx.lineTo(x, yBot); ctx.stroke();
+    drawMonoTag(lbl, x, yBot + 22, '#8da0ba', 'center', 10);
+  });
+
+  // Shaded scoop danger zone (120-250 Hz)
+  if (p2 > 0.1) {
+    const sx0 = lerp(x0, x1, 0.26), sx1 = lerp(x0, x1, 0.46);
+    ctx.fillStyle = `rgba(248,113,113,${0.10 * p2})`;
+    ctx.fillRect(sx0, yTop, sx1 - sx0, yBot - yTop);
+    drawMonoTag('SCOOPED MIDRANGE', (sx0 + sx1) / 2, yTop + 18, `rgba(248,113,113,${0.85 * p2})`, 'center', 10);
+  }
+
+  // Curve 1: 2.1 Studio Monitors + Sub (flat honest green line vibrating slightly with live music)
+  ctx.strokeStyle = '#4ce3a0'; ctx.lineWidth = 3;
+  ctx.beginPath();
+  for (let i = 0; i <= 140; i++) {
+    const u = i / 140;
+    const x = lerp(x0, x1, u * p1);
+    const rollLow = u < 0.08 ? Math.pow((0.08 - u) / 0.08, 2) * 70 : 0;
+    const vib = Math.sin(u * 26 - t * 6) * 2.5;
+    const y = yMid + rollLow + vib;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  drawMonoTag('2.1 STUDIO + SUB (FLAT 35 Hz – 20 kHz)', x1, yMid - 14, '#4ce3a0', 'right', 11);
+
+  // Curve 2: Cheap 5.1 (dashed amber/red: boomy 90Hz hump + deep 120-250Hz hole)
+  if (p2 > 0.05) {
+    ctx.strokeStyle = '#f87171'; ctx.lineWidth = 2.4; ctx.setLineDash([7, 5]);
+    ctx.beginPath();
+    for (let i = 0; i <= 140; i++) {
+      const u = i / 140;
+      const x = lerp(x0, x1, u * p2);
+      const rollLow = u < 0.14 ? Math.pow((0.14 - u) / 0.14, 2) * 110 : 0;
+      const boom = -Math.exp(-Math.pow((u - 0.21) / 0.045, 2)) * 46;
+      const scoop = Math.exp(-Math.pow((u - 0.36) / 0.075, 2)) * 78;
+      const harsh = -Math.exp(-Math.pow((u - 0.78) / 0.08, 2)) * 22;
+      const y = yMid + 10 + rollLow + boom + scoop + harsh + Math.sin(u * 30 + t * 5) * 2;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke(); ctx.setLineDash([]);
+    drawMonoTag('CHEAP 5.1 (BOOMY 90 Hz + HOLLOW MIDS)', x1, yMid + 84, '#f87171', 'right', 10.5);
+  }
+
+  ctx.restore();
+}
+
+// ---------------- BEAT 6: VERIFIED GTA SPEAKERS SPATIAL MAP ----------------
+function renderBeat6(t, localT, alpha) {
+  const x0 = W * 0.14, x1 = W * 0.86;
+  const yTop = H * 0.20, yBot = H * 0.70;
+  const p = easeOut(localT / 1.6);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // Axes: Price (C$30 -> C$110) vs Fidelity (3 -> 10)
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(x0, yBot); ctx.lineTo(x1, yBot); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x0, yTop); ctx.lineTo(x0, yBot); ctx.stroke();
+
+  drawMonoTag('PRICE (CAD)  →', (x0 + x1) / 2, yBot + 28, '#8da0ba', 'center', 10.5);
+  drawMonoTag('C$35', x0, yBot + 16, '#64748b', 'center', 9.5);
+  drawMonoTag('C$60', lerp(x0, x1, (60 - 30) / 80), yBot + 16, '#4ce3a0', 'center', 9.5);
+  drawMonoTag('C$100', lerp(x0, x1, (100 - 30) / 80), yBot + 16, '#64748b', 'center', 9.5);
+  drawMonoTag('↑ ACOUSTIC FIDELITY', x0 + 6, yTop - 10, '#8da0ba', 'left', 10.5);
+
+  // Pareto frontier curve connecting BX5 & iLoud
+  const bxX = lerp(x0, x1, (60 - 30) / 80), bxY = lerp(yBot, yTop, (9.2 - 3.5) / 6.5);
+  const ilX = lerp(x0, x1, (100 - 30) / 80), ilY = lerp(yBot, yTop, (9.6 - 3.5) / 6.5);
+  ctx.strokeStyle = 'rgba(76,227,160,0.28)'; ctx.setLineDash([5, 5]); ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(bxX, bxY); ctx.lineTo(ilX, ilY); ctx.stroke(); ctx.setLineDash([]);
+
+  screenListingCoords = [];
+  LISTINGS.forEach((l, i) => {
+    const uX = (l.price - 30) / 80;
+    const uY = (l.score - 3.5) / 6.5;
+    const x = lerp(x0, x1, uX);
+    const y = lerp(yBot, yTop, uY);
+    const isHero = i === 0;
+    const isHover = hoverListing && hoverListing.l === l;
+    const col = l.cat === 'monitor' ? (isHero ? '#4ce3a0' : '#38bdf8') : '#fbbf24';
+    const baseR = isHero ? 13 : 8.5;
+    const r = (isHover ? baseR + 4 : baseR) * p;
+
+    screenListingCoords.push({ x, y, r, l });
+
+    if (isHero) {
+      const pulse = 1 + 0.25 * Math.sin(t * 4.5);
+      drawGlowCircle(x, y, 42 * pulse * p, 'rgba(76,227,160,0.30)');
+    } else if (isHover) {
+      drawGlowCircle(x, y, 30, col, 0.35);
+    }
+
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#05070b'; ctx.lineWidth = 2; ctx.stroke();
+
+    const lblY = y - r - 10;
+    drawLabel(`${l.name} · C$${l.price}`, x, lblY, isHover || isHero ? '#ffffff' : 'rgba(228,236,247,0.82)', 'center', isHero ? 12.5 : 11, isHero ? 700 : 500);
+    if (isHero || isHover) {
+      drawMonoTag(`${l.badge} · ${l.loc} ↗`, x, y + r + 15, col, 'center', 9.5);
+    }
+  });
+
+  ctx.restore();
+}
+
+// ---------------- MAIN LOOP ----------------
+function draw(now) {
+  const dt = Math.min(0.05, (now - lastTs) / 1000);
+  lastTs = now;
+
+  if (playing) {
+    if (micActive && micAnalyser && micData) {
+      micAnalyser.getFloatTimeDomainData(micData);
+      let s = 0; for (let i = 0; i < micData.length; i++) s += micData[i] * micData[i];
+      if (Math.sqrt(s / micData.length) > 0.08) freezeNow();
+    }
+    simTime += dt;
+    if (simTime >= TOTAL) {
+      simTime = TOTAL - 0.01;
+      playing = false;
+      updateUI();
+    }
+  }
+
+  // Clear dark glass void
+  ctx.fillStyle = '#05070b';
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle living ambient radial depth
+  const amb = ctx.createRadialGradient(W * 0.5, H * 0.45, 0, W * 0.5, H * 0.45, Math.max(W, H) * 0.65);
+  amb.addColorStop(0, 'rgba(38, 65, 98, 0.10)');
+  amb.addColorStop(1, 'rgba(5, 7, 11, 0)');
+  ctx.fillStyle = amb;
+  ctx.fillRect(0, 0, W, H);
+
+  const beat = BEATS.find(b => simTime >= b.start && simTime < b.end) || BEATS[BEATS.length - 1];
+  if (beat.id !== lastBeatId) {
+    lastBeatId = beat.id;
+    document.getElementById('phase').textContent = beat.tag;
+    document.getElementById('sub').textContent = beat.sub;
+    if (playing && voiceEnabled) speakBeat(beat.sub);
+  }
+
+  const localT = simTime - beat.start;
+  const beatDur = beat.end - beat.start;
+  const fadeIn = clamp01(localT / 0.55);
+  const fadeOut = beat.id === BEATS.length - 1 ? 1 : clamp01((beatDur - localT) / 0.45);
+  const alpha = Math.min(fadeIn, fadeOut);
+
+  screenListingCoords = [];
+  if (beat.id === 0) renderBeat1(simTime, localT, alpha);
+  else if (beat.id === 1) renderBeat2(simTime, localT, alpha);
+  else if (beat.id === 2) renderBeat3(simTime, localT, alpha);
+  else if (beat.id === 3) renderBeat4(simTime, localT, alpha);
+  else if (beat.id === 4) renderBeat5(simTime, localT, alpha);
+  else renderBeat6(simTime, localT, alpha);
+
+  document.getElementById('scrub-fill').style.width = `${(simTime / TOTAL) * 100}%`;
+  document.getElementById('time').textContent = `${fmt(simTime)} / ${fmt(TOTAL)}`;
+
+  requestAnimationFrame(draw);
+}
+
+updateUI();
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

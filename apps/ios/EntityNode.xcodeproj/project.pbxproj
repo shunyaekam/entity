@@ -3,7 +3,7 @@
 	archiveVersion = 1;
 	classes = {
 	};
-	objectVersion = 56;
+	objectVersion = 60;
 	objects = {
 
 /* Begin PBXBuildFile section */
@@ -57,7 +57,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0000040000000000000002 /* App */,
-				AA0000040000000000000003 /* EntityNodeUITests */,
+				AA0000040000000000000003 /* Tests/EntityNodeUITests */,
 				AA0000040000000000000004 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -72,7 +72,7 @@
 			path = App;
 			sourceTree = "<group>";
 		};
-		AA0000040000000000000003 /* EntityNodeUITests */ = {
+		AA0000040000000000000003 /* Tests/EntityNodeUITests */ = {
 			isa = PBXGroup;
 			children = (
 				AA0000020000000000000004 /* EntityNodeSmokeUITests.swift */,
@@ -251,6 +251,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = N76MW979U4;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
@@ -275,6 +276,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = N76MW979U4;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;

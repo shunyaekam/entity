@@ -16,30 +16,47 @@ public struct ThingFormView: View {
     public let isFocused: Bool
     public let isDimmed: Bool
     public let stackCount: Int
+    public let fillWidth: Bool
+    public let customViewHeight: CGFloat?
     public let fetchBlob: (@Sendable (String, Int?) async -> BlobPayload?)?
     public let onHeaderTap: (() -> Void)?
     public let headerDragGesture: AnyGesture<Void>?
+    public let onAskCard: ((String) -> Void)?
+    public let onSendDraft: ((String, String) -> Void)?
+
+    @State private var cardQuestion: String = ""
+    @State private var draftText: String = ""
+    @State private var draftInitialized: Bool = false
+    @State private var privacyRevealed: Bool = false
 
     public init(
         thing: SceneThing,
         isFocused: Bool = false,
         isDimmed: Bool = false,
         stackCount: Int = 0,
+        fillWidth: Bool = false,
+        customViewHeight: CGFloat? = nil,
         fetchBlob: (@Sendable (String, Int?) async -> BlobPayload?)? = nil,
         onHeaderTap: (() -> Void)? = nil,
-        headerDragGesture: AnyGesture<Void>? = nil
+        headerDragGesture: AnyGesture<Void>? = nil,
+        onAskCard: ((String) -> Void)? = nil,
+        onSendDraft: ((String, String) -> Void)? = nil
     ) {
         self.thing = thing
         self.isFocused = isFocused
         self.isDimmed = isDimmed
         self.stackCount = stackCount
+        self.fillWidth = fillWidth
+        self.customViewHeight = customViewHeight
         self.fetchBlob = fetchBlob
         self.onHeaderTap = onHeaderTap
         self.headerDragGesture = headerDragGesture
+        self.onAskCard = onAskCard
+        self.onSendDraft = onSendDraft
     }
 
     private var accent: Color { EntityTheme.color(for: thing.state) }
-    private var isOpen: Bool { thing.open == true }
+    private var isOpen: Bool { thing.open == true || isFocused }
     private var isPutAway: Bool { (thing.z ?? 0) <= TouchKernel.farZ }
 
     public var body: some View {
@@ -51,20 +68,46 @@ public struct ThingFormView: View {
         }()
 
         ZStack(alignment: .topTrailing) {
-            contentForKind
-                .frame(width: cardWidth)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(EntityTheme.surface.opacity(isFocused ? 0.98 : 0.92))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(
-                            isFocused ? accent : (thing.state == .needs ? EntityTheme.amber : (thing.state == .working ? EntityTheme.cyan.opacity(0.75) : EntityTheme.hairline)),
-                            lineWidth: (isFocused || thing.state == .needs) ? 1.5 : 1
-                        )
-                )
-                .shadow(color: thing.state == .needs ? EntityTheme.amber.opacity(0.25) : (thing.state == .working ? EntityTheme.cyan.opacity(0.18) : .black.opacity(0.45)), radius: isFocused ? 16 : 8, y: 4)
+            VStack(alignment: .leading, spacing: 0) {
+                contentForKind
+                if (isOpen || isFocused), let onAskCard {
+                    HStack(spacing: 6) {
+                        TextField("Ask about \(thing.label)…", text: $cardQuestion)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(EntityTheme.ink)
+                            .onSubmit { submitCardQuestion(onAskCard) }
+                        Button {
+                            submitCardQuestion(onAskCard)
+                        } label: {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(cardQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? EntityTheme.inkDim : EntityTheme.cyan)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(cardQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(EntityTheme.bg.opacity(0.62))
+                    .overlay(alignment: .top) { Divider().overlay(EntityTheme.hairline.opacity(0.55)) }
+                }
+            }
+            .frame(maxWidth: fillWidth ? .infinity : cardWidth, alignment: .leading)
+            .frame(width: fillWidth ? nil : cardWidth)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(EntityTheme.surface.opacity(isFocused ? 0.96 : 0.90))
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        isFocused ? accent.opacity(0.65) : (thing.state == .needs ? EntityTheme.amber : (thing.state == .working ? EntityTheme.cyan.opacity(0.75) : EntityTheme.hairline)),
+                        lineWidth: (isFocused || thing.state == .needs) ? 1.25 : 0.9
+                    )
+            )
+            .shadow(color: thing.state == .needs ? EntityTheme.amber.opacity(0.22) : (thing.state == .working ? EntityTheme.cyan.opacity(0.18) : .black.opacity(0.40)), radius: isFocused ? 14 : 8, y: 4)
 
             if stackCount > 0 {
                 Text("+\(stackCount)")
@@ -76,13 +119,10 @@ public struct ThingFormView: View {
                     .offset(x: 6, y: -6)
             }
         }
-        .scaleEffect(baseScale)
-        .opacity(baseOpacity)
+        .scaleEffect(fillWidth ? 1.0 : baseScale)
+        .opacity(fillWidth ? 1.0 : baseOpacity)
         .animation(.spring(response: 0.22, dampingFraction: 0.84), value: thing.open)
-        .animation(.spring(response: 0.22, dampingFraction: 0.84), value: thing.z)
         .animation(.spring(response: 0.22, dampingFraction: 0.84), value: isFocused)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(thing.label), \(thing.kind), \(thing.state.rawValue)")
     }
 
     private var cardWidth: CGFloat {
@@ -122,6 +162,10 @@ public struct ThingFormView: View {
             variantCard
         case "plan":
             planCard
+        case "elicit":
+            ElicitCardView(rawBody: thing.body ?? "") { summary in
+                onAskCard?(summary)
+            }
         default:
             genericNodeCard
         }
@@ -142,6 +186,8 @@ public struct ThingFormView: View {
             Spacer(minLength: 2)
             stateGlyph
         }
+        .contentShape(Rectangle())
+        .onTapGesture { onHeaderTap?() }
     }
 
     @ViewBuilder
@@ -192,10 +238,26 @@ public struct ThingFormView: View {
             }
             if isOpen, let body = thing.body, !body.isEmpty {
                 Divider().overlay(EntityTheme.hairline.opacity(0.6))
-                Text(body)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(EntityTheme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
+                if isSensitiveFinancial && !privacyRevealed {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) { privacyRevealed = true }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "eye.slash")
+                                .font(.system(size: 10.5))
+                            Text("$••,•••  ·  Tap to reveal")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        }
+                        .foregroundStyle(EntityTheme.inkMuted)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(body)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(EntityTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else if isOpen && thing.state == .working {
                 HStack(spacing: 6) {
                     ProgressView().scaleEffect(0.65).tint(EntityTheme.cyan)
@@ -247,17 +309,68 @@ public struct ThingFormView: View {
         .padding(10)
     }
 
+    private var isSensitiveFinancial: Bool {
+        let hay = "\(thing.label) \(thing.sub ?? "") \(thing.body ?? "")".lowercased()
+        return hay.contains("mercury") || hay.contains("balance") || hay.contains("invoice") || hay.contains("bank") || hay.contains("$")
+    }
+
+    private func submitCardQuestion(_ send: (String) -> Void) {
+        let q = cardQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        cardQuestion = ""
+        send(q)
+    }
+
     private var messageCard: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let original = thing.body ?? thing.sub ?? ""
+        return VStack(alignment: .leading, spacing: 6) {
             headerStrip
-            let text = thing.body ?? thing.sub ?? thing.label
-            Text(text)
-                .font(.system(size: 11.5))
-                .foregroundStyle(EntityTheme.ink)
-                .lineLimit(isOpen ? 8 : 2)
-                .padding(7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8).fill(EntityTheme.elevated))
+            if isOpen || isFocused, let onSendDraft {
+                TextField("Edit reply…", text: $draftText, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(EntityTheme.ink)
+                    .lineLimit(2...6)
+                    .padding(7)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(EntityTheme.elevated))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(EntityTheme.cyan.opacity(0.35), lineWidth: 0.75))
+                    .onAppear {
+                        if !draftInitialized {
+                            draftText = original
+                            draftInitialized = true
+                        }
+                    }
+                    .onChange(of: original) { _, newVal in
+                        if !draftInitialized { draftText = newVal; draftInitialized = true }
+                    }
+                HStack {
+                    if draftText.trimmingCharacters(in: .whitespacesAndNewlines) != original.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        Text("EDITED · LEARNS STYLE")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(EntityTheme.violet)
+                    }
+                    Spacer()
+                    Button {
+                        onSendDraft(original, draftText)
+                    } label: {
+                        Text("Send")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(EntityTheme.bg)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(EntityTheme.cyan))
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                Text(original.isEmpty ? thing.label : original)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(EntityTheme.ink)
+                    .lineLimit(3)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(EntityTheme.elevated))
+            }
         }
         .padding(10)
     }
@@ -385,8 +498,9 @@ public struct ThingFormView: View {
                 .onTapGesture { onHeaderTap?() }
                 .modifier(OptionalGestureModifier(gesture: headerDragGesture))
             let h: CGFloat = {
-                if let sz = thing.size, sz.count == 2 { return CGFloat(min(isOpen ? 340 : 240, max(140, sz[1]))) }
-                return isOpen ? 260 : 184
+                if let custom = customViewHeight { return custom }
+                if let sz = thing.size, sz.count == 2 { return CGFloat(min(isOpen ? 400 : 280, max(180, sz[1]))) }
+                return isOpen ? 320 : 220
             }()
             if let html = thing.body, !html.isEmpty {
                 SandboxedHTMLView(html: html)
@@ -432,7 +546,7 @@ private struct SandboxedHTMLView: View {
         <!doctype html><html><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
-        <style>html,body{margin:0;padding:6px;background:#090B0E;color:#E5EDF7;font-family:-apple-system,sans-serif;overflow:hidden;}</style>
+        <style>html,body{width:100%;height:100%;box-sizing:border-box;margin:0;padding:6px;background:#090B0E;color:#E5EDF7;font-family:-apple-system,sans-serif;overflow:hidden;}</style>
         </head><body>\(html)</body></html>
         """
     }
@@ -468,6 +582,12 @@ private struct SandboxedHTMLView: View {
 private struct IOSWebView: UIViewRepresentable {
     let html: String
 
+    final class Coordinator {
+        var lastHTML: String = ""
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .nonPersistent()
@@ -475,11 +595,14 @@ private struct IOSWebView: UIViewRepresentable {
         wv.isOpaque = false
         wv.backgroundColor = .clear
         wv.scrollView.isScrollEnabled = false
+        context.coordinator.lastHTML = html
         wv.loadHTMLString(html, baseURL: nil)
         return wv
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        guard context.coordinator.lastHTML != html else { return }
+        context.coordinator.lastHTML = html
         uiView.loadHTMLString(html, baseURL: nil)
     }
 }
@@ -634,6 +757,97 @@ private struct OptionalGestureModifier: ViewModifier {
             content.gesture(gesture)
         } else {
             content
+        }
+    }
+}
+
+
+// MARK: - Rapid Elicitation Card (`kind: "elicit"` — 1-tap structured spec builder)
+
+private struct ElicitPayload: Decodable {
+    struct Question: Decodable, Identifiable {
+        let id: String
+        let prompt: String
+        let options: [String]
+        let multi: Bool?
+    }
+    let title: String?
+    let questions: [Question]
+}
+
+private struct ElicitCardView: View {
+    let rawBody: String
+    let onSubmit: (String) -> Void
+    @State private var selections: [String: Set<String>] = [:]
+    @State private var submitted = false
+
+    private var payload: ElicitPayload? {
+        guard let data = rawBody.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(ElicitPayload.self, from: data)
+    }
+
+    var body: some View {
+        if let p = payload, !p.questions.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                if let title = p.title, !title.isEmpty {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(EntityTheme.ink)
+                }
+                ForEach(p.questions) { q in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(q.prompt)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(EntityTheme.inkMuted)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(q.options, id: \.self) { opt in
+                                    let on = selections[q.id]?.contains(opt) ?? false
+                                    Button {
+                                        var cur = selections[q.id] ?? []
+                                        if q.multi == true {
+                                            if on { cur.remove(opt) } else { cur.insert(opt) }
+                                        } else {
+                                            cur = on ? [] : [opt]
+                                        }
+                                        selections[q.id] = cur
+                                    } label: {
+                                        Text(opt)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(on ? EntityTheme.bg : EntityTheme.ink)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(Capsule().fill(on ? EntityTheme.ink : EntityTheme.tintSoft))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+                Button {
+                    let parts = p.questions.compactMap { q -> String? in
+                        guard let picked = selections[q.id], !picked.isEmpty else { return nil }
+                        return "\(q.prompt) -> \(picked.sorted().joined(separator: ", "))"
+                    }
+                    guard !parts.isEmpty else { return }
+                    submitted = true
+                    onSubmit("Elicited spec: " + parts.joined(separator: " | "))
+                } label: {
+                    Text(submitted ? "Sent ✓" : "Submit answers ✓")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(EntityTheme.bg)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Capsule().fill(selections.values.allSatisfy(\.isEmpty) ? EntityTheme.inkDim : EntityTheme.ink))
+                }
+                .buttonStyle(.plain)
+                .disabled(selections.values.allSatisfy(\.isEmpty))
+            }
+        } else {
+            Text(rawBody)
+                .font(.system(size: 12.5))
+                .foregroundStyle(EntityTheme.inkMuted)
         }
     }
 }

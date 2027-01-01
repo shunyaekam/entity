@@ -33,10 +33,15 @@ public final class NodeController {
     public let notifier: NeedsYouNotifier
     public let undoStack = HandUndoStack()
 
+    /// The project whose real artifact is on the stage (nil = the floor of all projects).
+    public var selectedProjectId: String? = nil
     public var selectedTab: WorkspaceTab = .scene
     public var selectedSessionKey: String? = nil
     public var showingSettings: Bool = false
     public var showingWorkbench: Bool = false
+
+    /// Real projects + agent hands from every machine (`{"workspace":…}` frames, `GET /workspace`).
+    public private(set) var workspace: WorkspaceSnapshot = WorkspaceSnapshot()
 
     private let identityStore: NodeIdentityStore
     private var transport: NodeTransport
@@ -45,6 +50,7 @@ public final class NodeController {
     private var thinkingTimeoutTask: Task<Void, Never>?
     private var blobCache: [String: BlobPayload] = [:]
     private var blobCacheOrder: [String] = []
+    private var hasReceivedInitialScene: Bool = false
 
     public init(
         transport: NodeTransport? = nil,
@@ -63,7 +69,13 @@ public final class NodeController {
     private func wireVoiceCallbacks() {
         voice.onYouSaid = { [weak self] payload in
             guard let self else { return }
-            Task { await self.sendSaid(payload) }
+            Task {
+                var p = payload
+                if let proj = self.selectedProject {
+                    p.text = "[\(proj.name) · \(proj.path) · \(proj.machine)] \(payload.text)"
+                }
+                await self.sendSaid(p)
+            }
         }
         voice.onHush = { [weak self] in
             guard let self else { return }
@@ -79,6 +91,9 @@ public final class NodeController {
         stateTask = Task { [weak self] in
             for await st in t.states {
                 guard let self, !Task.isCancelled else { break }
+                if !st.isConnected {
+                    self.hasReceivedInitialScene = false
+                }
                 self.connectionState = st
             }
         }
@@ -133,8 +148,10 @@ public final class NodeController {
             connectionState = .connected(peerNode: coreNode)
 
         case .scene(let incoming):
+            hasReceivedInitialScene = true
             let merged = incoming.keepingHand(from: scene)
             scene = merged
+            syncVoiceVocabulary(from: merged)
             undoStack.prune(for: merged)
             await notifier.evaluate(scene: merged)
 
@@ -145,22 +162,44 @@ public final class NodeController {
         case .depth(let d):
             depth = d
 
+        case .replayEvent(let ev):
+            // Historical event replayed during connect handshake: NEVER trigger live thinking/TTS side effects!
+            recentEvents.append(ev)
+            if recentEvents.count > 200 { recentEvents.removeFirst(recentEvents.count - 200) }
+            if ev.kind == "mind.said", let text = ev.body["text"]?.stringValue {
+                lastSpokenReply = text
+            }
+            _ = sessions.ingest(event: ev)
+
         case .event(let ev):
             recentEvents.append(ev)
             if recentEvents.count > 200 { recentEvents.removeFirst(recentEvents.count - 200) }
+            // Guard against stale/replayed events arriving before initial scene snapshot or >20s old
+            let isStale = !hasReceivedInitialScene || abs(ev.time.timeIntervalSinceNow) > 20
+            if isStale {
+                if ev.kind == "mind.said", let text = ev.body["text"]?.stringValue {
+                    lastSpokenReply = text
+                }
+                _ = sessions.ingest(event: ev)
+                return
+            }
             if ev.kind == "mind.thinking" {
                 setThinking(true)
                 lastMindError = nil
             } else if ev.kind == "mind.done" {
                 setThinking(false)
+                voice.cancelThinkingReflex()
             } else if ev.kind == "mind.said", let text = ev.body["text"]?.stringValue {
                 setThinking(false)
+                voice.cancelThinkingReflex()
                 lastSpokenReply = text
                 voice.speak(text)
             } else if ev.kind == "face.hush" {
+                voice.cancelThinkingReflex()
                 voice.hush(notifyCore: false)
             } else if ev.kind == "mind.failed", let err = ev.body["error"]?.stringValue {
                 setThinking(false)
+                voice.cancelThinkingReflex()
                 lastMindError = err
             }
             if let alert = sessions.ingest(event: ev) {
@@ -172,6 +211,10 @@ public final class NodeController {
 
         case .sessionTranscript(let key, let info, let lines, let err):
             sessions.ingest(sessionTranscriptKey: key, info: info, lines: lines, error: err)
+
+        case .workspace(let w):
+            workspace = w
+            syncVoiceVocabulary(projects: w.projects)
         }
     }
 
@@ -216,7 +259,46 @@ public final class NodeController {
     public func sendSaid(_ payload: SaidPayload) async {
         lastMindError = nil
         setThinking(true)
+        voice.startThinkingReflex(for: payload.text)
         await transport.send(.said(payload))
+    }
+
+    /// Talk directly to any card on Home without leaving the canvas.
+    public func askAboutCard(_ thing: SceneThing, question: String) async {
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        await sendSaid("Regarding \"\(thing.label)\": \(q)")
+    }
+
+    /// Submit an inline-edited message draft: logs `(original -> edited)` for nightly Dreaming and sends it.
+    public func sendEditedDraft(thingId: String, original: String, edited: String) async {
+        let cleanEdited = edited.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEdited.isEmpty else { return }
+        if cleanEdited != original.trimmingCharacters(in: .whitespacesAndNewlines) {
+            await transport.send(.draftEdit(thing: thingId, original: original, edited: cleanEdited))
+        }
+        await sendSaid("Send this exact reply: \(cleanEdited)")
+    }
+
+    /// Pull the merged workspace over HTTP (the WebSocket also pushes it on connect and on every sync).
+    public func loadWorkspace() async {
+        guard let data = try? await transport.fetchJSON(path: "/workspace", query: [:], method: "GET"),
+              let decoded = try? JSONDecoder().decode(WorkspaceSnapshot.self, from: data) else { return }
+        workspace = decoded
+        syncVoiceVocabulary(projects: decoded.projects)
+    }
+
+    public var selectedProject: WorkspaceProject? {
+        guard let id = selectedProjectId else { return nil }
+        return workspace.projects.first { $0.id == id }
+    }
+
+    /// Point at a project and speak: the request carries the project's real path and state so the mind
+    /// works on THAT object (never a generic placeholder).
+    public func work(on project: WorkspaceProject, _ text: String) async {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        await sendSaid("[\(project.name) · \(project.path) · \(project.machine)] \(t)")
     }
 
     /// Explicit outward choice (`you.chose`) — only invoked from the ✓ gate / choice buttons, never from a canvas gesture.
@@ -226,15 +308,35 @@ public final class NodeController {
         await transport.send(.choice(id: id))
     }
 
+    private func syncVoiceVocabulary(from scene: Scene) {
+        var vocab = Set(voice.contextualVocabulary)
+        for thing in scene.things {
+            let label = thing.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !label.isEmpty && label.count <= 40 {
+                vocab.insert(label)
+            }
+        }
+        voice.contextualVocabulary = Array(vocab.prefix(64))
+    }
+
+    private func syncVoiceVocabulary(projects: [WorkspaceProject]) {
+        var vocab = Set(voice.contextualVocabulary)
+        for p in projects { vocab.insert(p.name) }
+        voice.contextualVocabulary = Array(vocab.prefix(80))
+    }
+
     private func setThinking(_ active: Bool) {
         thinkingTimeoutTask?.cancel()
         thinkingTimeoutTask = nil
         isThinking = active
+        voice.isMindThinking = active
         if active {
             thinkingTimeoutTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(90))
                 guard !Task.isCancelled else { return }
                 self?.isThinking = false
+                self?.voice.isMindThinking = false
+                self?.voice.cancelThinkingReflex()
             }
         }
     }

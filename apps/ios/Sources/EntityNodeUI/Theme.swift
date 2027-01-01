@@ -1,22 +1,51 @@
 import EntityNodeKit
 import SwiftUI
 
-/// Industrial JARVIS telemetry palette: dark obsidian ground, crisp hairline geometry,
-/// neutral steel when normal, color strictly earned by state/deviation (docs/vision.md §1.3).
+/// Precision-instrument palette (after gob.uixninja.com): obsidian ground, alabaster ink,
+/// tints instead of borders, and colour only where it is earned: sapphire = live / selected,
+/// vermilion = fault / deviation, amber = waits for you. Everything normal stays neutral.
 public enum EntityTheme {
-    public static let bg = Color(red: 0.035, green: 0.043, blue: 0.055)         // #090B0E
-    public static let surface = Color(red: 0.067, green: 0.082, blue: 0.110)  // #11151C
-    public static let elevated = Color(red: 0.094, green: 0.118, blue: 0.157) // #181E28
-    public static let hairline = Color(red: 0.157, green: 0.196, blue: 0.255) // #283241
+    public static let bg = Color(red: 0.039, green: 0.043, blue: 0.051)        // #0A0B0D obsidian-950
+    public static let surface = Color(red: 0.063, green: 0.071, blue: 0.090)   // #101217 basalt-900
+    public static let elevated = Color(red: 0.086, green: 0.098, blue: 0.125)  // #161920 basalt-850
+    public static let hairline = Color(red: 0.125, green: 0.141, blue: 0.176)  // #20242D basalt-750
+    public static let branch = Color(red: 0.212, green: 0.235, blue: 0.282)    // #363C48
 
-    public static let ink = Color(red: 0.90, green: 0.93, blue: 0.97)
-    public static let inkMuted = Color(red: 0.52, green: 0.59, blue: 0.69)
-    public static let inkDim = Color(red: 0.34, green: 0.40, blue: 0.49)
+    public static let ink = Color(red: 0.933, green: 0.945, blue: 0.965)       // #EEF1F6 alabaster-100
+    public static let inkMuted = Color(red: 0.557, green: 0.584, blue: 0.635)  // #8E95A2 alabaster-400
+    public static let inkDim = Color(red: 0.353, green: 0.376, blue: 0.420)    // #5A606B
 
-    public static let cyan = Color(red: 0.00, green: 0.85, blue: 1.00)        // working / running / voice
-    public static let amber = Color(red: 1.00, green: 0.68, blue: 0.17)       // needs / waiting / ✓ gate
-    public static let crimson = Color(red: 1.00, green: 0.30, blue: 0.35)     // limited / failed
-    public static let emerald = Color(red: 0.17, green: 0.90, blue: 0.61)     // done / live / confirmed
+    public static let cyan = Color(red: 0.322, green: 0.698, blue: 1.00)       // #52B2FF sapphire: live / working / voice
+    public static let ice = Color(red: 0.455, green: 0.808, blue: 1.00)        // #74CEFF
+    public static let amber = Color(red: 0.96, green: 0.71, blue: 0.27)        // waits for you / ✓ gate
+    public static let crimson = Color(red: 1.00, green: 0.259, blue: 0.376)    // #FF4260 vermilion: fault / deviation
+    public static let emerald = Color(red: 0.43, green: 0.82, blue: 0.62)      // done / confirmed (used sparingly)
+    public static let violet = Color(red: 0.65, green: 0.58, blue: 0.96)
+    public static let rose = Color(red: 0.96, green: 0.45, blue: 0.71)
+
+    /// Tints (alabaster over transparent), the way the reference draws surfaces without borders.
+    public static let tintSubtle = Color.white.opacity(0.04)
+    public static let tintSoft = Color.white.opacity(0.06)
+    public static let tintHover = Color.white.opacity(0.08)
+    public static let tintActive = Color.white.opacity(0.12)
+
+    public static func color(forProjectState state: String) -> Color {
+        switch state {
+        case "needs": return amber
+        case "working": return cyan
+        default: return inkDim
+        }
+    }
+
+    public static func hex(_ raw: String) -> Color {
+        let s = raw.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+        guard s.count == 6, let v = UInt64(s, radix: 16) else { return cyan }
+        return Color(
+            red: Double((v >> 16) & 0xFF) / 255.0,
+            green: Double((v >> 8) & 0xFF) / 255.0,
+            blue: Double(v & 0xFF) / 255.0
+        )
+    }
 
     public static func color(for state: ThingState) -> Color {
         switch state {

@@ -76,8 +76,37 @@ public final class WebSocketTransport: NodeTransport, @unchecked Sendable {
         await actor.enqueue(message)
     }
 
+    public static func makeAPIRequest(
+        for identity: NodeIdentity,
+        path: String,
+        query: [String: String] = [:],
+        method: String = "GET"
+    ) -> URLRequest? {
+        guard var comps = URLComponents(string: identity.bridgeURL),
+              let scheme = comps.scheme else {
+            return nil
+        }
+        if scheme == "wss" { comps.scheme = "https" }
+        else if scheme == "ws" { comps.scheme = "http" }
+        else if scheme != "http" && scheme != "https" { return nil }
+        comps.path = path.hasPrefix("/") ? path : "/\(path)"
+        comps.queryItems = query.isEmpty ? nil : query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = method == "POST" ? 60 : 20
+        if let tok = identity.bridgeToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
     public func fetchBlob(hash: String, thumb: Int?) async throws -> BlobPayload {
         try await actor.fetchBlob(hash: hash, thumb: thumb)
+    }
+
+    public func fetchJSON(path: String, query: [String: String] = [:], method: String = "GET") async throws -> Data {
+        try await actor.fetchJSON(path: path, query: query, method: method)
     }
 }
 
@@ -122,6 +151,18 @@ private actor TransportActor {
         }
         let ct = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
         return BlobPayload(data: data, contentType: ct)
+    }
+
+    func fetchJSON(path: String, query: [String: String], method: String) async throws -> Data {
+        guard let id = currentIdentity,
+              let req = WebSocketTransport.makeAPIRequest(for: id, path: path, query: query, method: method) else {
+            throw BlobFetchError.invalidRequest
+        }
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            throw BlobFetchError.httpStatus(http.statusCode)
+        }
+        return data
     }
 
     func stop(stateCont: AsyncStream<ConnectionState>.Continuation) {

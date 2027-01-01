@@ -13,6 +13,7 @@ public struct VoiceDockView: View {
     private var voice: VoiceController { controller.voice }
 
     private var showVoicePill: Bool {
+        if controller.isThinking { return true }
         switch voice.state {
         case .transcribing, .speaking, .loadingModels, .error:
             return true
@@ -25,8 +26,11 @@ public struct VoiceDockView: View {
         VStack(spacing: 6) {
             if showVoicePill {
                 HStack(spacing: 8) {
+                    if controller.isThinking && voice.state != .speaking {
+                        ThinkingWaveDots(color: EntityTheme.cyan)
+                    }
                     Text(statusLine)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(statusColor)
                         .lineLimit(1)
 
@@ -45,13 +49,20 @@ public struct VoiceDockView: View {
                         .accessibilityIdentifier("voice-hush-button")
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6)
                 .background(
                     Capsule()
-                        .fill(EntityTheme.surface.opacity(0.92))
-                        .overlay(Capsule().stroke(EntityTheme.hairline.opacity(0.6), lineWidth: 0.75))
+                        .fill(EntityTheme.surface.opacity(0.94))
+                        .overlay(
+                            Capsule().stroke(
+                                controller.isThinking ? EntityTheme.cyan.opacity(0.65) : EntityTheme.hairline.opacity(0.6),
+                                lineWidth: controller.isThinking ? 1.0 : 0.75
+                            )
+                        )
+                        .shadow(color: controller.isThinking ? EntityTheme.cyan.opacity(0.28) : .clear, radius: 10)
                 )
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
 
             HStack(spacing: 6) {
@@ -103,7 +114,14 @@ public struct VoiceDockView: View {
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    TextField(voice.isPushToTalkPressed ? "Listening…" : "Ask…", text: $typedCommand)
+                    TextField(
+                        voice.isPushToTalkPressed
+                            ? "Listening…"
+                            : (controller.isThinking
+                                ? "Thinking… speak to steer"
+                                : (controller.selectedProject.map { "Tell \($0.name)…" } ?? "Point at a project, or ask…")),
+                        text: $typedCommand
+                    )
                         .textFieldStyle(.plain)
                         .font(.system(size: 14.5))
                         .foregroundStyle(EntityTheme.ink)
@@ -147,21 +165,26 @@ public struct VoiceDockView: View {
 
     private var statusLine: String {
         switch voice.state {
-        case .loadingModels(let s): return s
         case .error(let e): return e
         case .speaking: return voice.lastSpokenText.isEmpty ? "Speaking" : voice.lastSpokenText
-        case .transcribing: return "Listening…"
-        default: return ""
+        case .loadingModels(let s): return s
+        case .transcribing: return "Finalizing…"
+        default:
+            if controller.isThinking {
+                return voice.thinkingCue ?? "Thinking…"
+            }
+            return ""
         }
     }
 
     private var statusColor: Color {
         switch voice.state {
         case .error: return EntityTheme.crimson
-        case .transcribing: return EntityTheme.cyan
         case .speaking: return EntityTheme.emerald
         case .loadingModels: return EntityTheme.amber
-        default: return EntityTheme.inkMuted
+        case .transcribing: return EntityTheme.cyan
+        default:
+            return controller.isThinking ? EntityTheme.cyan : EntityTheme.inkMuted
         }
     }
 
@@ -169,6 +192,30 @@ public struct VoiceDockView: View {
         let t = typedCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         typedCommand = ""
-        Task { await controller.sendSaid(t) }
+        if let p = controller.selectedProject {
+            Task { await controller.work(on: p, t) }
+        } else {
+            Task { await controller.sendSaid(t) }
+        }
+    }
+}
+
+private struct ThinkingWaveDots: View {
+    let color: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 12.0)) { tl in
+            let phase = tl.date.timeIntervalSinceReferenceDate * 4.5
+            HStack(spacing: 3) {
+                ForEach(0..<3, id: \.self) { idx in
+                    let wave = 0.5 + 0.5 * sin(phase - Double(idx) * 0.9)
+                    Circle()
+                        .fill(color)
+                        .frame(width: 5, height: 5)
+                        .scaleEffect(0.72 + 0.45 * wave)
+                        .opacity(0.35 + 0.65 * wave)
+                }
+            }
+        }
     }
 }

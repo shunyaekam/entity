@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Entity · Cockpit</title>
+<style>
+  :root {
+    --bg: #0c0d10; --panel: #13151a; --card: #191c23; --border: #262a34;
+    --text: #eceef2; --muted: #8b92a3; --accent: #5b8cff;
+    --ok: #34d399; --warn: #fbbf24; --err: #f87171;
+    --user: #1f2b46; --assistant: #171a21; --tool: #12141a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, system-ui, sans-serif; }
+  .app { display: grid; grid-template-columns: 320px 1fr; height: 100vh; }
+  .sidebar { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+  .top { padding: 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .tabs { display: flex; gap: 6px; }
+  .tab { flex: 1; padding: 7px 8px; border-radius: 8px; border: 1px solid var(--border); background: transparent; color: var(--muted); cursor: pointer; font-weight: 600; font-size: 13px; }
+  .tab.active { background: var(--card); color: var(--text); border-color: var(--accent); }
+  input[type=search], select { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; }
+  .filters { display: flex; gap: 6px; align-items: center; }
+  .filters select { flex: 1; }
+  .chk { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; white-space: nowrap; cursor: pointer; }
+  .list { overflow-y: auto; flex: 1; padding: 6px; }
+  .group-hdr { padding: 8px 8px 4px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); display: flex; justify-content: space-between; }
+  .item { padding: 9px 10px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; margin-bottom: 2px; }
+  .item:hover { background: var(--card); }
+  .item.active { background: var(--card); border-color: var(--accent); }
+  .item-title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item-meta { font-size: 11px; color: var(--muted); display: flex; gap: 6px; margin-top: 3px; align-items: center; flex-wrap: wrap; }
+  .pill { padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 600; background: #222633; color: #c7d2fe; }
+  .pill.antigravity { background: #1e2948; color: #93c5fd; }
+  .pill.hermes { background: #2c203f; color: #d8b4fe; }
+  .pill.codex { background: #183028; color: #86efac; }
+  .pill.claude { background: #38251a; color: #fdba74; }
+  .pill.t3 { background: #1b3138; color: #67e8f9; }
+  .pill.gemini { background: #262b1b; color: #bef264; }
+  .pill.cursor { background: #2a2a2e; color: #d4d4d8; }
+  .pill.ok, .pill.done, .pill.active { background: #143326; color: var(--ok); }
+  .pill.running, .pill.unpacking, .pill.scanning { background: #1e2a4a; color: #93c5fd; }
+  .pill.failed, .pill.error, .pill.down { background: #3a1a1d; color: var(--err); }
+  .main { display: flex; flex-direction: column; min-height: 0; }
+  .hdr { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 12px; background: var(--panel); }
+  .hdr-title { font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hdr-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .btn { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; font-size: 12px; font-weight: 600; white-space: nowrap; text-decoration: none; display: inline-block; }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .bubbles { overflow-y: auto; flex: 1; padding: 16px; display: flex; flex-direction: column; gap: 12px; max-width: 960px; width: 100%; margin: 0 auto; }
+  .msg { padding: 11px 14px; border-radius: 12px; border: 1px solid var(--border); white-space: pre-wrap; word-break: break-word; }
+  .msg.user { background: var(--user); align-self: flex-end; max-width: 82%; border-color: #2c3e66; }
+  .msg.assistant { background: var(--assistant); align-self: flex-start; max-width: 90%; }
+  .msg.tool { background: var(--tool); align-self: flex-start; max-width: 90%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); padding: 7px 10px; }
+  .msg-role { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; gap: 12px; }
+  .empty { color: var(--muted); text-align: center; margin: auto; padding: 32px; }
+  .file-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .file-row a { color: #93c5fd; text-decoration: none; font-weight: 500; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; width: 100%; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .card-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .metric { font-size: 22px; font-weight: 700; }
+  .bar { height: 7px; border-radius: 99px; background: var(--bg); overflow: hidden; border: 1px solid var(--border); }
+  .bar > div { height: 100%; background: var(--accent); transition: width .3s; }
+  .bar.ok > div { background: var(--ok); }
+  .logbox { background: #090a0d; border: 1px solid var(--border); border-radius: 10px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; max-height: 360px; overflow-y: auto; }
+  .back-btn { display: none; }
+  @media (max-width: 780px) {
+    .app { grid-template-columns: 1fr; }
+    .app.viewing .sidebar { display: none; }
+    .app:not(.viewing) .main { display: none; }
+    .back-btn { display: inline-block; }
+  }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="sidebar">
+    <div class="top">
+      <div class="tabs">
+        <button class="tab active" id="tabChats" onclick="setTab('chats')">Chats</button>
+        <button class="tab" id="tabFiles" onclick="setTab('files')">Files</button>
+        <button class="tab" id="tabLive" onclick="setTab('live')">Live</button>
+      </div>
+      <input type="search" id="q" placeholder="Search all chats (FTS5)…" oninput="onSearch()" />
+      <div class="filters" id="chatFilters">
+        <select id="projSel" onchange="renderList()"><option value="">All projects</option></select>
+        <select id="engSel" onchange="renderList()"><option value="">All engines</option></select>
+        <label class="chk"><input type="checkbox" id="showAll" onchange="loadSessions()" />Sub</label>
+      </div>
+    </div>
+    <div class="list" id="list"><div class="empty">Loading…</div></div>
+  </aside>
+  <main class="main">
+    <div class="hdr">
+      <div style="min-width:0;display:flex;align-items:center;gap:10px;">
+        <button class="btn back-btn" onclick="appEl.classList.remove('viewing')">← Back</button>
+        <div style="min-width:0">
+          <div class="hdr-title" id="hdrTitle">Entity Cockpit</div>
+          <div class="hdr-sub" id="hdrSub">Unified chats, Backdesk files, live fleet &amp; jobs</div>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <a class="btn" id="immichBtn" href="http://100.80.164.85:2283" target="_blank" style="display:none">Immich Photos ↗</a>
+        <button class="btn" id="refreshBtn" style="display:none" onclick="loadLive()">Refresh</button>
+        <button class="btn" id="toolsBtn" style="display:none" onclick="toggleTools()">Show tools</button>
+        <button class="btn primary" id="packBtn" style="display:none" onclick="copyPack()">Copy Handoff Pack</button>
+      </div>
+    </div>
+    <div class="bubbles" id="content"><div class="empty">Select any conversation on the left, or tap Live for Fleet &amp; Jobs.</div></div>
+  </main>
+</div>
+<script>
+const appEl = document.getElementById('app');
+let tab = 'chats', sessions = [], activeKey = null, activeLines = [], showTools = false, searchTimer = null, liveTimer = null, activeJobId = null;
+
+function getToken() {
+  const u = new URL(location.href);
+  const qt = u.searchParams.get('token');
+  if (qt) { localStorage.setItem('entity_bridge_token', qt); u.searchParams.delete('token'); history.replaceState({}, '', u); }
+  return localStorage.getItem('entity_bridge_token') || '';
+}
+async function api(path) {
+  let tok = getToken();
+  let res = await fetch(path, { headers: tok ? { Authorization: 'Bearer ' + tok } : {} });
+  if (res.status === 401) {
+    tok = prompt('Enter Entity bridge token (~/.entity/secrets/bridge_token):') || '';
+    if (tok) { localStorage.setItem('entity_bridge_token', tok.trim()); res = await fetch(path, { headers: { Authorization: 'Bearer ' + tok.trim() } }); }
+  }
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function relTime(iso) {
+  if (!iso) return '';
+  const d = (Date.now() - Date.parse(iso)) / 60000;
+  if (d < 60) return Math.max(0, Math.round(d)) + 'm';
+  if (d < 2880) return Math.round(d / 60) + 'h';
+  return Math.round(d / 1440) + 'd';
+}
+function fmtUptime(sec) {
+  if (!sec) return '—';
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600);
+  return d > 0 ? `${d}d ${h}h` : `${h}h ${Math.floor((sec % 3600) / 60)}m`;
+}
+function setTab(t) {
+  tab = t;
+  clearInterval(liveTimer);
+  liveTimer = null;
+  document.getElementById('tabChats').classList.toggle('active', t === 'chats');
+  document.getElementById('tabFiles').classList.toggle('active', t === 'files');
+  document.getElementById('tabLive').classList.toggle('active', t === 'live');
+  document.getElementById('chatFilters').style.display = t === 'chats' ? 'flex' : 'none';
+  document.getElementById('q').style.display = t === 'live' ? 'none' : 'block';
+  document.getElementById('immichBtn').style.display = t === 'live' ? 'inline-block' : 'none';
+  document.getElementById('refreshBtn').style.display = t === 'live' ? 'inline-block' : 'none';
+  if (t !== 'chats') {
+    document.getElementById('packBtn').style.display = 'none';
+    document.getElementById('toolsBtn').style.display = 'none';
+  }
+  if (t === 'chats') {
+    document.getElementById('q').placeholder = 'Search all chats (FTS5)…';
+    document.getElementById('q').value = '';
+    renderList();
+  } else if (t === 'files') {
+    document.getElementById('q').placeholder = 'Search Backdesk files & vault…';
+    document.getElementById('q').value = '';
+    loadFiles('');
+  } else {
+    appEl.classList.add('viewing');
+    loadLive();
+    liveTimer = setInterval(() => { if (tab === 'live') loadLive(); }, 8000);
+  }
+}
+async function loadSessions() {
+  const all = document.getElementById('showAll').checked ? '1' : '0';
+  const data = await api('/api/sessions?all=' + all);
+  sessions = data.sessions || [];
+  const projs = [...new Set(sessions.map(s => s.project))].sort();
+  const engs = [...new Set(sessions.map(s => s.engine))].sort();
+  const ps = document.getElementById('projSel'), es = document.getElementById('engSel');
+  const pv = ps.value, ev = es.value;
+  ps.innerHTML = '<option value="">All projects (' + projs.length + ')</option>' + projs.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
+  es.innerHTML = '<option value="">All engines</option>' + engs.map(e => `<option value="${esc(e)}">${esc(e)}</option>`).join('');
+  ps.value = pv; es.value = ev;
+  renderList();
+}
+function renderList() {
+  if (tab !== 'chats') return;
+  const proj = document.getElementById('projSel').value;
+  const eng = document.getElementById('engSel').value;
+  const filt = sessions.filter(s => (!proj || s.project === proj) && (!eng || s.engine === eng));
+  const byProj = new Map();
+  for (const s of filt) {
+    if (!byProj.has(s.project)) byProj.set(s.project, []);
+    byProj.get(s.project).push(s);
+  }
+  const el = document.getElementById('list');
+  if (!filt.length) { el.innerHTML = '<div class="empty">No matching chats.</div>'; return; }
+  let html = '';
+  for (const [p, arr] of byProj) {
+    html += `<div class="group-hdr"><span>${esc(p)}</span><span>${arr.length}</span></div>`;
+    for (const s of arr.slice(0, 60)) {
+      html += `<div class="item ${s.key===activeKey?'active':''}" onclick="openChat('${esc(s.key)}')">
+        <div class="item-title">${esc(s.title || s.first || s.id)}</div>
+        <div class="item-meta"><span class="pill ${esc(s.engine)}">${esc(s.engine)}</span><span>${esc(s.node)}</span><span>${s.turns||0} turns</span><span>${relTime(s.last)}</span></div>
+      </div>`;
+    }
+  }
+  el.innerHTML = html;
+}
+function onSearch() {
+  clearTimeout(searchTimer);
+  const q = document.getElementById('q').value.trim();
+  searchTimer = setTimeout(async () => {
+    if (tab === 'files') { loadFiles(q); return; }
+    if (!q) { renderList(); return; }
+    const proj = document.getElementById('projSel').value;
+    const eng = document.getElementById('engSel').value;
+    const all = document.getElementById('showAll').checked ? '1' : '0';
+    const url = `/api/sessions/search?q=${encodeURIComponent(q)}&all=${all}` + (proj?`&project=${encodeURIComponent(proj)}`:'') + (eng?`&engine=${encodeURIComponent(eng)}`:'');
+    const data = await api(url);
+    const hits = data.hits || [];
+    const el = document.getElementById('list');
+    if (!hits.length) { el.innerHTML = '<div class="empty">No FTS5 hits.</div>'; return; }
+    el.innerHTML = hits.map(h => `<div class="item ${h.session_key===activeKey?'active':''}" onclick="openChat('${esc(h.session_key)}')">
+      <div class="item-title">${esc(h.title || h.session_key)}</div>
+      <div class="item-meta"><span class="pill ${esc(h.engine)}">${esc(h.engine)}</span><span>${esc(h.project)}</span><span>${esc(h.node)}</span></div>
+      <div style="font-size:12px;color:var(--muted);margin-top:4px">${esc(h.snippet)}</div>
+    </div>`).join('');
+  }, 180);
+}
+async function openChat(key) {
+  activeKey = key;
+  appEl.classList.add('viewing');
+  document.getElementById('content').innerHTML = '<div class="empty">Loading transcript…</div>';
+  const data = await api('/api/sessions/transcript?id=' + encodeURIComponent(key) + '&limit=300');
+  const s = data.session;
+  activeLines = data.lines || [];
+  document.getElementById('hdrTitle').textContent = s.title || s.first || s.id;
+  document.getElementById('hdrSub').textContent = `${s.engine} · ${s.node} · ${s.cwd || ''} · ${s.turns || 0} turns`;
+  document.getElementById('packBtn').style.display = 'inline-block';
+  document.getElementById('toolsBtn').style.display = 'inline-block';
+  renderBubbles();
+  renderList();
+}
+function toggleTools() {
+  showTools = !showTools;
+  document.getElementById('toolsBtn').textContent = showTools ? 'Hide tools' : 'Show tools';
+  renderBubbles();
+}
+function renderBubbles() {
+  const el = document.getElementById('content');
+  const visible = activeLines.filter(l => l.type === 'user' || l.type === 'text' || (showTools && (l.type === 'tool_call' || l.type === 'tool_result')));
+  if (!visible.length) { el.innerHTML = '<div class="empty">No message text in this record.</div>'; return; }
+  el.innerHTML = visible.map(l => {
+    const cls = l.type === 'user' ? 'user' : (l.type === 'text' ? 'assistant' : 'tool');
+    const role = l.type === 'user' ? 'You' : (l.type === 'text' ? (l.model || 'Assistant') : l.type);
+    const body = typeof l.content === 'string' ? l.content : JSON.stringify(l.content, null, 2);
+    const t = l.time ? new Date(l.time).toLocaleString() : '';
+    return `<div class="msg ${cls}"><div class="msg-role"><span>${esc(role)}</span><span>${esc(t)}</span></div><div>${esc(body)}</div></div>`;
+  }).join('');
+}
+async function copyPack() {
+  if (!activeKey) return;
+  const btn = document.getElementById('packBtn');
+  btn.textContent = 'Packing…';
+  const data = await api('/api/sessions/pack?id=' + encodeURIComponent(activeKey));
+  await navigator.clipboard.writeText(data.pack || '');
+  btn.textContent = 'Copied!';
+  setTimeout(() => btn.textContent = 'Copy Handoff Pack', 1500);
+}
+async function loadFiles(q) {
+  const data = await api('/api/files?q=' + encodeURIComponent(q || '') + '&limit=60');
+  const files = data.files || [];
+  const tok = encodeURIComponent(getToken());
+  document.getElementById('list').innerHTML = `<div class="group-hdr"><span>Backdesk Store</span><span>${files.length} shown</span></div>` +
+    files.map(f => `<div class="item" onclick="window.open('/blob/${encodeURIComponent(f.hash)}?token=${tok}','_blank')">
+      <div class="item-title">${esc(f.label)}</div>
+      <div class="item-meta"><span class="pill">${esc(f.kind)}</span><span>${(f.size/1024).toFixed(0)} KB</span><span>${esc((f.time||'').slice(0,10))}</span></div>
+    </div>`).join('');
+  document.getElementById('hdrTitle').textContent = 'Backdesk Files & Vault';
+  document.getElementById('hdrSub').textContent = 'Click any file to open/download directly over Tailscale';
+  document.getElementById('content').innerHTML = files.length
+    ? files.map(f => `<div class="file-row"><div><a target="_blank" href="/blob/${encodeURIComponent(f.hash)}?token=${tok}">${esc(f.label)}</a><div class="hdr-sub">${esc(f.path)} · ${esc(f.kind)}</div></div><span class="hdr-sub">${(f.size/1024).toFixed(1)} KB</span></div>`).join('')
+    : '<div class="empty">Type a filename, keyword, or year to search your Backdesk index.</div>';
+}
+async function loadLive() {
+  try {
+    const d = await api('/api/live');
+    const sys = d.system || {};
+    const u = d.unpack;
+    const s = d.sessions || {};
+    const jobs = d.jobs || [];
+    document.getElementById('hdrTitle').textContent = `Live Fleet · ${d.node || 'backdesk'}`;
+    document.getElementById('hdrSub').textContent = `Auto-refreshing every 8s · uptime ${fmtUptime(sys.uptime_s)} · load ${(sys.loadavg||[]).map(x=>x.toFixed(2)).join(' / ') || '—'}`;
+    document.getElementById('immichBtn').href = sys.immich_url || 'http://100.80.164.85:2283';
+
+    // Sidebar: quick job list
+    document.getElementById('list').innerHTML = `<div class="group-hdr"><span>Backdesk Jobs</span><span>${jobs.length}</span></div>` +
+      (jobs.length ? jobs.map(j => `<div class="item ${j.id===activeJobId?'active':''}" onclick="openJobLog('${esc(j.id)}')">
+        <div class="item-title">${esc(j.label || (j.cmd||[]).join(' ') || j.id)}</div>
+        <div class="item-meta"><span class="pill ${esc(j.state)}">${esc(j.state)}</span><span>${esc(j.project||'-')}</span><span>${relTime(j.started_at)}</span></div>
+      </div>`).join('') : '<div class="empty">No detached jobs yet.<br/>Run <code>fleet bg &lt;cmd&gt;</code> on Mac.</div>');
+
+    const ramUsed = Math.max(0, (sys.mem_total_gb||0) - (sys.mem_avail_gb||0)).toFixed(1);
+    const engPills = Object.entries(s.by_engine || {}).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<span class="pill ${esc(k)}">${esc(k)}: ${v}</span>`).join(' ');
+    const nodePills = Object.entries(s.by_node || {}).map(([k,v])=>`<span class="pill">${esc(k)}: ${v}</span>`).join(' ');
+
+    let unpackHtml = '';
+    if (u) {
+      const pct = u.entries_total ? Math.min(100, Math.round((u.entries_done / u.entries_total) * 100)) : 0;
+      const gb = ((u.bytes_extracted || 0) / (1024**3)).toFixed(2);
+      const dupGb = ((u.bytes_skipped || 0) / (1024**3)).toFixed(2);
+      unpackHtml = `<div class="card">
+        <div class="card-title"><span>iCloud Photos Unpack → ~/Media</span><span class="pill ${esc(u.state)}">${esc(u.state)}</span></div>
+        <div class="metric">${pct}% <span style="font-size:13px;font-weight:500;color:var(--muted)">Part ${u.zip_idx||0}/${u.total_zips||10} · ${u.entries_done||0}/${u.entries_total||0}</span></div>
+        <div class="bar ${u.state==='done'?'ok':''}"><div style="width:${pct}%"></div></div>
+        <div class="hdr-sub">New: <b>${u.extracted||0}</b> (${gb} GiB) · Dupes skipped: <b>${u.skipped_duplicates||0}</b> (${dupGb} GiB) · Meta: ${u.metadata_saved||0} · Errors: ${u.errors||0}</div>
+        <div class="hdr-sub">Current: ${esc(u.current_zip || '—')}</div>
+      </div>`;
+    }
+
+    const jobsHtml = `<div class="card">
+      <div class="card-title"><span>Detached Fleet Jobs</span><span class="hdr-sub">tap any job for live logs</span></div>
+      ${jobs.length ? jobs.slice(0, 10).map(j => `<div class="file-row" style="cursor:pointer" onclick="openJobLog('${esc(j.id)}')">
+        <div style="min-width:0">
+          <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(j.label || (j.cmd||[]).join(' '))}</div>
+          <div class="hdr-sub">${esc(j.id)} · ${esc(j.project||'-')} · ${relTime(j.started_at)}</div>
+        </div>
+        <span class="pill ${esc(j.state)}">${esc(j.state)}${j.exit_code!==null && j.exit_code!==undefined ? ' ('+j.exit_code+')' : ''}</span>
+      </div>`).join('') : '<div class="hdr-sub">None yet. Run <code>fleet bg &lt;cmd&gt;</code> from any Mac project folder.</div>'}
+      <div id="jobLogBox"></div>
+    </div>`;
+
+    document.getElementById('content').innerHTML = `
+      <div class="grid">
+        <div class="card">
+          <div class="card-title"><span>Backdesk Memory</span><span class="pill ok">entity active</span></div>
+          <div class="metric">${sys.mem_avail_gb ?? '—'} GB free</div>
+          <div class="bar"><div style="width:${sys.mem_used_pct||0}%"></div></div>
+          <div class="hdr-sub">${ramUsed} / ${sys.mem_total_gb ?? '—'} GB used (${sys.mem_used_pct||0}%)</div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Backdesk Disk (/)</span><span class="pill ${sys.immich_up?'ok':'down'}">immich ${sys.immich_up?'up':'down'}</span></div>
+          <div class="metric">${sys.disk_avail_gb ?? '—'} GB free</div>
+          <div class="bar"><div style="width:${sys.disk_used_pct||0}%"></div></div>
+          <div class="hdr-sub">${sys.disk_total_gb ?? '—'} GB total (${sys.disk_used_pct||0}% used)</div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Unified AI Memory</span><span class="hdr-sub">relay ${s.mac_relay_age_min ?? '?'}m ago</span></div>
+          <div class="metric">${s.visible || 0} chats <span style="font-size:13px;font-weight:500;color:var(--muted)">(${s.total||0} incl. sub)</span></div>
+          <div class="item-meta">${nodePills}</div>
+          <div class="item-meta">${engPills}</div>
+        </div>
+      </div>
+      ${unpackHtml}
+      ${jobsHtml}
+    `;
+    if (activeJobId) openJobLog(activeJobId, true);
+  } catch (e) {
+    document.getElementById('content').innerHTML = '<div class="empty">Live fetch error: ' + esc(e.message) + '</div>';
+  }
+}
+async function openJobLog(id, quiet) {
+  activeJobId = id;
+  const box = document.getElementById('jobLogBox');
+  if (!box) return;
+  if (!quiet) box.innerHTML = '<div class="hdr-sub">Loading log…</div>';
+  try {
+    const d = await api('/api/live/job-log?id=' + encodeURIComponent(id));
+    box.innerHTML = `<div class="hdr-sub" style="margin:6px 0 4px">Log · ${esc(id)}</div><div class="logbox">${esc(d.log)}</div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="hdr-sub">Error loading log: ${esc(e.message)}</div>`;
+  }
+}
+loadSessions().catch(e => { document.getElementById('list').innerHTML = '<div class="empty">Error: ' + esc(e.message) + '</div>'; });
+</script>
+</body>
+</html>

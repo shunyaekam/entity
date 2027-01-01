@@ -114,10 +114,98 @@ fn parse_exif_time(s: &str) -> Option<DateTime<Utc>> {
     Some(Utc.from_utc_datetime(&n))
 }
 
+/// Rich EXIF metadata extracted in a single pass.
+#[derive(Debug, Clone, Default)]
+pub struct ExifMeta {
+    pub time: Option<DateTime<Utc>>,
+    pub camera: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub orientation: Option<u32>,
+    pub lat: Option<f64>,
+    pub lng: Option<f64>,
+}
+
+fn gps_coord(field: Option<&exif::Field>, ref_field: Option<&exif::Field>, neg: &str) -> Option<f64> {
+    let f = field?;
+    let exif::Value::Rational(ref v) = f.value else { return None };
+    if v.len() < 3 {
+        return None;
+    }
+    let to_f = |r: &exif::Rational| if r.denom == 0 { 0.0 } else { r.num as f64 / r.denom as f64 };
+    let deg = to_f(&v[0]) + to_f(&v[1]) / 60.0 + to_f(&v[2]) / 3600.0;
+    if !deg.is_finite() || deg.abs() > 180.0 {
+        return None;
+    }
+    let sign = ref_field
+        .map(|r| r.display_value().to_string().trim().trim_matches('"').to_ascii_uppercase())
+        .is_some_and(|s| s == neg);
+    Some(if sign { -deg } else { deg })
+}
+
+fn exif_u32(ex: &exif::Exif, tag: exif::Tag) -> Option<u32> {
+    ex.get_field(tag, exif::In::PRIMARY)?.value.get_uint(0)
+}
+
+/// Extract rich EXIF metadata from a file on disk.
+pub fn exif_meta(path: &Path) -> ExifMeta {
+    let Ok(f) = File::open(path) else { return ExifMeta::default() };
+    exif_meta_from(&mut BufReader::new(f))
+}
+
+/// Extract rich EXIF metadata from any seekable buffered reader.
+pub fn exif_meta_from<R: BufRead + Seek>(r: &mut R) -> ExifMeta {
+    let Ok(ex) = exif::Reader::new().read_from_container(r) else { return ExifMeta::default() };
+    let clean = |t: exif::Tag| {
+        ex.get_field(t, exif::In::PRIMARY)
+            .map(|f| f.display_value().to_string().trim().trim_matches('"').trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let make = clean(exif::Tag::Make);
+    let model = clean(exif::Tag::Model);
+    let camera = match (make, model) {
+        (Some(mk), Some(md)) => {
+            if md.to_ascii_lowercase().starts_with(&mk.to_ascii_lowercase()) {
+                Some(md)
+            } else {
+                Some(format!("{mk} {md}"))
+            }
+        }
+        (Some(mk), None) => Some(mk),
+        (None, Some(md)) => Some(md),
+        (None, None) => None,
+    };
+    let time = [exif::Tag::DateTimeOriginal, exif::Tag::DateTimeDigitized, exif::Tag::DateTime]
+        .iter()
+        .filter_map(|t| ex.get_field(*t, exif::In::PRIMARY))
+        .find_map(|f| parse_exif_time(&f.display_value().to_string()))
+        // cameras with an unset clock write 0000 or 1970
+        .filter(|t| t.timestamp() > 86_400 * 365);
+
+    let orientation = exif_u32(&ex, exif::Tag::Orientation);
+    let mut width = exif_u32(&ex, exif::Tag::PixelXDimension).or_else(|| exif_u32(&ex, exif::Tag::ImageWidth));
+    let mut height = exif_u32(&ex, exif::Tag::PixelYDimension).or_else(|| exif_u32(&ex, exif::Tag::ImageLength));
+    // Normalize display dimensions when EXIF orientation rotates 90/270 deg (5..=8)
+    if matches!(orientation, Some(5..=8)) {
+        std::mem::swap(&mut width, &mut height);
+    }
+    let lat = gps_coord(
+        ex.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY),
+        ex.get_field(exif::Tag::GPSLatitudeRef, exif::In::PRIMARY),
+        "S",
+    );
+    let lng = gps_coord(
+        ex.get_field(exif::Tag::GPSLongitude, exif::In::PRIMARY),
+        ex.get_field(exif::Tag::GPSLongitudeRef, exif::In::PRIMARY),
+        "W",
+    );
+    ExifMeta { time, camera, width, height, orientation, lat, lng }
+}
+
 /// EXIF capture time and whether a camera wrote the file (Make/Model present).
 pub fn exif(path: &Path) -> (Option<DateTime<Utc>>, bool) {
-    let Ok(f) = File::open(path) else { return (None, false) };
-    exif_from(&mut BufReader::new(f))
+    let m = exif_meta(path);
+    (m.time, m.camera.is_some())
 }
 
 /// Is this the start of an ISO media file (HEIF/AVIF/MP4)? Its EXIF can sit anywhere,
@@ -128,31 +216,53 @@ pub fn is_isobmff(head: &[u8]) -> bool {
 
 /// EXIF from any reader; quick mode passes the first 64 KB of the file.
 pub fn exif_from<R: BufRead + Seek>(r: &mut R) -> (Option<DateTime<Utc>>, bool) {
-    let Ok(ex) = exif::Reader::new().read_from_container(r) else { return (None, false) };
-    let camera = ex.get_field(exif::Tag::Make, exif::In::PRIMARY).is_some()
-        || ex.get_field(exif::Tag::Model, exif::In::PRIMARY).is_some();
-    let time = [exif::Tag::DateTimeOriginal, exif::Tag::DateTimeDigitized, exif::Tag::DateTime]
-        .iter()
-        .filter_map(|t| ex.get_field(*t, exif::In::PRIMARY))
-        .find_map(|f| parse_exif_time(&f.display_value().to_string()))
-        // cameras with an unset clock write 0000 or 1970
-        .filter(|t| t.timestamp() > 86_400 * 365);
-    (time, camera)
+    let m = exif_meta_from(r);
+    (m.time, m.camera.is_some())
+}
+
+/// Creation time and duration (ms) from an MP4/MOV `moov/mvhd` box. Only box headers are read.
+pub fn video_meta(path: &Path) -> (Option<DateTime<Utc>>, Option<u64>) {
+    let Ok(mut f) = File::open(path) else { return (None, None) };
+    let Ok(meta) = f.metadata() else { return (None, None) };
+    let len = meta.len();
+    let Some((start, end)) = find_box(&mut f, 0, len, b"moov") else { return (None, None) };
+    let Some((mv, mv_end)) = find_box(&mut f, start, end, b"mvhd") else { return (None, None) };
+    if f.seek(SeekFrom::Start(mv)).is_err() {
+        return (None, None);
+    }
+    let avail = (mv_end.saturating_sub(mv)).min(36) as usize;
+    if avail < 20 {
+        return (None, None);
+    }
+    let mut b = [0u8; 36];
+    if f.read_exact(&mut b[..avail]).is_err() {
+        return (None, None);
+    }
+    let (secs, timescale, duration) = if b[0] == 1 && avail >= 32 {
+        (
+            u64::from_be_bytes(b[4..12].try_into().unwrap()),
+            u32::from_be_bytes(b[20..24].try_into().unwrap()) as u64,
+            u64::from_be_bytes(b[24..32].try_into().unwrap()),
+        )
+    } else {
+        (
+            u32::from_be_bytes(b[4..8].try_into().unwrap()) as u64,
+            u32::from_be_bytes(b[12..16].try_into().unwrap()) as u64,
+            u32::from_be_bytes(b[16..20].try_into().unwrap()) as u64,
+        )
+    };
+    let time = secs
+        .checked_sub(2_082_844_800)
+        .map(|u| u as i64)
+        .filter(|&u| u > 86_400 * 365)
+        .and_then(|u| Utc.timestamp_opt(u, 0).single());
+    let duration_ms = (timescale > 0 && duration > 0).then(|| (duration as u128 * 1000 / timescale as u128) as u64);
+    (time, duration_ms)
 }
 
 /// Creation time from an MP4/MOV `moov/mvhd` box. Only box headers are read.
 pub fn video_time(path: &Path) -> Option<DateTime<Utc>> {
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let (start, end) = find_box(&mut f, 0, len, b"moov")?;
-    let (mv, _) = find_box(&mut f, start, end, b"mvhd")?;
-    f.seek(SeekFrom::Start(mv)).ok()?;
-    let mut b = [0u8; 12];
-    f.read_exact(&mut b).ok()?;
-    let secs = if b[0] == 1 { u64::from_be_bytes(b[4..12].try_into().ok()?) } else { u32::from_be_bytes(b[4..8].try_into().ok()?) as u64 };
-    // seconds since 1904-01-01
-    let unix = secs.checked_sub(2_082_844_800)? as i64;
-    (unix > 86_400 * 365).then(|| Utc.timestamp_opt(unix, 0).single()).flatten()
+    video_meta(path).0
 }
 
 /// Find a child box by type between `from` and `to`; returns its payload range.
@@ -225,6 +335,92 @@ pub fn path_time(path: &Path) -> Option<DateTime<Utc>> {
         let digits = |s: &str, n| s.len() == n && s.chars().all(|c| c.is_ascii_digit());
         (digits(w[0], 4) && digits(w[1], 2)).then(|| date(w[0], w[1], "01")).flatten()
     })
+}
+
+/// Universal artifact form used by Vault lenses (`photo`, `video`, `pdf`, `doc`, `audio`, `code`, `archive`, `web`, `mail`, `other`).
+pub fn artifact_form(kind: &str, path: &str) -> &'static str {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "pdf" {
+        return "pdf";
+    }
+    match kind {
+        "photo" => "photo",
+        "video" => "video",
+        "audio" => "audio",
+        "note" | "doc" => "doc",
+        "code" => "code",
+        "archive" => "archive",
+        "web" => "web",
+        "mail" => "mail",
+        _ => "other",
+    }
+}
+
+/// Human-meaningful origin of a path on Backdesk/Mac (`inbox`, `media`, `mac`, `projects`, or node).
+pub fn origin_for(path: &str) -> &'static str {
+    let p = path.to_ascii_lowercase();
+    if p.contains("/vault-inbox/") || p.ends_with("/vault-inbox") {
+        "inbox"
+    } else if p.contains("/media/") {
+        "media"
+    } else if p.contains("/mac-live/") {
+        "mac"
+    } else if p.contains("/projects/") {
+        "projects"
+    } else {
+        "local"
+    }
+}
+
+/// Extract searchable text from the first 3 pages of a PDF using `pdftotext` (bounded to `max_bytes`).
+pub fn pdf_text(path: &Path, max_bytes: usize) -> Option<String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !ext.eq_ignore_ascii_case("pdf") {
+        return None;
+    }
+    let out = std::process::Command::new("pdftotext")
+        .args(["-l", "3", "-q", "-enc", "UTF-8"])
+        .arg(path)
+        .arg("-")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    let slice = if out.stdout.len() > max_bytes { &out.stdout[..max_bytes] } else { &out.stdout };
+    let s = String::from_utf8_lossy(slice).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Compact editorial excerpt (single clean paragraph) for Truffle note & paper cards.
+pub fn make_excerpt(text: Option<&str>, max_chars: usize) -> Option<String> {
+    let raw = text?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut last_ws = false;
+    for ch in raw.chars() {
+        if ch.is_control() && !ch.is_whitespace() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() && !last_ws {
+                out.push(' ');
+                last_ws = true;
+            }
+        } else {
+            out.push(ch);
+            last_ws = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    let trimmed = out.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// Text worth searching: notes (capped at `note_cap`, so huge logs stay cheap) and contact cards.

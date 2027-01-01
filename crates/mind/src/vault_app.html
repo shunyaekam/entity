@@ -1,0 +1,1577 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=5" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Vault" />
+<meta name="theme-color" content="#121114" />
+<link rel="manifest" href="/vault/manifest.json" />
+<title>Entity Vault</title>
+<style>
+  :root {
+    --canvas: #121114;
+    --well: #0A0A0C;
+    --surface: #1B1A1F;
+    --surface-hover: #232228;
+    --surface-raised: #26252B;
+    --paper: #ECE7DF;
+    --paper-ink: #181614;
+    --paper-ink-muted: #57524A;
+    --ink: #F4F0EA;
+    --ink-2: #A6A097;
+    --ink-3: #706B63;
+    --hairline: rgba(244, 240, 234, 0.085);
+    --hairline-strong: rgba(244, 240, 234, 0.16);
+    --glass: rgba(24, 23, 27, 0.76);
+    --glass-border: rgba(244, 240, 234, 0.13);
+    --accent: #D49B54;
+    --accent-soft: rgba(212, 155, 84, 0.15);
+    --accent-ink: #121114;
+    --live: #68C48B;
+    --danger: #E06C65;
+    --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif;
+    --serif: 'New York', 'Iowan Old Style', Georgia, 'Times New Roman', serif;
+    --mono: 'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, monospace;
+    --spring: cubic-bezier(0.22, 1, 0.36, 1);
+    --r-xs: 6px;
+    --r-sm: 10px;
+    --r-md: 14px;
+    --r-lg: 20px;
+    --safe-b: env(safe-area-inset-bottom, 0px);
+    --safe-t: env(safe-area-inset-top, 0px);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: var(--canvas); color: var(--ink);
+    font-family: var(--sans); font-size: 14px; line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    overscroll-behavior-y: none;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+    background:
+      radial-gradient(900px 520px at 18% -10%, rgba(212, 155, 84, 0.075), transparent 65%),
+      radial-gradient(760px 520px at 88% 0%, rgba(244, 240, 234, 0.04), transparent 60%);
+  }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: none; background: none; padding: 0; }
+  a { color: inherit; text-decoration: none; }
+
+  /* Top Chrome */
+  .topbar {
+    position: sticky; top: 0; z-index: 30;
+    padding: calc(12px + var(--safe-t)) 24px 12px;
+    background: rgba(18, 17, 20, 0.82);
+    backdrop-filter: blur(22px) saturate(145%);
+    -webkit-backdrop-filter: blur(22px) saturate(145%);
+    border-bottom: 1px solid var(--hairline);
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .brand {
+    display: flex; align-items: baseline; gap: 10px; min-width: 0;
+  }
+  .brand-mark {
+    font-family: var(--serif); font-size: 20px; font-weight: 500;
+    letter-spacing: -0.02em; color: var(--ink); cursor: pointer;
+  }
+  .brand-meta {
+    font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .desktop-nav {
+    display: flex; align-items: center; gap: 4px;
+    padding: 3px; border-radius: 999px;
+    background: rgba(255,255,255,0.035); border: 1px solid var(--hairline);
+  }
+  .nav-pill {
+    padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 500;
+    color: var(--ink-2); transition: all 160ms var(--spring);
+  }
+  .nav-pill:hover { color: var(--ink); }
+  .nav-pill.active {
+    background: var(--ink); color: var(--canvas);
+  }
+  .top-actions { display: flex; align-items: center; gap: 8px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 34px; padding: 0 13px; border-radius: 999px;
+    font-size: 13px; font-weight: 500;
+    background: var(--surface); border: 1px solid var(--hairline);
+    color: var(--ink); transition: all 150ms var(--spring);
+  }
+  .btn:hover { background: var(--surface-hover); border-color: var(--hairline-strong); }
+  .btn-accent {
+    background: var(--accent); color: var(--accent-ink); border-color: transparent;
+  }
+  .btn-accent:hover { filter: brightness(1.07); background: var(--accent); }
+  .btn-icon { width: 34px; padding: 0; justify-content: center; }
+  .kbd {
+    font-family: var(--mono); font-size: 10px; color: var(--ink-3);
+    padding: 2px 5px; border-radius: 4px; border: 1px solid var(--hairline);
+  }
+
+  /* Main Workspace */
+  .main {
+    position: relative; z-index: 1;
+    max-width: 1440px; margin: 0 auto;
+    padding: 24px 28px calc(96px + var(--safe-b));
+  }
+
+  /* Section Headers */
+  .sec-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    margin: 28px 0 14px;
+  }
+  .sec-head:first-child { margin-top: 4px; }
+  .sec-title {
+    font-family: var(--serif); font-size: 20px; font-weight: 500;
+    letter-spacing: -0.015em; color: var(--ink);
+  }
+  .sec-sub { font-size: 12px; color: var(--ink-3); }
+  .sec-link {
+    font-size: 12px; color: var(--ink-2); padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--hairline); transition: all 150ms var(--spring);
+  }
+  .sec-link:hover { color: var(--ink); border-color: var(--hairline-strong); background: var(--surface); }
+
+  /* Truffle Living Desk Layout */
+  .desk-hero {
+    display: grid; grid-template-columns: 1.45fr 1fr; gap: 20px; align-items: stretch;
+  }
+  .desk-visual-cluster {
+    display: grid; grid-template-columns: 1.3fr 1fr; gap: 8px;
+    background: var(--well); padding: 8px; border-radius: var(--r-lg);
+    border: 1px solid var(--hairline);
+  }
+  .desk-visual-main {
+    position: relative; border-radius: var(--r-md); overflow: hidden;
+    background: var(--surface); min-height: 340px; cursor: pointer;
+  }
+  .desk-visual-sub {
+    display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 8px;
+  }
+  .desk-papers-cluster {
+    background: var(--surface); border: 1px solid var(--hairline);
+    border-radius: var(--r-lg); padding: 16px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .desk-cluster-label {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--ink-3);
+  }
+  .paper-grid {
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; flex: 1;
+  }
+
+  /* Tactile Paper Sheet (PDFs) */
+  .paper-card {
+    position: relative; cursor: pointer;
+    background: var(--paper); color: var(--paper-ink);
+    border-radius: var(--r-sm); overflow: hidden;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.42), 0 1px 0 rgba(255,255,255,0.45) inset;
+    display: flex; flex-direction: column;
+    transition: transform 200ms var(--spring), box-shadow 200ms var(--spring);
+    min-height: 185px;
+  }
+  .paper-card:hover { transform: translateY(-3px); box-shadow: 0 18px 40px rgba(0,0,0,0.55); }
+  .paper-preview {
+    flex: 1; background: #E3DDD3; position: relative; overflow: hidden; min-height: 126px;
+  }
+  .paper-preview img {
+    width: 100%; height: 100%; object-fit: cover; object-position: top center; display: block;
+    transition: opacity 220ms ease;
+  }
+  .paper-footer {
+    padding: 9px 11px; background: var(--paper); border-top: 1px solid rgba(24,22,20,0.09);
+  }
+  .paper-title {
+    font-family: var(--serif); font-size: 13px; font-weight: 600; line-height: 1.25;
+    color: var(--paper-ink);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .paper-meta {
+    margin-top: 3px; font-size: 10.5px; color: var(--paper-ink-muted);
+    display: flex; justify-content: space-between; gap: 6px;
+  }
+
+  /* Editorial Note / Doc Card */
+  .note-rail {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px;
+  }
+  .note-card {
+    background: var(--surface); border: 1px solid var(--hairline);
+    border-radius: var(--r-md); padding: 15px 16px; cursor: pointer;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+    transition: transform 180ms var(--spring), border-color 180ms var(--spring), background 180ms var(--spring);
+    min-height: 136px;
+  }
+  .note-card:hover { transform: translateY(-2px); background: var(--surface-hover); border-color: var(--hairline-strong); }
+  .note-title {
+    font-family: var(--serif); font-size: 15px; font-weight: 500; color: var(--ink);
+    line-height: 1.3; word-break: break-word;
+  }
+  .note-excerpt {
+    font-size: 12.5px; color: var(--ink-2); line-height: 1.48;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .note-meta {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11px; color: var(--ink-3);
+  }
+  .origin-tag {
+    padding: 2px 7px; border-radius: 999px; font-size: 10px; letter-spacing: 0.04em;
+    text-transform: uppercase; background: rgba(244,240,234,0.06); color: var(--ink-2);
+  }
+  .origin-tag.inbox { background: var(--accent-soft); color: var(--accent); }
+
+  /* Lens Portal Tiles on Desk */
+  .lens-portals {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-top: 20px;
+  }
+  .portal {
+    background: var(--surface); border: 1px solid var(--hairline);
+    border-radius: var(--r-md); padding: 14px 16px; text-align: left;
+    transition: all 160ms var(--spring);
+  }
+  .portal:hover { background: var(--surface-hover); border-color: var(--hairline-strong); transform: translateY(-2px); }
+  .portal-num {
+    font-family: var(--serif); font-size: 24px; font-weight: 500; color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+  .portal-lbl { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
+
+  /* Visual Tile (Borderless, Edge-to-Edge) */
+  .tile {
+    position: relative; overflow: hidden; border-radius: var(--r-xs);
+    background: #1B1A1F; cursor: pointer;
+    aspect-ratio: 1 / 1;
+  }
+  .tile img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+    transition: transform 280ms var(--spring), opacity 220ms ease;
+    opacity: 0;
+  }
+  .tile img.loaded { opacity: 1; }
+  .tile:hover img { transform: scale(1.03); }
+  .tile-badge {
+    position: absolute; right: 7px; bottom: 7px;
+    padding: 2px 7px; border-radius: 999px;
+    background: rgba(10,10,12,0.72); backdrop-filter: blur(8px);
+    color: var(--ink); font-size: 11px; font-variant-numeric: tabular-nums;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .tile-cap {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    padding: 22px 10px 8px;
+    background: linear-gradient(transparent, rgba(10,10,12,0.82));
+    font-size: 11.5px; color: rgba(244,240,234,0.92);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    opacity: 0; transition: opacity 160ms ease;
+  }
+  .tile:hover .tile-cap { opacity: 1; }
+  .tile-fallback {
+    width: 100%; height: 100%; padding: 12px;
+    display: flex; flex-direction: column; justify-content: space-between;
+    background: linear-gradient(155deg, #212026, #161519);
+    border: 1px solid var(--hairline); border-radius: var(--r-xs);
+  }
+
+  /* Field Controls */
+  .lens-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    flex-wrap: wrap; margin-bottom: 18px;
+  }
+  .lens-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .lens-pill {
+    padding: 6px 13px; border-radius: 999px; font-size: 12.5px; font-weight: 500;
+    background: var(--surface); border: 1px solid var(--hairline); color: var(--ink-2);
+    transition: all 150ms var(--spring);
+  }
+  .lens-pill:hover { color: var(--ink); border-color: var(--hairline-strong); }
+  .lens-pill.active { background: var(--ink); color: var(--canvas); border-color: transparent; }
+  .lens-pill .cnt { margin-left: 5px; opacity: 0.6; font-variant-numeric: tabular-nums; font-size: 11px; }
+
+  /* Field Month Groups */
+  .month-group { margin-bottom: 28px; }
+  .month-head {
+    position: sticky; top: calc(59px + var(--safe-t)); z-index: 10;
+    padding: 8px 0 10px;
+    background: linear-gradient(var(--canvas) 75%, transparent);
+    display: flex; align-items: baseline; gap: 10px;
+  }
+  .month-label {
+    font-family: var(--serif); font-size: 17px; font-weight: 500; color: var(--ink);
+  }
+  .month-cnt { font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+
+  .visual-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 5px;
+  }
+  .mixed-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 12px;
+  }
+  .mixed-grid .tile { aspect-ratio: 4 / 3; border-radius: var(--r-sm); }
+  .papers-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 16px;
+  }
+  .papers-grid .paper-card { min-height: 255px; }
+
+  /* Timeline Scrubber (Right Edge) */
+  .scrubber {
+    position: fixed; right: 10px; top: 50%; transform: translateY(-50%); z-index: 25;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
+    padding: 8px 4px; border-radius: 999px;
+    background: rgba(18,17,20,0.55); backdrop-filter: blur(12px);
+    border: 1px solid var(--hairline);
+    max-height: 68vh; overflow-y: auto; scrollbar-width: none;
+  }
+  .scrubber::-webkit-scrollbar { display: none; }
+  .scrub-yr {
+    font-family: var(--mono); font-size: 10px; color: var(--ink-3);
+    padding: 3px 7px; border-radius: 999px; transition: all 120ms ease;
+    white-space: nowrap;
+  }
+  .scrub-yr:hover, .scrub-yr.active {
+    color: var(--canvas); background: var(--accent);
+  }
+
+  /* Folder Drill-down (Decision 4A) */
+  .crumbs {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 10px 14px; border-radius: var(--r-md);
+    background: var(--surface); border: 1px solid var(--hairline);
+    margin-bottom: 16px; font-size: 13px;
+  }
+  .crumb { color: var(--ink-2); padding: 2px 6px; border-radius: 6px; }
+  .crumb:hover { background: rgba(255,255,255,0.06); color: var(--ink); }
+  .crumb.current { color: var(--ink); font-weight: 500; }
+  .crumb-sep { color: var(--ink-3); }
+  .folder-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px;
+    margin-bottom: 22px;
+  }
+  .folder-card {
+    background: var(--surface); border: 1px solid var(--hairline);
+    border-radius: var(--r-md); padding: 13px 15px; cursor: pointer;
+    display: flex; align-items: center; gap: 12px; text-align: left;
+    transition: all 150ms var(--spring);
+  }
+  .folder-card:hover { background: var(--surface-hover); border-color: var(--hairline-strong); transform: translateY(-1px); }
+  .folder-icon {
+    width: 34px; height: 34px; border-radius: 9px; flex-shrink: 0;
+    background: var(--accent-soft); color: var(--accent);
+    display: grid; place-items: center;
+  }
+  .folder-name { font-size: 13.5px; font-weight: 500; color: var(--ink); word-break: break-word; }
+  .folder-meta { font-size: 11px; color: var(--ink-3); margin-top: 1px; }
+
+  /* Full-Fidelity Stage Overlay */
+  .stage {
+    position: fixed; inset: 0; z-index: 60;
+    background: var(--well);
+    display: none; flex-direction: column;
+  }
+  .stage.open { display: flex; }
+  .stage-top {
+    position: absolute; top: 0; left: 0; right: 0; z-index: 5;
+    padding: calc(14px + var(--safe-t)) 18px 18px;
+    background: linear-gradient(rgba(10,10,12,0.84), transparent);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    pointer-events: none;
+  }
+  .stage-top > * { pointer-events: auto; }
+  .stage-title {
+    font-size: 14px; font-weight: 500; color: var(--ink);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 65vw;
+  }
+  .stage-sub { font-size: 11.5px; color: var(--ink-2); }
+  .stage-body {
+    flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; padding: 56px 16px 86px;
+  }
+  .stage-img {
+    max-width: 100%; max-height: 100%; object-fit: contain;
+    border-radius: 4px; transition: transform 200ms var(--spring);
+    user-select: none; -webkit-user-drag: none;
+  }
+  .stage-img.zoomed { transform: scale(2); cursor: zoom-out; }
+  .stage-video {
+    max-width: 100%; max-height: 100%; border-radius: 8px; background: #000; outline: none;
+  }
+  .stage-pdf {
+    width: min(980px, 100%); height: 100%; border: none; border-radius: var(--r-sm);
+    background: var(--paper); box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+  }
+  .stage-doc {
+    width: min(760px, 100%); height: 100%; overflow-y: auto;
+    background: var(--surface); border: 1px solid var(--hairline);
+    border-radius: var(--r-md); padding: 28px 32px;
+  }
+  .stage-doc-title {
+    font-family: var(--serif); font-size: 24px; font-weight: 500; margin: 0 0 14px;
+  }
+  .stage-doc pre {
+    white-space: pre-wrap; word-break: break-word; font-family: var(--mono);
+    font-size: 13px; line-height: 1.6; color: var(--ink); margin: 0;
+  }
+  .stage-doc textarea {
+    width: 100%; min-height: 55vh; background: var(--well);
+    border: 1px solid var(--hairline); border-radius: var(--r-sm);
+    padding: 16px; font-family: var(--mono); font-size: 13px; line-height: 1.6;
+    resize: vertical; outline: none;
+  }
+  .stage-doc textarea:focus { border-color: var(--accent); }
+  .stage-nav {
+    position: absolute; top: 50%; transform: translateY(-50%); z-index: 5;
+    width: 42px; height: 42px; border-radius: 999px;
+    background: var(--glass); border: 1px solid var(--glass-border);
+    backdrop-filter: blur(18px); color: var(--ink);
+    display: grid; place-items: center; transition: all 150ms var(--spring);
+  }
+  .stage-nav:hover { background: var(--surface-raised); transform: translateY(-50%) scale(1.06); }
+  .stage-prev { left: 16px; }
+  .stage-next { right: 16px; }
+  .stage-dock {
+    position: fixed; left: 50%; bottom: calc(18px + var(--safe-b)); transform: translateX(-50%);
+    z-index: 65; display: flex; align-items: center; gap: 6px;
+    padding: 6px; border-radius: 999px;
+    background: var(--glass); border: 1px solid var(--glass-border);
+    backdrop-filter: blur(26px) saturate(160%);
+    -webkit-backdrop-filter: blur(26px) saturate(160%);
+    box-shadow: 0 16px 48px rgba(0,0,0,0.55);
+  }
+  .dock-btn {
+    height: 36px; padding: 0 14px; border-radius: 999px;
+    font-size: 12.5px; font-weight: 500; color: var(--ink);
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+    transition: background 140ms ease;
+  }
+  .dock-btn:hover { background: rgba(244,240,234,0.1); }
+  .dock-btn.primary { background: var(--accent); color: var(--accent-ink); }
+  .dock-btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
+
+  /* Whisper Info Drawer inside Stage */
+  .info-sheet {
+    position: fixed; right: 18px; bottom: calc(74px + var(--safe-b)); z-index: 66;
+    width: min(360px, calc(100vw - 36px));
+    background: rgba(24,23,27,0.92); border: 1px solid var(--glass-border);
+    backdrop-filter: blur(26px); border-radius: var(--r-md); padding: 16px;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.6); display: none;
+  }
+  .info-sheet.open { display: block; }
+  .info-row {
+    display: flex; justify-content: space-between; gap: 12px;
+    padding: 6px 0; border-bottom: 1px solid var(--hairline); font-size: 12px;
+  }
+  .info-row:last-child { border-bottom: none; }
+  .info-k { color: var(--ink-3); flex-shrink: 0; }
+  .info-v { color: var(--ink); text-align: right; word-break: break-all; font-family: var(--mono); font-size: 11px; }
+
+  /* Command-K Search Modal & Upload / Note / Auth Modals */
+  .modal-bg {
+    position: fixed; inset: 0; z-index: 80;
+    background: rgba(10,10,12,0.74); backdrop-filter: blur(14px);
+    display: none; align-items: flex-start; justify-content: center;
+    padding: min(11vh, 90px) 16px 24px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    width: min(640px, 100%); max-height: 78vh;
+    background: var(--surface); border: 1px solid var(--hairline-strong);
+    border-radius: var(--r-lg); overflow: hidden;
+    box-shadow: 0 24px 70px rgba(0,0,0,0.65);
+    display: flex; flex-direction: column;
+  }
+  .modal-head {
+    padding: 14px 18px; border-bottom: 1px solid var(--hairline);
+    display: flex; align-items: center; gap: 10px;
+  }
+  .modal-input {
+    flex: 1; background: none; border: none; outline: none;
+    font-size: 15px; color: var(--ink);
+  }
+  .modal-body { padding: 14px 18px 18px; overflow-y: auto; }
+  .search-hit {
+    display: flex; align-items: center; gap: 12px;
+    padding: 9px 10px; border-radius: var(--r-sm); cursor: pointer;
+    transition: background 120ms ease;
+  }
+  .search-hit:hover { background: var(--surface-hover); }
+  .search-thumb {
+    width: 44px; height: 44px; border-radius: 7px; overflow: hidden;
+    background: var(--well); flex-shrink: 0; display: grid; place-items: center;
+    font-size: 10px; font-family: var(--mono); color: var(--ink-3);
+  }
+  .search-thumb img { width: 100%; height: 100%; object-fit: cover; }
+
+  /* Mobile Liquid-Glass Bottom Nav (Lifestream-inspired, zero chat tab) */
+  .mobile-nav {
+    display: none; position: fixed; left: 50%; bottom: calc(14px + var(--safe-b));
+    transform: translateX(-50%); z-index: 40;
+    padding: 5px 6px; border-radius: 999px;
+    background: var(--glass); border: 1px solid var(--glass-border);
+    backdrop-filter: blur(26px) saturate(165%);
+    -webkit-backdrop-filter: blur(26px) saturate(165%);
+    box-shadow: 0 16px 46px rgba(0,0,0,0.52);
+    gap: 2px;
+  }
+  .m-tab {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 2px; min-width: 58px; height: 46px; border-radius: 999px;
+    color: var(--ink-2); font-size: 10px; font-weight: 500;
+    transition: all 160ms var(--spring);
+  }
+  .m-tab.active { background: rgba(244,240,234,0.13); color: var(--ink); }
+
+  /* Toast & Drop Overlay */
+  .toast {
+    position: fixed; left: 50%; top: calc(70px + var(--safe-t)); transform: translate(-50%, -10px);
+    z-index: 95; padding: 9px 16px; border-radius: 999px;
+    background: var(--ink); color: var(--canvas); font-size: 12.5px; font-weight: 500;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+    opacity: 0; pointer-events: none; transition: all 200ms var(--spring);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  .drop-overlay {
+    position: fixed; inset: 14px; z-index: 90; display: none;
+    border-radius: var(--r-lg); border: 2px dashed var(--accent);
+    background: rgba(18,17,20,0.88); backdrop-filter: blur(14px);
+    place-items: center; text-align: center;
+  }
+  .drop-overlay.show { display: grid; }
+
+  .load-more {
+    display: flex; justify-content: center; padding: 24px 0 8px;
+  }
+  .empty {
+    padding: 44px 20px; text-align: center; color: var(--ink-3); font-size: 13px;
+  }
+
+  /* Responsive */
+  @media (max-width: 960px) {
+    .desk-hero { grid-template-columns: 1fr; }
+    .lens-portals { grid-template-columns: repeat(2, 1fr); }
+  }
+  @media (max-width: 720px) {
+    .topbar { padding: calc(10px + var(--safe-t)) 14px 10px; }
+    .desktop-nav, .kbd, .btn-label-sm { display: none; }
+    .mobile-nav { display: flex; }
+    .main { padding: 14px 12px calc(104px + var(--safe-b)); }
+    .desk-visual-cluster { grid-template-columns: 1fr; }
+    .desk-visual-main { min-height: 230px; }
+    .visual-grid { grid-template-columns: repeat(3, 1fr); gap: 3px; }
+    .visual-grid .tile { border-radius: 3px; }
+    .papers-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    .scrubber { right: 4px; padding: 6px 2px; }
+    .stage-nav { display: none; }
+    .stage-doc { padding: 18px 16px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" onclick="setView('desk')">Entity Vault</span>
+    <span class="brand-meta" id="brandMeta">connecting…</span>
+  </div>
+  <nav class="desktop-nav" aria-label="Primary">
+    <button class="nav-pill active" data-nav="desk" onclick="setView('desk')">Desk</button>
+    <button class="nav-pill" data-nav="field" onclick="setView('field', 'all')">Field</button>
+    <button class="nav-pill" data-nav="visual" onclick="setView('field', 'visual')">Visual</button>
+    <button class="nav-pill" data-nav="papers" onclick="setView('field', 'pdf')">Papers</button>
+    <button class="nav-pill" data-nav="folders" onclick="setView('folders')">Folders</button>
+  </nav>
+  <div class="top-actions">
+    <button class="btn" onclick="openSearch()" title="Search Vault">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span class="btn-label-sm">Search</span>
+      <span class="kbd">⌘K</span>
+    </button>
+    <button class="btn" onclick="openNoteModal()" title="New Inbox Note">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+      <span class="btn-label-sm">Note</span>
+    </button>
+    <button class="btn btn-accent" onclick="openUploadModal()" title="Upload files or configure iPhone Auto-Sync">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 16V4m0 0-5 5m5-5 5 5M4 20h16"/></svg>
+      <span>Upload</span>
+    </button>
+  </div>
+</header>
+
+<main class="main" id="app"></main>
+
+<aside class="scrubber" id="scrubber" style="display:none" aria-label="Timeline scrubber"></aside>
+
+<nav class="mobile-nav" aria-label="Mobile navigation">
+  <button class="m-tab active" data-mnav="desk" onclick="setView('desk')">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="10" rx="2"/><rect x="13" y="3" width="8" height="6" rx="2"/><rect x="13" y="11" width="8" height="10" rx="2"/><rect x="3" y="15" width="8" height="6" rx="2"/></svg>
+    <span>Desk</span>
+  </button>
+  <button class="m-tab" data-mnav="field" onclick="setView('field', 'all')">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+    <span>Field</span>
+  </button>
+  <button class="m-tab" data-mnav="visual" onclick="setView('field', 'visual')">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="m21 16-5-5-7 7"/></svg>
+    <span>Visual</span>
+  </button>
+  <button class="m-tab" data-mnav="folders" onclick="setView('folders')">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+    <span>Folders</span>
+  </button>
+  <button class="m-tab" data-mnav="search" onclick="openSearch()">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <span>Search</span>
+  </button>
+</nav>
+
+<!-- Full-Fidelity Stage -->
+<div class="stage" id="stage" role="dialog" aria-modal="true">
+  <div class="stage-top">
+    <div style="min-width:0">
+      <div class="stage-title" id="stageTitle"></div>
+      <div class="stage-sub" id="stageSub"></div>
+    </div>
+    <button class="btn btn-icon" style="background:var(--glass);border-color:var(--glass-border)" onclick="closeStage()" title="Close (Esc)">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <button class="stage-nav stage-prev" onclick="stepStage(-1)" title="Previous (←)">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6"/></svg>
+  </button>
+  <button class="stage-nav stage-next" onclick="stepStage(1)" title="Next (→)">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
+  </button>
+  <div class="stage-body" id="stageBody"></div>
+  <div class="info-sheet" id="infoSheet"></div>
+  <div class="stage-dock" id="stageDock"></div>
+</div>
+
+<!-- Command-K Search Modal -->
+<div class="modal-bg" id="searchModal" onclick="if(event.target===this)closeModal('searchModal')">
+  <div class="modal">
+    <div class="modal-head">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--ink-3)"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input class="modal-input" id="searchInput" placeholder="Search photos, PDFs, notes, filenames across Backdesk…" autocomplete="off" />
+      <span class="kbd">ESC</span>
+    </div>
+    <div class="modal-body" id="searchResults">
+      <div class="empty">Type to search 30,000+ artifacts, PDF text, and notes instantly.</div>
+    </div>
+  </div>
+</div>
+
+<!-- Upload + iPhone Auto-Sync Modal -->
+<div class="modal-bg" id="uploadModal" onclick="if(event.target===this)closeModal('uploadModal')">
+  <div class="modal">
+    <div class="modal-head">
+      <span style="font-family:var(--serif);font-size:17px;flex:1">Upload to Entity Vault</span>
+      <button class="btn btn-icon" onclick="closeModal('uploadModal')">✕</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:14px">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span style="font-size:12px;color:var(--ink-2)">Destination:</span>
+        <button class="lens-pill active" id="upDestAuto" onclick="setUploadDest('auto')">Auto (Media / Inbox)</button>
+        <button class="lens-pill" id="upDestMedia" onclick="setUploadDest('media')">Media (YYYY/MM)</button>
+        <button class="lens-pill" id="upDestInbox" onclick="setUploadDest('inbox')">Vault-Inbox</button>
+      </div>
+      <label style="border:1.5px dashed var(--hairline-strong);border-radius:var(--r-md);padding:28px 18px;text-align:center;cursor:pointer;background:rgba(255,255,255,0.02)">
+        <input id="fileInput" type="file" multiple style="display:none" onchange="handleFiles(this.files)" />
+        <div style="font-size:14px;font-weight:500;color:var(--ink)">Choose photos, 4K videos, PDFs, or drop anywhere</div>
+        <div style="font-size:12px;color:var(--ink-3);margin-top:4px">Zero-RAM streaming BLAKE3 deduplication straight to Backdesk</div>
+      </label>
+      <div id="uploadLog" style="display:none;font-family:var(--mono);font-size:11.5px;color:var(--ink-2);max-height:150px;overflow-y:auto;background:var(--well);padding:10px 12px;border-radius:var(--r-sm)"></div>
+      <div style="border-top:1px solid var(--hairline);padding-top:12px">
+        <div style="font-size:12px;font-weight:600;color:var(--ink);margin-bottom:4px">1-Tap iPhone Auto-Sync (iOS Shortcut)</div>
+        <div style="font-size:12px;color:var(--ink-2);line-height:1.5">
+          In Apple Shortcuts: <b>Find Photos</b> (Recent) → <b>Repeat with Each</b> → <b>Get Contents of URL</b> (`PUT`, Request Body = File):
+        </div>
+        <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
+          <code id="shortcutUrl" style="flex:1;font-family:var(--mono);font-size:11px;background:var(--well);padding:8px 10px;border-radius:8px;overflow-x:auto;white-space:nowrap"></code>
+          <button class="btn" onclick="copyText(document.getElementById('shortcutUrl').textContent, 'Copied Shortcut endpoint')">Copy</button>
+        </div>
+        <div style="font-size:11px;color:var(--ink-3);margin-top:6px">
+          Headers: <code>Authorization: Bearer &lt;token&gt;</code> · <code>X-Filename: &lt;Name&gt;.&lt;File Extension&gt;</code> · <code>X-Created-At: &lt;Creation Date ISO 8601&gt;</code>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Quick Note Modal (writes to ~/Vault-Inbox/) -->
+<div class="modal-bg" id="noteModal" onclick="if(event.target===this)closeModal('noteModal')">
+  <div class="modal">
+    <div class="modal-head">
+      <input class="modal-input" id="noteTitleInput" placeholder="Note title (saved to Vault-Inbox)…" />
+      <button class="btn btn-accent" onclick="saveNewNote()">Save</button>
+    </div>
+    <div class="modal-body">
+      <textarea id="noteBodyInput" placeholder="Write in Markdown…" style="width:100%;min-height:240px;background:var(--well);border:1px solid var(--hairline);border-radius:var(--r-sm);padding:14px;font-family:var(--mono);font-size:13px;line-height:1.6;outline:none;resize:vertical"></textarea>
+    </div>
+  </div>
+</div>
+
+<!-- Auth Unlock Modal -->
+<div class="modal-bg" id="authModal">
+  <div class="modal" style="max-width:420px">
+    <div class="modal-head">
+      <span style="font-family:var(--serif);font-size:18px">Unlock Entity Vault</span>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+      <div style="font-size:12.5px;color:var(--ink-2)">Enter your Backdesk bridge token once; it stays saved on this device.</div>
+      <input id="tokenInput" type="password" placeholder="Bridge bearer token" style="width:100%;padding:10px 12px;border-radius:var(--r-sm);background:var(--well);border:1px solid var(--hairline-strong);outline:none" />
+      <button class="btn btn-accent" style="justify-content:center;height:38px" onclick="saveToken()">Unlock Vault</button>
+    </div>
+  </div>
+</div>
+
+<div class="drop-overlay" id="dropOverlay">
+  <div>
+    <div style="font-family:var(--serif);font-size:28px;color:var(--ink)">Drop to land in Entity Vault</div>
+    <div style="font-size:13px;color:var(--ink-2);margin-top:6px">Photos &amp; videos sort into Media/YYYY/MM · PDFs &amp; docs into Vault-Inbox</div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const S = {
+  token: '',
+  view: 'desk', // 'desk' | 'field' | 'folders'
+  form: 'all',  // 'all' | 'visual' | 'pdf' | 'docs' | 'audio'
+  origin: null, // null | 'inbox'
+  year: null,
+  month: null,
+  items: [],
+  cursor: null,
+  loading: false,
+  buckets: null,
+  desk: null,
+  folderPrefix: '',
+  folderRoot: 'mac',
+  folderData: null,
+  stageList: [],
+  stageIdx: -1,
+  stageInfoOpen: false,
+  stageOriginal: false,
+  uploadDest: 'auto',
+};
+
+// Bootstrap token from ?token= or localStorage
+(function initAuth() {
+  const sp = new URLSearchParams(location.search);
+  const urlTok = sp.get('token');
+  if (urlTok) {
+    localStorage.setItem('entity_vault_token', urlTok.trim());
+    sp.delete('token');
+    const clean = location.pathname + (sp.toString() ? '?' + sp.toString() : '') + location.hash;
+    history.replaceState(null, '', clean);
+  }
+  S.token = localStorage.getItem('entity_vault_token') || '';
+  document.getElementById('shortcutUrl').textContent = location.origin + '/api/upload';
+})();
+
+function authHeaders(extra = {}) {
+  const h = Object.assign({}, extra);
+  if (S.token) h['Authorization'] = 'Bearer ' + S.token;
+  return h;
+}
+
+function blobUrl(hash, opts = {}) {
+  const qs = new URLSearchParams();
+  if (opts.tier) qs.set('tier', opts.tier);
+  if (opts.download) qs.set('download', '1');
+  if (S.token) qs.set('token', S.token);
+  const q = qs.toString();
+  return '/blob/' + encodeURIComponent(hash) + (q ? '?' + q : '');
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, Object.assign({}, opts, { headers: authHeaders(opts.headers || {}) }));
+  if (res.status === 401) {
+    document.getElementById('authModal').classList.add('open');
+    throw new Error('unauthorized');
+  }
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+function saveToken() {
+  const v = document.getElementById('tokenInput').value.trim();
+  if (!v) return;
+  S.token = v;
+  localStorage.setItem('entity_vault_token', v);
+  document.getElementById('authModal').classList.remove('open');
+  boot();
+}
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2300);
+}
+
+function copyText(txt, msg = 'Copied') {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => toast(msg)).catch(() => fallbackCopy(txt, msg));
+  } else {
+    fallbackCopy(txt, msg);
+  }
+}
+function fallbackCopy(txt, msg) {
+  const ta = document.createElement('textarea');
+  ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+  toast(msg);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  const u = ['B','KB','MB','GB','TB'];
+  let i = 0, n = b;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (n >= 10 || i === 0 ? n.toFixed(0) : n.toFixed(1)) + ' ' + u[i];
+}
+
+function fmtDur(ms) {
+  if (!ms) return '';
+  const s = Math.round(ms / 1000);
+  const m = Math.floor(s / 60), r = s % 60;
+  return m + ':' + String(r).padStart(2, '0');
+}
+
+function fmtDate(ts) {
+  if (!ts) return '';
+  return new Date(ts * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function fmtMonthKey(ts) {
+  if (!ts) return 'Undated';
+  return new Date(ts * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'long' });
+}
+
+function cleanName(name) {
+  return (name || '').replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || name;
+}
+
+function updateNavActive() {
+  document.querySelectorAll('[data-nav]').forEach(b => {
+    const k = b.dataset.nav;
+    const on = (k === 'desk' && S.view === 'desk')
+      || (k === 'folders' && S.view === 'folders')
+      || (k === 'visual' && S.view === 'field' && S.form === 'visual')
+      || (k === 'papers' && S.view === 'field' && S.form === 'pdf')
+      || (k === 'field' && S.view === 'field' && S.form !== 'visual' && S.form !== 'pdf');
+    b.classList.toggle('active', on);
+  });
+  document.querySelectorAll('[data-mnav]').forEach(b => {
+    const k = b.dataset.mnav;
+    const on = (k === 'desk' && S.view === 'desk')
+      || (k === 'folders' && S.view === 'folders')
+      || (k === 'visual' && S.view === 'field' && S.form === 'visual')
+      || (k === 'field' && S.view === 'field' && S.form !== 'visual');
+    b.classList.toggle('active', on);
+  });
+  document.getElementById('scrubber').style.display = S.view === 'field' ? 'flex' : 'none';
+}
+
+async function setView(view, form = null, origin = null) {
+  S.view = view;
+  if (form !== null) S.form = form;
+  S.origin = origin;
+  S.year = null; S.month = null;
+  updateNavActive();
+  window.scrollTo({ top: 0, behavior: 'instant' });
+  if (view === 'desk') await renderDesk();
+  else if (view === 'field') await loadField(true);
+  else if (view === 'folders') await loadFolders(S.folderPrefix, S.folderRoot);
+}
+
+// ---------------------------------------------------------------------------
+// Plane 1: Truffle Living Desk (Default Landing — Decision 1A)
+// ---------------------------------------------------------------------------
+async function renderDesk() {
+  const app = document.getElementById('app');
+  if (!S.desk) app.innerHTML = '<div class="empty">Opening your desk…</div>';
+  try {
+    const d = await api('/api/artifacts?mode=desk');
+    S.desk = d;
+    const total = (d.total || 0).toLocaleString();
+    const visualCnt = ((d.by_form?.photo || 0) + (d.by_form?.video || 0)).toLocaleString();
+    const pdfCnt = (d.by_form?.pdf || 0).toLocaleString();
+    const docCnt = ((d.by_form?.doc || 0) + (d.by_form?.web || 0)).toLocaleString();
+    const inboxCnt = (d.by_origin?.inbox || 0).toLocaleString();
+    document.getElementById('brandMeta').textContent = `${total} artifacts · backdesk`;
+
+    const vis = d.recent_visual || [];
+    const papers = d.recent_papers || [];
+    const inbox = d.recent_inbox || [];
+    const docs = d.recent_docs || [];
+
+    const heroMain = vis[0];
+    const heroSubs = vis.slice(1, 5);
+
+    // Register desk list for stage stepping
+    window._deskVis = vis;
+    window._deskPapers = papers;
+    window._deskInbox = inbox;
+    window._deskDocs = docs;
+
+    app.innerHTML = `
+      <div class="sec-head">
+        <div>
+          <span class="sec-title">On the Table</span>
+          <span class="sec-sub" style="margin-left:10px">Recent captures &amp; papers across Backdesk</span>
+        </div>
+        <button class="sec-link" onclick="setView('field', 'all')">Open continuous field →</button>
+      </div>
+
+      <section class="desk-hero">
+        <div class="desk-visual-cluster">
+          ${heroMain ? `
+            <div class="desk-visual-main tile" onclick="openStage(window._deskVis, 0)">
+              <img src="${blobUrl(heroMain.hash, {tier:'md'})}" onload="this.classList.add('loaded')" alt="${esc(heroMain.name)}" />
+              ${heroMain.form === 'video' ? `<span class="tile-badge">▶ ${fmtDur(heroMain.duration_ms) || 'Video'}</span>` : ''}
+              <div class="tile-cap" style="opacity:1">${esc(fmtDate(heroMain.sort_time))}${heroMain.camera ? ' · ' + esc(heroMain.camera) : ''}</div>
+            </div>
+          ` : '<div class="desk-visual-main empty">No captures yet</div>'}
+          <div class="desk-visual-sub">
+            ${heroSubs.map((a, i) => `
+              <div class="tile" onclick="openStage(window._deskVis, ${i + 1})">
+                <img src="${blobUrl(a.hash, {tier:'sm'})}" loading="lazy" onload="this.classList.add('loaded')" alt="${esc(a.name)}" />
+                ${a.form === 'video' ? `<span class="tile-badge">▶ ${fmtDur(a.duration_ms)}</span>` : ''}
+              </div>
+            `).join('')}
+          </div>
+        </div>
+
+        <div class="desk-papers-cluster">
+          <div class="desk-cluster-label">
+            <span>Papers &amp; PDFs</span>
+            <button style="color:var(--ink-2);font-size:11px" onclick="setView('field', 'pdf')">View all ${pdfCnt} →</button>
+          </div>
+          <div class="paper-grid">
+            ${papers.slice(0, 4).map((p, i) => renderPaperCard(p, `openStage(window._deskPapers, ${i})`)).join('') || '<div class="empty">No PDFs indexed yet</div>'}
+          </div>
+        </div>
+      </section>
+
+      <section class="lens-portals">
+        <button class="portal" onclick="setView('field', 'visual')">
+          <div class="portal-num">${visualCnt}</div>
+          <div class="portal-lbl">Visual · Photos &amp; 4K</div>
+        </button>
+        <button class="portal" onclick="setView('field', 'pdf')">
+          <div class="portal-num">${pdfCnt}</div>
+          <div class="portal-lbl">Papers &amp; PDFs</div>
+        </button>
+        <button class="portal" onclick="setView('field', 'docs')">
+          <div class="portal-num">${docCnt}</div>
+          <div class="portal-lbl">Docs &amp; Notes</div>
+        </button>
+        <button class="portal" onclick="setView('field', 'all', 'inbox')">
+          <div class="portal-num">${inboxCnt}</div>
+          <div class="portal-lbl">Vault-Inbox</div>
+        </button>
+        <button class="portal" onclick="setView('folders')">
+          <div class="portal-num">4</div>
+          <div class="portal-lbl">Folders · SMB Roots</div>
+        </button>
+      </section>
+
+      ${inbox.length ? `
+        <div class="sec-head">
+          <div>
+            <span class="sec-title">Vault-Inbox</span>
+            <span class="sec-sub" style="margin-left:10px">iPhone, iPad &amp; quick notes</span>
+          </div>
+          <button class="sec-link" onclick="setView('field', 'all', 'inbox')">All inbox →</button>
+        </div>
+        <div class="note-rail">
+          ${inbox.slice(0, 6).map((a, i) => renderArtifactCard(a, `openStage(window._deskInbox, ${i})`)).join('')}
+        </div>
+      ` : ''}
+
+      <div class="sec-head">
+        <div>
+          <span class="sec-title">Recent Notes &amp; Documents</span>
+          <span class="sec-sub" style="margin-left:10px">Synced from Mac-Live &amp; Inbox</span>
+        </div>
+        <button class="sec-link" onclick="setView('field', 'docs')">All docs →</button>
+      </div>
+      <div class="note-rail">
+        ${docs.slice(0, 8).map((a, i) => renderNoteCard(a, `openStage(window._deskDocs, ${i})`)).join('') || '<div class="empty">No notes indexed yet</div>'}
+      </div>
+    `;
+  } catch (e) {
+    if (e.message !== 'unauthorized') app.innerHTML = `<div class="empty">Failed to load desk: ${esc(e.message)}</div>`;
+  }
+}
+
+function renderPaperCard(a, onClick) {
+  return `
+    <div class="paper-card" onclick="${onClick}">
+      <div class="paper-preview">
+        <img src="${blobUrl(a.hash, {tier:'sm'})}" loading="lazy" alt="${esc(a.name)}" onerror="this.style.display='none'" />
+      </div>
+      <div class="paper-footer">
+        <div class="paper-title">${esc(cleanName(a.name))}</div>
+        <div class="paper-meta">
+          <span>PDF · ${fmtBytes(a.size)}</span>
+          <span>${fmtDate(a.sort_time)}</span>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderNoteCard(a, onClick) {
+  const isInbox = a.origin === 'inbox';
+  return `
+    <div class="note-card" onclick="${onClick}">
+      <div>
+        <div class="note-title">${esc(cleanName(a.name))}</div>
+        ${a.excerpt ? `<div class="note-excerpt" style="margin-top:6px">${esc(a.excerpt)}</div>` : `<div class="note-excerpt" style="margin-top:6px;opacity:0.55">${esc(a.path.split('/').slice(-3, -1).join(' / '))}</div>`}
+      </div>
+      <div class="note-meta">
+        <span class="origin-tag ${isInbox ? 'inbox' : ''}">${esc(a.origin)}</span>
+        <span>${fmtDate(a.sort_time)} · ${fmtBytes(a.size)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderArtifactCard(a, onClick) {
+  if (a.form === 'pdf') return renderPaperCard(a, onClick);
+  if (a.form === 'photo' || a.form === 'video') {
+    return `
+      <div class="tile" onclick="${onClick}">
+        <img src="${blobUrl(a.hash, {tier:'sm'})}" loading="lazy" onload="this.classList.add('loaded')" alt="${esc(a.name)}" />
+        ${a.form === 'video' ? `<span class="tile-badge">▶ ${fmtDur(a.duration_ms) || 'Video'}</span>` : ''}
+        <div class="tile-cap">${esc(a.name)}</div>
+      </div>
+    `;
+  }
+  return renderNoteCard(a, onClick);
+}
+
+// ---------------------------------------------------------------------------
+// Plane 2: Continuous Time-Space Field + Lenses + Timeline Scrubber
+// ---------------------------------------------------------------------------
+async function loadField(reset = true) {
+  if (S.loading) return;
+  S.loading = true;
+  if (reset) { S.items = []; S.cursor = null; }
+  const qs = new URLSearchParams({ limit: '72' });
+  if (S.form && S.form !== 'all') qs.set('form', S.form);
+  if (S.origin) qs.set('origin', S.origin);
+  if (S.year) qs.set('year', String(S.year));
+  if (S.month) qs.set('month', String(S.month));
+  if (!reset && S.cursor) {
+    qs.set('before_time', String(S.cursor.before_time));
+    qs.set('before_hash', S.cursor.before_hash);
+  }
+  try {
+    const [page, buckets] = await Promise.all([
+      api('/api/artifacts?' + qs.toString()),
+      reset ? api('/api/artifacts/buckets' + (S.form !== 'all' || S.origin ? '?' + new URLSearchParams(Object.assign({}, S.form !== 'all' ? {form: S.form} : {}, S.origin ? {origin: S.origin} : {})).toString() : '')) : Promise.resolve(S.buckets),
+    ]);
+    S.buckets = buckets;
+    S.items = reset ? (page.items || []) : S.items.concat(page.items || []);
+    S.cursor = (page.items && page.items.length >= 72) ? page.next_cursor : null;
+    renderField();
+    renderScrubber();
+  } catch (e) {
+    if (e.message !== 'unauthorized') toast('Error loading field: ' + e.message);
+  } finally {
+    S.loading = false;
+  }
+}
+
+function renderField() {
+  const app = document.getElementById('app');
+  const bf = S.buckets?.by_form || {};
+  const bo = S.buckets?.by_origin || {};
+  const visCnt = (bf.photo || 0) + (bf.video || 0);
+  const lenses = [
+    { id: 'all', origin: null, label: 'All', cnt: S.buckets?.total || 0 },
+    { id: 'visual', origin: null, label: 'Visual', cnt: visCnt },
+    { id: 'pdf', origin: null, label: 'Papers & PDFs', cnt: bf.pdf || 0 },
+    { id: 'docs', origin: null, label: 'Docs & Notes', cnt: (bf.doc || 0) + (bf.web || 0) },
+    { id: 'audio', origin: null, label: 'Audio', cnt: bf.audio || 0 },
+    { id: 'all', origin: 'inbox', label: 'Inbox', cnt: bo.inbox || 0 },
+  ];
+
+  // Group items by month
+  const groups = [];
+  let curKey = null, curList = [];
+  S.items.forEach((item, idx) => {
+    const k = fmtMonthKey(item.sort_time);
+    if (k !== curKey) {
+      if (curList.length) groups.push({ label: curKey, items: curList });
+      curKey = k; curList = [];
+    }
+    curList.push({ item, idx });
+  });
+  if (curList.length) groups.push({ label: curKey, items: curList });
+
+  const gridClass = S.form === 'visual' ? 'visual-grid' : (S.form === 'pdf' ? 'papers-grid' : 'mixed-grid');
+
+  app.innerHTML = `
+    <div class="lens-bar">
+      <div class="lens-pills">
+        ${lenses.map(l => {
+          const active = S.form === l.id && (S.origin || null) === l.origin;
+          return `<button class="lens-pill ${active ? 'active' : ''}" onclick="setView('field', '${l.id}', ${l.origin ? `'${l.origin}'` : 'null'})">${l.label}<span class="cnt">${l.cnt.toLocaleString()}</span></button>`;
+        }).join('')}
+        ${S.year ? `<button class="lens-pill active" style="background:var(--accent);color:var(--accent-ink)" onclick="clearYearFilter()">${S.year}${S.month ? '-' + String(S.month).padStart(2,'0') : ''} ✕</button>` : ''}
+      </div>
+      <div style="font-size:12px;color:var(--ink-3)">${S.items.length.toLocaleString()} loaded</div>
+    </div>
+
+    ${groups.length ? groups.map(g => `
+      <section class="month-group">
+        <div class="month-head">
+          <span class="month-label">${esc(g.label)}</span>
+          <span class="month-cnt">${g.items.length}</span>
+        </div>
+        <div class="${gridClass}">
+          ${g.items.map(({item, idx}) => renderArtifactCard(item, `openStage(S.items, ${idx})`)).join('')}
+        </div>
+      </section>
+    `).join('') : '<div class="empty">No artifacts match this lens yet.</div>'}
+
+    ${S.cursor ? `<div class="load-more"><button class="btn" id="loadMoreBtn" onclick="loadField(false)">Load earlier artifacts</button></div>` : ''}
+  `;
+
+  // Infinite scroll sentinel
+  const btn = document.getElementById('loadMoreBtn');
+  if (btn && 'IntersectionObserver' in window) {
+    const io = new IntersectionObserver(entries => {
+      if (entries[0].isIntersecting) { io.disconnect(); loadField(false); }
+    }, { rootMargin: '600px' });
+    io.observe(btn);
+  }
+}
+
+function renderScrubber() {
+  const el = document.getElementById('scrubber');
+  const buckets = S.buckets?.buckets || [];
+  const years = [];
+  const seen = new Set();
+  for (const b of buckets) {
+    const y = (b.ym || '').slice(0, 4);
+    if (/^\d{4}$/.test(y) && !seen.has(y)) { seen.add(y); years.push(Number(y)); }
+  }
+  if (!years.length) { el.style.display = 'none'; return; }
+  el.style.display = 'flex';
+  el.innerHTML = `<button class="scrub-yr ${!S.year ? 'active' : ''}" onclick="clearYearFilter()">All</button>` +
+    years.map(y => `<button class="scrub-yr ${S.year === y ? 'active' : ''}" onclick="jumpYear(${y})">${y}</button>`).join('');
+}
+
+function jumpYear(y) {
+  S.year = y; S.month = null;
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  loadField(true);
+}
+function clearYearFilter() {
+  S.year = null; S.month = null;
+  loadField(true);
+}
+
+// ---------------------------------------------------------------------------
+// Folders Drill-Down (Decision 4A)
+// ---------------------------------------------------------------------------
+async function loadFolders(prefix = '', root = 'mac') {
+  S.folderPrefix = prefix || '';
+  S.folderRoot = root || 'mac';
+  const app = document.getElementById('app');
+  app.innerHTML = '<div class="empty">Reading folder index…</div>';
+  try {
+    const qs = new URLSearchParams();
+    if (prefix) qs.set('prefix', prefix);
+    else qs.set('root', root);
+    const d = await api('/api/artifacts/folders?' + qs.toString());
+    S.folderData = d;
+    window._folderFiles = d.files || [];
+    const roots = d.roots || [];
+    const activeRoot = roots.find(r => d.prefix.startsWith(r.path)) || roots[0];
+    const rel = activeRoot ? d.prefix.slice(activeRoot.path.length).replace(/^\/+/, '') : '';
+    const parts = rel ? rel.split('/') : [];
+
+    let accPath = activeRoot ? activeRoot.path : d.prefix;
+    const crumbHtml = [
+      `<button class="crumb ${!parts.length ? 'current' : ''}" onclick="loadFolders('${esc(accPath)}')">${esc(activeRoot?.label || 'Root')}</button>`
+    ];
+    parts.forEach((seg, i) => {
+      accPath += '/' + seg;
+      const pCopy = accPath;
+      crumbHtml.push(`<span class="crumb-sep">/</span><button class="crumb ${i === parts.length - 1 ? 'current' : ''}" onclick="loadFolders('${esc(pCopy)}')">${esc(seg)}</button>`);
+    });
+
+    app.innerHTML = `
+      <div class="lens-bar">
+        <div class="lens-pills">
+          ${roots.map(r => `<button class="lens-pill ${activeRoot && activeRoot.id === r.id ? 'active' : ''}" onclick="loadFolders('', '${r.id}')">${esc(r.label)}</button>`).join('')}
+        </div>
+        <div style="font-size:12px;color:var(--ink-3)">${(d.folders || []).length} folders · ${(d.files || []).length} files</div>
+      </div>
+
+      <div class="crumbs">${crumbHtml.join('')}</div>
+
+      ${(d.folders || []).length ? `
+        <div class="folder-grid">
+          ${d.folders.map(f => `
+            <button class="folder-card" onclick="loadFolders('${esc(f.path)}')">
+              <div class="folder-icon">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              </div>
+              <div style="min-width:0">
+                <div class="folder-name">${esc(f.name)}</div>
+                <div class="folder-meta">${f.count.toLocaleString()} items · ${fmtDate(f.latest_time)}</div>
+              </div>
+            </button>
+          `).join('')}
+        </div>
+      ` : ''}
+
+      ${(d.files || []).length ? `
+        <div class="mixed-grid">
+          ${d.files.map((a, i) => renderArtifactCard(a, `openStage(window._folderFiles, ${i})`)).join('')}
+        </div>
+      ` : (!(d.folders || []).length ? '<div class="empty">Empty folder.</div>' : '')}
+    `;
+  } catch (e) {
+    if (e.message !== 'unauthorized') app.innerHTML = `<div class="empty">Error: ${esc(e.message)}</div>`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Plane 3: Full-Fidelity Stage (Photos, HTTP 206 4K Video, PDFs, Notes)
+// ---------------------------------------------------------------------------
+function openStage(list, idx) {
+  if (!list || !list[idx]) return;
+  S.stageList = list;
+  S.stageIdx = idx;
+  S.stageInfoOpen = false;
+  S.stageOriginal = false;
+  document.getElementById('stage').classList.add('open');
+  document.body.style.overflow = 'hidden';
+  renderStage();
+}
+
+function closeStage() {
+  document.getElementById('stage').classList.remove('open');
+  document.getElementById('stageBody').innerHTML = '';
+  document.getElementById('infoSheet').classList.remove('open');
+  document.body.style.overflow = '';
+}
+
+function stepStage(delta) {
+  const next = S.stageIdx + delta;
+  if (next < 0 || next >= S.stageList.length) return;
+  S.stageIdx = next;
+  S.stageOriginal = false;
+  renderStage();
+}
+
+async function renderStage() {
+  const a = S.stageList[S.stageIdx];
+  if (!a) return;
+  document.getElementById('stageTitle').textContent = a.name;
+  document.getElementById('stageSub').textContent = [
+    fmtDate(a.sort_time),
+    fmtBytes(a.size),
+    a.camera || a.origin,
+  ].filter(Boolean).join(' · ');
+
+  const body = document.getElementById('stageBody');
+  const dock = document.getElementById('stageDock');
+  const info = document.getElementById('infoSheet');
+  info.classList.toggle('open', S.stageInfoOpen);
+
+  info.innerHTML = `
+    <div style="font-family:var(--serif);font-size:15px;margin-bottom:8px">Artifact Metadata</div>
+    <div class="info-row"><span class="info-k">Form</span><span class="info-v">${esc(a.form)}</span></div>
+    <div class="info-row"><span class="info-k">Date</span><span class="info-v">${esc(a.sort_time ? new Date(a.sort_time * 1000).toISOString().slice(0, 19).replace('T', ' ') : '—')}</span></div>
+    <div class="info-row"><span class="info-k">Size</span><span class="info-v">${fmtBytes(a.size)}</span></div>
+    ${a.width && a.height ? `<div class="info-row"><span class="info-k">Dimensions</span><span class="info-v">${a.width} × ${a.height}</span></div>` : ''}
+    ${a.duration_ms ? `<div class="info-row"><span class="info-k">Duration</span><span class="info-v">${fmtDur(a.duration_ms)}</span></div>` : ''}
+    ${a.camera ? `<div class="info-row"><span class="info-k">Camera</span><span class="info-v">${esc(a.camera)}</span></div>` : ''}
+    ${a.lat != null && a.lng != null ? `<div class="info-row"><span class="info-k">GPS</span><span class="info-v">${a.lat.toFixed(4)}, ${a.lng.toFixed(4)}</span></div>` : ''}
+    <div class="info-row"><span class="info-k">Origin</span><span class="info-v">${esc(a.node)} · ${esc(a.origin)}</span></div>
+    <div class="info-row"><span class="info-k">Path</span><span class="info-v">${esc(a.path)}</span></div>
+    <div class="info-row"><span class="info-k">BLAKE3</span><span class="info-v">${esc(a.hash.slice(0, 26))}…</span></div>
+  `;
+
+  const t3Handle = `backdesk:${a.path}`;
+  dock.innerHTML = `
+    <button class="dock-btn primary" onclick="copyText('${esc(t3Handle)}', 'Copied path for T3 Code')">Copy for T3</button>
+    ${a.form === 'photo' ? `<button class="dock-btn" onclick="toggleOriginal()">${S.stageOriginal ? 'Fast WebP' : 'Original'}</button>` : ''}
+    <a class="dock-btn" href="${blobUrl(a.hash, {download: true})}" download="${esc(a.name)}">Download</a>
+    <button class="dock-btn" onclick="toggleInfo()">Info</button>
+  `;
+
+  if (a.form === 'photo') {
+    const src = S.stageOriginal ? blobUrl(a.hash) : blobUrl(a.hash, {tier: 'md'});
+    body.innerHTML = `<img class="stage-img" src="${src}" alt="${esc(a.name)}" onclick="this.classList.toggle('zoomed')" />`;
+  } else if (a.form === 'video') {
+    body.innerHTML = `<video class="stage-video" controls playsinline autoplay preload="metadata" poster="${blobUrl(a.hash, {tier:'md'})}" src="${blobUrl(a.hash)}"></video>`;
+  } else if (a.form === 'pdf') {
+    body.innerHTML = `<iframe class="stage-pdf" src="${blobUrl(a.hash)}" title="${esc(a.name)}"></iframe>`;
+  } else if (a.form === 'audio') {
+    body.innerHTML = `
+      <div class="stage-doc" style="height:auto;text-align:center;max-width:480px">
+        <div class="stage-doc-title">${esc(cleanName(a.name))}</div>
+        <audio controls autoplay src="${blobUrl(a.hash)}" style="width:100%;margin-top:12px"></audio>
+      </div>
+    `;
+  } else {
+    body.innerHTML = `<div class="stage-doc"><div class="empty">Loading text…</div></div>`;
+    try {
+      const note = await api('/api/notes?hash=' + encodeURIComponent(a.hash));
+      if (note.editable) {
+        body.innerHTML = `
+          <div class="stage-doc">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px">
+              <h2 class="stage-doc-title" style="margin:0">${esc(cleanName(a.name))}</h2>
+              <button class="btn btn-accent" onclick="saveStageNote('${esc(a.path)}')">Save Note</button>
+            </div>
+            <textarea id="stageNoteEdit">${esc(note.content)}</textarea>
+          </div>
+        `;
+      } else {
+        body.innerHTML = `
+          <div class="stage-doc">
+            <h2 class="stage-doc-title">${esc(cleanName(a.name))}</h2>
+            <pre>${esc(note.content)}</pre>
+          </div>
+        `;
+      }
+    } catch {
+      body.innerHTML = `
+        <div class="stage-doc" style="height:auto;text-align:center;max-width:460px">
+          <div class="stage-doc-title">${esc(a.name)}</div>
+          <div style="color:var(--ink-2);margin-bottom:16px">${fmtBytes(a.size)} · ${esc(a.form)}</div>
+          <a class="btn btn-accent" href="${blobUrl(a.hash, {download: true})}" download="${esc(a.name)}">Download File</a>
+        </div>
+      `;
+    }
+  }
+}
+
+function toggleInfo() {
+  S.stageInfoOpen = !S.stageInfoOpen;
+  document.getElementById('infoSheet').classList.toggle('open', S.stageInfoOpen);
+}
+function toggleOriginal() {
+  S.stageOriginal = !S.stageOriginal;
+  renderStage();
+}
+
+async function saveStageNote(path) {
+  const content = document.getElementById('stageNoteEdit')?.value ?? '';
+  try {
+    await api('/api/notes', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, content }),
+    });
+    toast('Saved to Vault-Inbox');
+  } catch (e) {
+    toast('Save failed: ' + e.message);
+  }
+}
+
+// Touch swipe navigation on Stage
+let touchX0 = 0;
+document.getElementById('stage').addEventListener('touchstart', e => {
+  if (e.touches.length === 1) touchX0 = e.touches[0].clientX;
+}, { passive: true });
+document.getElementById('stage').addEventListener('touchend', e => {
+  if (!touchX0 || e.changedTouches.length !== 1) return;
+  const dx = e.changedTouches[0].clientX - touchX0;
+  touchX0 = 0;
+  if (Math.abs(dx) > 65) stepStage(dx < 0 ? 1 : -1);
+}, { passive: true });
+
+// ---------------------------------------------------------------------------
+// Command-K Search
+// ---------------------------------------------------------------------------
+function openSearch() {
+  document.getElementById('searchModal').classList.add('open');
+  const inp = document.getElementById('searchInput');
+  inp.value = ''; inp.focus();
+}
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+let searchTimer = null;
+document.getElementById('searchInput').addEventListener('input', e => {
+  clearTimeout(searchTimer);
+  const q = e.target.value.trim();
+  if (!q) {
+    document.getElementById('searchResults').innerHTML = '<div class="empty">Type to search 30,000+ artifacts, PDF text, and notes instantly.</div>';
+    return;
+  }
+  searchTimer = setTimeout(async () => {
+    try {
+      const res = await api('/api/artifacts?limit=40&q=' + encodeURIComponent(q));
+      window._searchHits = res.items || [];
+      if (!window._searchHits.length) {
+        document.getElementById('searchResults').innerHTML = `<div class="empty">No matches for "${esc(q)}".</div>`;
+        return;
+      }
+      document.getElementById('searchResults').innerHTML = window._searchHits.map((a, i) => `
+        <div class="search-hit" onclick="closeModal('searchModal');openStage(window._searchHits, ${i})">
+          <div class="search-thumb">
+            ${(a.form === 'photo' || a.form === 'video' || a.form === 'pdf')
+              ? `<img src="${blobUrl(a.hash, {tier:'sm'})}" loading="lazy" onerror="this.remove()" />`
+              : esc(a.form.toUpperCase())}
+          </div>
+          <div style="min-width:0;flex:1">
+            <div style="font-size:13.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.name)}</div>
+            <div style="font-size:11.5px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.excerpt || a.path)}</div>
+          </div>
+          <div style="font-size:11px;color:var(--ink-3);white-space:nowrap">${fmtDate(a.sort_time)}</div>
+        </div>
+      `).join('');
+    } catch {}
+  }, 160);
+});
+
+// ---------------------------------------------------------------------------
+// Uploads (Streaming BLAKE3 Dedupe) & New Note
+// ---------------------------------------------------------------------------
+function openUploadModal() { document.getElementById('uploadModal').classList.add('open'); }
+function openNoteModal() {
+  document.getElementById('noteTitleInput').value = '';
+  document.getElementById('noteBodyInput').value = '';
+  document.getElementById('noteModal').classList.add('open');
+  document.getElementById('noteTitleInput').focus();
+}
+function setUploadDest(d) {
+  S.uploadDest = d;
+  document.getElementById('upDestAuto').classList.toggle('active', d === 'auto');
+  document.getElementById('upDestMedia').classList.toggle('active', d === 'media');
+  document.getElementById('upDestInbox').classList.toggle('active', d === 'inbox');
+}
+
+async function handleFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const log = document.getElementById('uploadLog');
+  log.style.display = 'block';
+  log.innerHTML = '';
+  let stored = 0, dupes = 0;
+  for (const f of files) {
+    const line = document.createElement('div');
+    line.textContent = `↑ ${f.name} (${fmtBytes(f.size)})…`;
+    log.appendChild(line);
+    try {
+      const hdrs = {
+        'X-Filename': f.name,
+        'X-Created-At': String(Math.floor((f.lastModified || Date.now()) / 1000)),
+      };
+      if (S.uploadDest !== 'auto') hdrs['X-Dest'] = S.uploadDest;
+      const res = await fetch('/api/upload', {
+        method: 'PUT',
+        headers: authHeaders(hdrs),
+        body: f,
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (data.status === 'duplicate') {
+        dupes++;
+        line.textContent = `= ${f.name} (already in Vault, deduplicated)`;
+      } else {
+        stored++;
+        line.textContent = `✓ ${f.name} → ${data.path}`;
+      }
+    } catch (e) {
+      line.textContent = `✗ ${f.name}: ${e.message}`;
+    }
+  }
+  toast(`Uploaded ${stored} new${dupes ? `, ${dupes} duplicate` : ''}`);
+  if (S.view === 'desk') renderDesk();
+  else if (S.view === 'field') loadField(true);
+}
+
+async function saveNewNote() {
+  const title = document.getElementById('noteTitleInput').value.trim();
+  const content = document.getElementById('noteBodyInput').value;
+  if (!title && !content.trim()) return;
+  try {
+    await api('/api/notes', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: title || 'Untitled Note', content }),
+    });
+    closeModal('noteModal');
+    toast('Saved note to Vault-Inbox');
+    if (S.view === 'desk') renderDesk();
+    else if (S.view === 'field') loadField(true);
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+// Drag & Drop anywhere on window
+let dragDepth = 0;
+window.addEventListener('dragenter', e => {
+  if (e.dataTransfer?.types?.includes('Files')) {
+    dragDepth++;
+    document.getElementById('dropOverlay').classList.add('show');
+  }
+});
+window.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) document.getElementById('dropOverlay').classList.remove('show');
+});
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  dragDepth = 0;
+  document.getElementById('dropOverlay').classList.remove('show');
+  if (e.dataTransfer?.files?.length) {
+    openUploadModal();
+    handleFiles(e.dataTransfer.files);
+  }
+});
+
+// Keyboard shortcuts
+window.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault(); openSearch(); return;
+  }
+  if (e.key === 'Escape') {
+    if (document.getElementById('stage').classList.contains('open')) { closeStage(); return; }
+    ['searchModal','uploadModal','noteModal'].forEach(closeModal);
+    return;
+  }
+  if (document.getElementById('stage').classList.contains('open')) {
+    if (e.target && (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT')) return;
+    if (e.key === 'ArrowLeft') stepStage(-1);
+    if (e.key === 'ArrowRight') stepStage(1);
+    if (e.key.toLowerCase() === 'i') toggleInfo();
+  }
+});
+
+async function boot() {
+  updateNavActive();
+  await renderDesk();
+}
+boot();
+</script>
+</body>
+</html>

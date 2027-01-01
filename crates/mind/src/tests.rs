@@ -369,6 +369,7 @@ async fn bridge_bearer_token_rejects_unauth_and_accepts_valid() {
         source: "icloud".into(),
         made: true,
         text: Some("Yang-Mills mass gap bound".into()),
+        ..Default::default()
     }).unwrap();
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -417,6 +418,7 @@ async fn context_injects_sessions_memory_and_emits_thinking_lifecycle() {
         source: "icloud".into(),
         made: true,
         text: Some("Redshift curvature derivation notes for cosmology.".into()),
+        ..Default::default()
     }).unwrap();
 
     let k = Kernel::open(&d, "backdesk").unwrap();
@@ -461,6 +463,7 @@ async fn context_injects_sessions_memory_and_emits_thinking_lifecycle() {
         source: "iphone".into(),
         made: true,
         text: None,
+        ..Default::default()
     }).unwrap();
     let mem_photo = memory::recall(&d, "show me a random image from my phone").expect("photo recall");
     assert!(mem_photo.contains("[photo hash:q:photo123]"));
@@ -478,6 +481,7 @@ async fn context_injects_sessions_memory_and_emits_thinking_lifecycle() {
         source: "icloud".into(),
         made: true,
         text: Some("2024 course outline".into()),
+        ..Default::default()
     }).unwrap();
     let mem_2024 = memory::recall(&d, "pull up any random document from 2024").expect("2024 doc recall");
     assert!(mem_2024.contains("[note hash:q:doc2024]"));

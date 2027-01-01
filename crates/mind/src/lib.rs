@@ -9,12 +9,19 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub mod ams;
 pub mod body;
 pub mod bridge;
+pub mod dream;
+pub mod forage;
 pub mod hand;
+pub mod jobs;
+pub mod map;
+pub mod media;
 pub mod memory;
 pub mod sessions;
 pub mod supervise;
+pub mod vault;
 pub mod wake;
 
 pub const RULES: &str = include_str!("rules.md");
@@ -38,7 +45,62 @@ pub enum Action {
     Now(String),
     /// One `entity-hands` action, e.g. a reply (`message.out`). Outward ones wait for the owner (see hand.rs).
     Hand(Value),
+    /// AMS Explore -> Independent Cross-Lab Judge run (escapes idea basins / groupthink).
+    Ams {
+        goal: String,
+        #[serde(default)]
+        node: Option<String>,
+        #[serde(default = "default_explorers")]
+        explorers: usize,
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        judge_model: Option<String>,
+    },
+    /// Save or invalidate an L0 hot-cache fact with provenance (Bitter-Lesson memory).
+    Remember {
+        key: String,
+        value: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        ttl_hours: Option<i64>,
+    },
+    Forget {
+        key: String,
+        #[serde(default)]
+        reason: String,
+    },
+    /// Save a standing delegation rule (graduated autonomy: what may auto-run vs wake owner).
+    Delegate {
+        #[serde(default)]
+        id: Option<String>,
+        rule: String,
+        #[serde(default)]
+        scope: String,
+        #[serde(default = "default_auto")]
+        auto: bool,
+    },
+    /// Execute a real job inside a real project folder on a target machine (e.g. `mac`) with live streaming
+    /// and automatic `claude -> codex` limit handoff.
+    Exec {
+        #[serde(default = "default_mac")]
+        machine: String,
+        #[serde(default)]
+        project_id: String,
+        #[serde(default)]
+        project_name: String,
+        cwd: String,
+        #[serde(default = "default_auto_engine")]
+        engine: String,
+        brief: String,
+    },
 }
+
+fn default_explorers() -> usize { 3 }
+fn default_auto() -> bool { true }
+fn default_mac() -> String { "mac".into() }
+fn default_auto_engine() -> String { "auto".into() }
 
 /// Pull actions out of a reply, also returning errors for malformed JSON / `<invoke>` action lines
 /// so callers can log them instead of dropping them silently.
@@ -78,12 +140,16 @@ pub fn parse_actions(text: &str) -> Vec<Action> {
 pub fn wakes(ev: &Event) -> bool {
     if ev.source == "mind"
         || ev.kind == "agent.spawned"
+        || ev.kind == "ams.started"
         || ev.kind == "face.hush"
         || ev.kind == "import.done"
         || ev.kind.ends_with(".tick")
         || ev.kind.ends_with(".set")
     {
         return false;
+    }
+    if ev.kind == "ambient.diff" {
+        return ev.body["priority"].as_str() == Some("high") || ev.body["wake"] == true;
     }
     if let Some(w) = wake::hands_rule(ev) { return w; }
     if let Some(w) = wake::sessions_rule(ev) { return w; }
@@ -105,6 +171,20 @@ fn clip(s: &str, n: usize) -> String {
     let mut end = n;
     while !s.is_char_boundary(end) { end -= 1; }
     format!("{}…", &s[..end])
+}
+
+/// True only when an event explicitly asks to clear/close/dismiss the current canvas.
+fn wants_clear_canvas(ev: &Event) -> bool {
+    if ev.kind == "you.chose" {
+        return ev.body["id"].as_str().is_some_and(|id| matches!(id, "ignore" | "dismiss" | "clear" | "close"));
+    }
+    if ev.kind != "you.said" {
+        return true;
+    }
+    let text = ev.body["text"].as_str().unwrap_or("").to_ascii_lowercase();
+    ["clear", "close", "hide", "dismiss", "reset", "blank", "wipe", "start over", "start fresh", "remove all", "get rid of", "ignore"]
+        .iter()
+        .any(|kw| text.contains(kw))
 }
 
 /// Wait until the engine can think (e.g. `claude` is logged in): check, then sleep the next delay
@@ -142,6 +222,8 @@ pub struct Mind {
     busy: Mutex<HashMap<String, usize>>,
     /// Active worker id -> (optional scene node id, abort handle) so `{"cancel":"all"}` stops them immediately.
     workers: Mutex<HashMap<String, (Option<String>, tokio::task::AbortHandle)>>,
+    /// Consecutive worker failures per scene node (two-strike rule -> emit `ams.rescope`).
+    strikes: Mutex<HashMap<String, u32>>,
 }
 
 /// "2 agents working · 1 thing needs you", or None when nothing is active.
@@ -182,6 +264,7 @@ impl Mind {
             scene: Mutex::new(scene),
             busy: Mutex::default(),
             workers: Mutex::default(),
+            strikes: Mutex::default(),
         }))
     }
 
@@ -229,7 +312,7 @@ impl Mind {
     }
 
     /// One more (+1) or one fewer (-1) agent on a scene node; redraws the scene when the node's state changes.
-    fn mark(&self, node: &str, delta: i32, ok: bool) {
+    pub(crate) fn mark(&self, node: &str, delta: i32, ok: bool) {
         let n = {
             let mut busy = self.busy.lock().unwrap();
             let n = busy.entry(node.into()).or_default();
@@ -275,11 +358,27 @@ impl Mind {
             if ev.kind == "you.touched" && pending.iter().any(|p| p.kind == "you.touched" || p.kind == "you.said") {
                 continue;
             }
-            // If another `you.said` is already queued right behind this one, keep the freshest user utterance
-            // (all earlier ones are already in `<recent>`).
+            // Coalesce consecutive queued `you.said` fragments into one combined utterance so rapid
+            // mid-thought follow-ups ("visualization of how?" + "Yang Mills") are answered together
+            // instead of firing stale back-to-back turns.
             if ev.kind == "you.said" {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(t) = ev.body["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(t.to_string());
+                }
                 while let Some(pos) = pending.iter().position(|p| p.kind == "you.said") {
-                    ev = pending.remove(pos);
+                    let next = pending.remove(pos);
+                    if let Some(t) = next.body["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if parts.last().map(String::as_str) != Some(t) {
+                            parts.push(t.to_string());
+                        }
+                    }
+                    ev = next;
+                }
+                if parts.len() > 1 {
+                    if let Some(obj) = ev.body.as_object_mut() {
+                        obj.insert("text".into(), json!(parts.join(" ")));
+                    }
                 }
             }
             self.handle(&ev).await;
@@ -288,7 +387,7 @@ impl Mind {
 
     fn read(&self, name: &str) -> String { std::fs::read_to_string(self.k.data.join(name)).unwrap_or_default() }
 
-    /// [rules, you.md] are stable (cacheable prefix); [now.md, sessions, recent, scene, memory, event, related files] change.
+    /// [rules, you.md, taste.md] are stable (cacheable prefix); [now.md, sessions, recent, scene, memory, event, related files] change.
     pub fn context(&self, ev: &Event) -> Vec<Part> {
         let recent: Vec<String> = self.k.events().iter().rev()
             .filter(|e| {
@@ -302,10 +401,23 @@ impl Mind {
         let mut parts = vec![
             Part::stable("rules", RULES),
             Part::stable("you", self.read("you.md")),
-            Part::live("now", self.read("now.md")),
         ];
+        let taste = self.read("taste.md");
+        if !taste.trim().is_empty() {
+            parts.push(Part::stable("taste", taste));
+        }
+        parts.push(Part::live("now", self.read("now.md")));
         if let Some(sess) = memory::sessions_snapshot(&self.k.data) {
             parts.push(Part::live("sessions", sess));
+        }
+        if let Some(ws) = bridge::workspace_snapshot_text(&self.k.data) {
+            parts.push(Part::live("workspace", ws));
+        }
+        if let Some(l0) = forage::l0_prompt_block(&self.k.data) {
+            parts.push(Part::live("l0_cache", l0));
+        }
+        if let Some(del) = ams::delegation_prompt_block(&self.k.data) {
+            parts.push(Part::live("delegation", del));
         }
         if !recent.is_empty() { parts.push(Part::live("recent", recent.join("\n"))); }
         let scene = self.scene();
@@ -315,6 +427,9 @@ impl Mind {
         if let Some(q) = query {
             if let Some(mem) = memory::recall(&self.k.data, q) {
                 parts.push(Part::live("memory", mem));
+            }
+            if let Some(scent) = forage::event_scent_for(&self.k.data, q) {
+                parts.push(Part::live("event_scent", scent));
             }
         }
         parts.push(Part::live("event", serde_json::to_string(ev).unwrap_or_default()));
@@ -399,7 +514,19 @@ impl Mind {
                 for err in dropped {
                     let _ = self.k.emit(self.k.event("mind", "mind.failed", json!({"agent": "mind", "error": err})));
                 }
-                for a in acts { self.act_on(a, "mind", Some(ev)); }
+                for a in acts {
+                    if let Action::Scene(s) = a {
+                        if s.things.is_empty() && !self.scene().things.is_empty() && !wants_clear_canvas(ev) {
+                            if let Some(cap) = s.caption.filter(|c| !c.trim().is_empty()) {
+                                let _ = self.patch_scene(ScenePatch { caption: Some(cap), ..Default::default() });
+                            }
+                            continue;
+                        }
+                        self.act_on(Action::Scene(s), "mind", Some(ev));
+                    } else {
+                        self.act_on(a, "mind", Some(ev));
+                    }
+                }
             }
             Err(e) => self.failed("mind", &e),
         }
@@ -420,6 +547,23 @@ impl Mind {
             Action::Spawn { brief, model, node } => { self.spawn_on(&brief, model.as_deref(), from, node.as_deref()); Ok(()) }
             Action::Cancel(target) => { self.cancel_workers(target.as_deref()); Ok(()) }
             Action::Hand(h) => hand::run(self, h, None),
+            Action::Ams { goal, node, explorers, mode, judge_model } => {
+                ams::start_run(self.clone(), goal, node, explorers, mode, judge_model);
+                Ok(())
+            }
+            Action::Remember { key, value, source, ttl_hours } => {
+                forage::l0_set(&k.data, &key, &value, &source, ttl_hours).map(|_| ())
+            }
+            Action::Forget { key, reason } => {
+                forage::l0_invalidate(&k.data, &key, &reason).map(|_| ())
+            }
+            Action::Delegate { id, rule, scope, auto } => {
+                ams::upsert_delegation(&k.data, id.as_deref(), &rule, &scope, auto).map(|_| ())
+            }
+            Action::Exec { machine, project_id, project_name, cwd, engine, brief } => {
+                jobs::create_job(&k.data, &machine, &project_id, &project_name, &cwd, &engine, &brief)
+                    .and_then(|j| k.emit(k.event("mind", "job.queued", serde_json::to_value(&j).unwrap_or_default())))
+            }
             Action::Now(text) => {
                 let tmp = k.data.join("now.md.tmp");
                 std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, k.data.join("now.md"))).map_err(Into::into)
@@ -511,7 +655,27 @@ impl Mind {
             };
             me.workers.lock().unwrap().remove(&id);
             k.set_state(&id, if result.is_ok() { AgentState::Done } else { AgentState::Failed });
-            if let Some(n) = &node2 { me.mark(n, -1, result.is_ok()); }
+            if let Some(n) = &node2 {
+                me.mark(n, -1, result.is_ok());
+                let strike_count = {
+                    let mut st = me.strikes.lock().unwrap();
+                    if result.is_ok() {
+                        st.remove(n);
+                        0
+                    } else {
+                        let c = st.entry(n.clone()).or_default();
+                        *c += 1;
+                        *c
+                    }
+                };
+                if strike_count >= 2 {
+                    let _ = k.emit(k.event(
+                        "ams",
+                        "ams.rescope",
+                        json!({"node": n, "strikes": strike_count, "agent": id, "message": "Two consecutive failures: re-scope task before retrying."}),
+                    ));
+                }
+            }
             let _ = k.emit(k.event(&format!("agent.{id}"), "agent.done", body));
         });
         self.workers.lock().unwrap().insert(id.clone(), (node.map(String::from), jh.abort_handle()));

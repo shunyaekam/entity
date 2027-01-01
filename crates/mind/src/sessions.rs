@@ -20,29 +20,49 @@
 use entity_engines::{finish, Engine, EngineError, Part, Task};
 use entity_kernel::Transcript;
 use entity_proto::{Event, LineType, Session, SessionStatus, TranscriptLine};
-use entity_sessions::{index, pack, search, Index, Roots};
+use entity_sessions::{index, pack, project_name, FtsIndex, Index, Roots};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const USAGE: &str = "usage: entity sessions [list] [--all] [--engine e] [--status s] [--on local,host] [--json] [-n N]\n       entity sessions search <words…> | show <id> [<id>…] | tail <id> [--on host]\n       entity sessions continue <id> --engine codex[,agy,claude…] [--text \"…\"] [--cwd dir] [--native] [--dry]";
+pub const USAGE: &str = "usage: entity sessions [list] [--all] [--engine e] [--project p] [--status s] [--on local,host] [--json] [-n N]\n       entity sessions search <words…> [--project p] [--engine e] [--all] [-n N] [--on host] [--json]\n       entity sessions show <id> [<id>…] [-n N] [--json] | pack <id> [--budget N] | tail <id> | index\n       entity sessions continue <id> --engine codex[,agy,claude…] [--text \"…\"] [--cwd dir] [--native] [--dry]";
 
 /// The remote `entity` binary `--on host` runs (ENTITY_REMOTE_BIN, default where deploy puts it).
 fn remote_bin() -> String { std::env::var("ENTITY_REMOTE_BIN").unwrap_or_else(|_| "~/entity-dev/bin/entity".into()) }
 
-/// Refresh this node's index (incremental) and return every session in it.
+/// Local home plus any mirrored node homes (`ENTITY_EXTRA_HOMES=node=/path,...` or `<data>/in/mac-home`).
+pub fn homes_for(data: &Path, node: &str) -> Vec<(String, PathBuf)> {
+    let mut out = vec![(node.to_string(), Roots::home().home)];
+    if let Ok(raw) = std::env::var("ENTITY_EXTRA_HOMES") {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((n, p)) = part.split_once('=') {
+                let pb = PathBuf::from(p.trim());
+                if pb.is_dir() && !out.iter().any(|(_, x)| x == &pb) {
+                    out.push((n.trim().to_string(), pb));
+                }
+            }
+        }
+    }
+    let mac_home = data.join("in/mac-home");
+    if mac_home.is_dir() && !out.iter().any(|(_, x)| x == &mac_home) {
+        out.push(("book".into(), mac_home));
+    }
+    out
+}
+
+/// Refresh this node's index (incremental, across local + mirrored homes) and return every session in it.
 pub fn local(data: &Path, node: &str) -> anyhow::Result<Vec<Session>> {
     let path = Index::path(data);
     let mut ix = Index::load(&path);
-    ix.refresh(&Roots::home(), node, entity_proto::now());
+    ix.refresh_homes(&homes_for(data, node), entity_proto::now());
     if let Err(e) = ix.save(&path) { eprintln!("sessions: index not saved: {e}"); }
     Ok(ix.sessions())
 }
 
-fn find(data: &Path, node: &str, q: &str) -> anyhow::Result<Session> {
+pub fn find(data: &Path, node: &str, q: &str) -> anyhow::Result<Session> {
     let path = Index::path(data);
     let mut ix = Index::load(&path);
-    ix.refresh(&Roots::home(), node, entity_proto::now());
+    ix.refresh_homes(&homes_for(data, node), entity_proto::now());
     let _ = ix.save(&path);
     ix.find(q)
 }
@@ -76,16 +96,41 @@ pub async fn main(data: &Path, node: &str, mut args: Vec<String>) -> anyhow::Res
     match cmd.as_str() {
         "list" | "ls" => list(data, node, on.as_deref().unwrap_or("local"), args, json_out),
         "search" | "find" => {
-            let n = take(&mut args, "-n").and_then(|s| s.parse().ok()).unwrap_or(30);
+            let n = take(&mut args, "-n").and_then(|s| s.parse().ok()).unwrap_or(25);
+            let project = take(&mut args, "--project");
+            let engine = take(&mut args, "--engine");
+            let all_flag = take_bool(&mut args, "--all");
             let q = args.join(" ");
             anyhow::ensure!(!q.trim().is_empty(), USAGE);
             let all = local(data, node)?;
-            let hits = search::search(&all, &q, n);
+            let mut fts = FtsIndex::open(&FtsIndex::path(data))?;
+            let _ = fts.sync(&all);
+            let hits = fts.search(&q, project.as_deref(), engine.as_deref(), all_flag, n)?;
             if json_out { println!("{}", serde_json::to_string(&hits)?); return Ok(()); }
             for h in &hits {
-                println!("{} {:<7} {:<10} {}  {}", glyph(h.session.status), h.session.engine, short_id(&h.session.id), h.step.time.with_timezone(&chrono::Local).format("%m-%d %H:%M"), h.snippet);
+                let sid = h.session_key.split_once(':').map(|(_, rest)| rest).unwrap_or(&h.session_key);
+                println!("{:<11} {:<8} {:<22} {:<10}  {}", h.engine, clipc(&h.node, 8), clipc(&h.project, 22), short_id(sid), clipc(&h.snippet, 120));
             }
             eprintln!("{} hits", hits.len());
+            Ok(())
+        }
+        "index" => {
+            let all = local(data, node)?;
+            let mut fts = FtsIndex::open(&FtsIndex::path(data))?;
+            let reindexed = fts.sync(&all)?;
+            if json_out {
+                println!("{}", json!({"sessions": all.len(), "reindexed": reindexed}));
+            } else {
+                eprintln!("indexed {} sessions ({reindexed} updated) | {}", all.len(), counts(&all));
+            }
+            Ok(())
+        }
+        "pack" => {
+            let budget = take(&mut args, "--budget").and_then(|s| s.parse().ok()).unwrap_or(pack::DEFAULT_BUDGET);
+            anyhow::ensure!(!args.is_empty(), USAGE);
+            let s = find(data, node, &args[0])?;
+            let (full, lines) = index::transcript(&s)?;
+            println!("{}", pack::pack(&full, &lines, budget));
             Ok(())
         }
         "show" | "cat" => {
@@ -140,6 +185,7 @@ pub async fn main(data: &Path, node: &str, mut args: Vec<String>) -> anyhow::Res
 fn list(data: &Path, node: &str, on: &str, mut args: Vec<String>, json_out: bool) -> anyhow::Result<()> {
     let all_flag = take_bool(&mut args, "--all");
     let engine = take(&mut args, "--engine");
+    let project = take(&mut args, "--project");
     let status = take(&mut args, "--status");
     let n = take(&mut args, "-n").and_then(|s| s.parse().ok()).unwrap_or(if all_flag { usize::MAX } else { 30 });
     let mut sessions = vec![];
@@ -151,15 +197,20 @@ fn list(data: &Path, node: &str, on: &str, mut args: Vec<String>, json_out: bool
         }
     }
     sessions.sort_by(|a, b| b.last.cmp(&a.last));
-    if json_out {
-        println!("{}", serde_json::to_string(&sessions)?);
-        return Ok(());
-    }
     let shown: Vec<&Session> = sessions.iter()
         .filter(|s| all_flag || (s.parent.is_none() && !s.headless()))
         .filter(|s| engine.as_deref().is_none_or(|e| s.engine == e))
+        .filter(|s| project.as_deref().is_none_or(|p| {
+            let pl = p.to_lowercase();
+            project_name(s.cwd.as_deref(), &s.engine).to_lowercase().contains(&pl)
+                || s.cwd.as_deref().unwrap_or("").to_lowercase().contains(&pl)
+        }))
         .filter(|s| status.as_deref().is_none_or(|st| format!("{:?}", s.status).eq_ignore_ascii_case(st)))
         .take(n).collect();
+    if json_out {
+        println!("{}", serde_json::to_string(&shown)?);
+        return Ok(());
+    }
     let now = entity_proto::now();
     for s in &shown {
         println!("{} {:<11} {:<9} {:>4}  {:<28} {}  {}",

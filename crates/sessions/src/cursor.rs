@@ -22,6 +22,21 @@ pub fn ro(path: &Path) -> anyhow::Result<Connection> {
     Ok(Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)?)
 }
 
+/// Open an SQLite file read-only while still seeing live WAL changes; falls back to `immutable=1`
+/// if the directory is read-only or shm cannot be mapped.
+pub fn ro_live(path: &Path) -> anyhow::Result<Connection> {
+    let escaped = path.display().to_string().replace('?', "%3f").replace('#', "%23");
+    let uri = format!("file:{escaped}?mode=ro");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match Connection::open_with_flags(&uri, flags) {
+        Ok(c) => {
+            let _ = c.busy_timeout(std::time::Duration::from_millis(500));
+            Ok(c)
+        }
+        Err(_) => ro(path),
+    }
+}
+
 fn rows(c: &Connection, lo: &str, hi: &str) -> anyhow::Result<Vec<(String, Value)>> {
     let mut q = c.prepare("select key, cast(value as text) from cursorDiskKV where key >= ?1 and key < ?2")?;
     let it = q.query_map([lo, hi], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;

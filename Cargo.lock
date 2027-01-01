@@ -238,6 +238,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
  "form_urlencoded",
  "futures-util",
@@ -256,8 +257,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
+ "sha1",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -1027,6 +1030,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "blake3",
  "chrono",
  "entity-engines",
  "entity-kernel",
@@ -1034,6 +1038,7 @@ dependencies = [
  "entity-sessions",
  "entity-store",
  "futures-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -1116,6 +1121,7 @@ dependencies = [
  "notify",
  "rayon",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "walkdir",

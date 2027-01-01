@@ -7,10 +7,10 @@
 //!   whose `node` is this node (or names a session found here) runs the handoff here:
 //!   `{"session": "<id or engine:id>", "engine": "codex,agy", "text": "…", "node": "backdesk"}`.
 //!   Steering a session = continue it on its own engine.
-use crate::sessions::{handoff, Handoff};
+use crate::sessions::{handoff, homes_for, Handoff};
 use entity_kernel::Kernel;
 use entity_proto::{Event, SessionStatus};
-use entity_sessions::{index, Index, Roots};
+use entity_sessions::{index, FtsIndex, Index};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,10 +35,14 @@ pub async fn run(k: Arc<Kernel>, every: Duration) {
     tokio::spawn(drive(k.clone(), rx));
     loop {
         let node = k.node.clone();
+        let data = k.data.clone();
         let p = path.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let changed = ix.refresh(&Roots::home(), &node, entity_proto::now());
+            let changed = ix.refresh_homes(&homes_for(&data, &node), entity_proto::now());
             let _ = ix.save(&p);
+            if let Ok(mut fts) = FtsIndex::open(&FtsIndex::path(&data)) {
+                let _ = fts.sync(&ix.sessions());
+            }
             (ix, changed)
         }).await;
         let Ok((back, changed)) = res else { eprintln!("entity: sessions refresh panicked"); return };

@@ -152,18 +152,54 @@ pub fn analyze(node: &str, path: &Path, meta: &Metadata, quick: bool) -> Result<
     File::open(path)?.take(want).read_to_end(&mut head)?;
     let kind = detect::kind(path, &head);
     let source = detect::source(p);
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut orientation: Option<u32> = None;
+    let mut duration_ms: Option<u64> = None;
+    let mut lat: Option<f64> = None;
+    let mut lng: Option<f64> = None;
+    let mut camera_name: Option<String> = None;
     let (time, camera) = match kind {
         // HEIF keeps EXIF wherever it likes, so it is found by seeking, not from the head
-        "photo" if quick && !detect::is_isobmff(&head) => detect::exif_from(&mut Cursor::new(&head)),
-        "photo" => detect::exif(path),
+        "photo" if quick && !detect::is_isobmff(&head) => {
+            let ex = detect::exif_meta_from(&mut Cursor::new(&head));
+            width = ex.width;
+            height = ex.height;
+            orientation = ex.orientation;
+            lat = ex.lat;
+            lng = ex.lng;
+            let has_cam = ex.camera.is_some();
+            camera_name = ex.camera;
+            (ex.time, has_cam)
+        }
+        "photo" => {
+            let ex = detect::exif_meta(path);
+            width = ex.width;
+            height = ex.height;
+            orientation = ex.orientation;
+            lat = ex.lat;
+            lng = ex.lng;
+            let has_cam = ex.camera.is_some();
+            camera_name = ex.camera;
+            (ex.time, has_cam)
+        }
         // a container creation date is usually written by the recording device
-        "video" => detect::video_time(path).map_or((None, false), |t| (Some(t), true)),
+        "video" => {
+            let (t, dur) = detect::video_meta(path);
+            duration_ms = dur;
+            (t, t.is_some())
+        }
         _ => (None, false),
     };
     let time = match kind {
         "photo" | "video" => time.or_else(|| detect::path_time(path)),
         _ => time,
     };
+    let mut text = detect::text(path, kind, if quick { QUICK_NOTE } else { FULL_NOTE });
+    if text.is_none() && !quick && kind == "doc" && size <= (40 << 20) {
+        text = detect::pdf_text(path, 16 << 10);
+    }
+    let excerpt = detect::make_excerpt(text.as_deref(), 240);
     Ok(Record {
         node: node.into(),
         path: p.into(),
@@ -175,7 +211,15 @@ pub fn analyze(node: &str, path: &Path, meta: &Metadata, quick: bool) -> Result<
         time: time.map(|t| t.timestamp()),
         source: source.into(),
         made: detect::made(kind, source, camera),
-        text: detect::text(path, kind, if quick { QUICK_NOTE } else { FULL_NOTE }),
+        text,
+        width,
+        height,
+        orientation,
+        duration_ms,
+        lat,
+        lng,
+        camera: camera_name,
+        excerpt,
     })
 }
 

@@ -24,25 +24,46 @@ pub mod claude;
 pub mod codex;
 pub mod cursor;
 pub mod follow;
+pub mod fts;
 pub mod gemini;
+pub mod hermes;
 pub mod index;
 pub mod pack;
 pub mod search;
+pub mod t3;
 
+pub use fts::{project_name, FtsHit, FtsIndex};
 pub use index::Index;
 
 /// The engines whose stores are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Kind { Claude, Codex, Gemini, Antigravity, Cursor }
+pub enum Kind { Claude, Codex, Gemini, Antigravity, Cursor, Hermes, T3 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Claude, Kind::Codex, Kind::Gemini, Kind::Antigravity, Kind::Cursor];
+    pub const ALL: [Kind; 7] = [Kind::Claude, Kind::Codex, Kind::Gemini, Kind::Antigravity, Kind::Cursor, Kind::Hermes, Kind::T3];
     pub fn name(self) -> &'static str {
-        match self { Kind::Claude => "claude", Kind::Codex => "codex", Kind::Gemini => "gemini", Kind::Antigravity => "antigravity", Kind::Cursor => "cursor" }
+        match self {
+            Kind::Claude => "claude",
+            Kind::Codex => "codex",
+            Kind::Gemini => "gemini",
+            Kind::Antigravity => "antigravity",
+            Kind::Cursor => "cursor",
+            Kind::Hermes => "hermes",
+            Kind::T3 => "t3",
+        }
     }
     pub fn parse(s: &str) -> Option<Kind> {
-        Some(match s { "claude" => Kind::Claude, "codex" => Kind::Codex, "gemini" => Kind::Gemini, "antigravity" | "agy" => Kind::Antigravity, "cursor" => Kind::Cursor, _ => return None })
+        Some(match s {
+            "claude" => Kind::Claude,
+            "codex" => Kind::Codex,
+            "gemini" => Kind::Gemini,
+            "antigravity" | "agy" => Kind::Antigravity,
+            "cursor" => Kind::Cursor,
+            "hermes" => Kind::Hermes,
+            "t3" | "t3code" => Kind::T3,
+            _ => return None,
+        })
     }
     /// Line-based stores are read incrementally; the rest are re-read whole when they change.
     pub fn incremental(self) -> bool { matches!(self, Kind::Claude | Kind::Codex) }
@@ -71,10 +92,36 @@ impl Roots {
             let parent_is_chats = p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "chats");
             if parent_is_chats && name(&p).starts_with("session-") && matches!(ext(&p), "json" | "jsonl") { out.push((Kind::Gemini, p)); }
         }
-        for p in walk(&h.join(".gemini/antigravity-cli/conversations"), 1) {
-            if ext(&p) == "db" { out.push((Kind::Antigravity, p)); }
+        let mut seen_agy: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for dir in [".gemini/antigravity/conversations", ".gemini/antigravity-cli/conversations"] {
+            for p in walk(&h.join(dir), 1) {
+                if ext(&p) == "db" {
+                    let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+                    if seen_agy.insert(id) { out.push((Kind::Antigravity, p)); }
+                }
+            }
+        }
+        for dir in [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"] {
+            let brain = h.join(dir);
+            if let Ok(rd) = std::fs::read_dir(&brain) {
+                let mut entries: Vec<_> = rd.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for e in entries {
+                    let id = e.file_name().to_string_lossy().to_string();
+                    if seen_agy.contains(&id) { continue; }
+                    let logs = e.path().join(".system_generated/logs");
+                    let full = logs.join("transcript_full.jsonl");
+                    let compact = logs.join("transcript.jsonl");
+                    let chosen = if full.is_file() { Some(full) } else if compact.is_file() { Some(compact) } else { None };
+                    if let Some(tf) = chosen {
+                        if seen_agy.insert(id) { out.push((Kind::Antigravity, tf)); }
+                    }
+                }
+            }
         }
         for db in cursor::dbs(h) { out.push((Kind::Cursor, db)); }
+        for db in hermes::dbs(h) { out.push((Kind::Hermes, db)); }
+        for db in t3::dbs(h) { out.push((Kind::T3, db)); }
         out
     }
 }
@@ -112,7 +159,19 @@ pub fn reader(kind: Kind, mark: &str) -> Box<dyn Reader> {
 pub fn blank(kind: Kind, node: &str, path: &Path) -> Session {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
     // Codex: rollout-<ts>-<uuid>; the uuid is the last 36 chars.
-    let id = if kind == Kind::Codex && stem.len() >= 36 { stem[stem.len() - 36..].to_string() } else { stem.to_string() };
+    let id = if kind == Kind::Codex && stem.len() >= 36 {
+        stem[stem.len() - 36..].to_string()
+    } else if kind == Kind::Antigravity && ext(path) == "jsonl" {
+        // .../brain/<id>/.system_generated/logs/transcript*.jsonl -> extract <id>
+        path.ancestors()
+            .find(|a| a.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "brain"))
+            .and_then(|a| a.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or(stem)
+            .to_string()
+    } else {
+        stem.to_string()
+    };
     Session { id, engine: kind.name().into(), node: node.into(), path: path.display().to_string(), ..Default::default() }
 }
 
@@ -128,8 +187,10 @@ pub fn read(kind: Kind, node: &str, path: &Path) -> anyhow::Result<(Session, Vec
             Ok((s, lines))
         }
         Kind::Gemini => gemini::read(&mut s, path).map(|l| (s, l)),
-        Kind::Antigravity => { agy::read(&mut s, path)?; Ok((s, vec![])) }
+        Kind::Antigravity => agy::read(&mut s, path).map(|l| (s, l)),
         Kind::Cursor => anyhow::bail!("a cursor database holds many sessions; use cursor::sessions / cursor::transcript"),
+        Kind::Hermes => anyhow::bail!("a hermes database holds many sessions; use hermes::sessions / hermes::transcript"),
+        Kind::T3 => anyhow::bail!("a t3 database holds many sessions; use t3::sessions / t3::transcript"),
     }
 }
 

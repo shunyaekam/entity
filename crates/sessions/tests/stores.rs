@@ -226,3 +226,107 @@ fn cursor_and_antigravity_databases() {
     assert_eq!(agy.cwd.as_deref(), Some("/tmp/demo"));
     assert_eq!(agy.steps, 3);
 }
+
+#[test]
+fn antigravity_full_transcript_hermes_t3_and_fts5() {
+    let (_d, r) = home();
+
+    // 1. Antigravity main app with conversation_summaries.db + brain transcript_full.jsonl + subagent
+    let agy_root = r.home.join(".gemini/antigravity");
+    std::fs::create_dir_all(agy_root.join("conversations")).unwrap();
+    let sdb = rusqlite::Connection::open(agy_root.join("conversation_summaries.db")).unwrap();
+    sdb.execute_batch(
+        "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris text, step_count integer, last_modified_time text, parent_conversation_id text);
+         INSERT INTO conversation_summaries VALUES ('aaaa1111-1111-4111-8111-111111111111', 'Review Code X Project Findings', '[\"file:///Users/me/Documents/Redshift%20Curvature%20Theory\"]', 10, '2026-12-08 00:30:00+00:00', '');
+         INSERT INTO conversation_summaries VALUES ('bbbb2222-2222-4222-8222-222222222222', '', '[\"file:///Users/me/Documents/Redshift%20Curvature%20Theory\"]', 4, '2026-12-07 03:00:00+00:00', 'aaaa1111-1111-4111-8111-111111111111');",
+    ).unwrap();
+    drop(sdb);
+    std::fs::write(agy_root.join("conversations/aaaa1111-1111-4111-8111-111111111111.db"), b"").unwrap();
+    std::fs::write(agy_root.join("conversations/bbbb2222-2222-4222-8222-222222222222.db"), b"").unwrap();
+    let logs = agy_root.join("brain/aaaa1111-1111-4111-8111-111111111111/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript_full.jsonl"),
+        concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-08T00:00:00Z","content":"<USER_REQUEST>\nCheck the Kretschmann redshift gate\n</USER_REQUEST>"}"#, "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-08T00:01:00Z","model":"gemini-4-neon","input_tokens":50,"output_tokens":20,"content":"Verified the Kretschmann scalar gate in Vaidya spacetime."}"#, "\n"
+        ),
+    ).unwrap();
+
+    // 2. Hermes state.db
+    std::fs::create_dir_all(r.home.join(".hermes")).unwrap();
+    let hdb = rusqlite::Connection::open(r.home.join(".hermes/state.db")).unwrap();
+    hdb.execute_batch(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, model TEXT, parent_session_id TEXT, started_at REAL, ended_at REAL, last_activity_at REAL, message_count INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER, cwd TEXT, title TEXT, hidden INTEGER DEFAULT 0);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL);
+         INSERT INTO sessions VALUES ('h1', 'webui', 'claude-sonnet', NULL, 1791700000.0, NULL, 1791700100.0, 2, 100, 40, 0, 0, 0, '/home/user01/workspace', 'Shopify MCP setup', 0);
+         INSERT INTO sessions VALUES ('h_cron', 'cron', 'claude-sonnet', NULL, 1791700000.0, NULL, 1791700050.0, 1, 10, 5, 0, 0, 0, NULL, 'nightly tick', 0);
+         INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h1', 'user', 'Hey set Shopify MCP on backdesk', 1791700000.0);
+         INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h1', 'assistant', 'Configured Shopify MCP cleanly.', 1791700060.0);
+         INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h_cron', 'assistant', 'cron ok', 1791700050.0);",
+    ).unwrap();
+    drop(hdb);
+
+    // 3. T3 Code statev2.sqlite (1 native thread + 1 untouched import skipped)
+    std::fs::create_dir_all(r.home.join(".t3/userdata")).unwrap();
+    let tdb = rusqlite::Connection::open(r.home.join(".t3/userdata/statev2.sqlite")).unwrap();
+    tdb.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT);
+         CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT);
+         CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT, search_text TEXT);
+         INSERT INTO projection_projects VALUES ('p1', 'Entity', '/Users/me/Documents/entity');
+         INSERT INTO orchestration_v2_projection_threads VALUES ('t3-native-1', 'p1', 'Unified OS chat', 'antigravity', '2026-12-12T20:00:00Z', '2026-12-12T20:05:00Z', NULL, NULL);
+         INSERT INTO orchestration_v2_projection_threads VALUES ('import:codex:old', 'p1', 'Old import', 'codex', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL);
+         INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't3-native-1');
+         INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 't3-native-1', 'user', '2026-12-12T20:00:00Z', '{\"text\":\"Build bitter-lesson recall\"}', NULL);
+         INSERT INTO orchestration_v2_projection_messages VALUES ('m2', 't3-native-1', 'assistant', '2026-12-12T20:01:00Z', '{\"text\":\"Shipping FTS5 recall now.\"}', NULL);
+         INSERT INTO orchestration_v2_projection_messages VALUES ('m3', 'import:codex:old', 'user', '2026-12-01T00:00:00Z', '{\"text\":\"skip me\"}', NULL);",
+    ).unwrap();
+    drop(tdb);
+
+    let mut ix = Index::default();
+    ix.refresh(&r, "mac", at("2026-12-12T20:10:00Z"));
+
+    let agy = ix.find("antigravity:aaaa1111").unwrap();
+    assert_eq!(agy.title.as_deref(), Some("Review Code X Project Findings"));
+    assert_eq!(agy.cwd.as_deref(), Some("/Users/me/Documents/Redshift Curvature Theory"));
+    assert!(agy.parent.is_none());
+    let (_, alines) = index::transcript(&agy).unwrap();
+    assert_eq!(alines.len(), 2);
+    assert_eq!(alines[0].content, "Check the Kretschmann redshift gate");
+
+    let sub = ix.find("antigravity:bbbb2222").unwrap();
+    assert_eq!(sub.parent.as_deref(), Some("aaaa1111-1111-4111-8111-111111111111"));
+
+    let h = ix.find("hermes:h1").unwrap();
+    assert_eq!(h.title.as_deref(), Some("Shopify MCP setup"));
+    assert!(!h.headless());
+    let (_, hlines) = index::transcript(&h).unwrap();
+    assert_eq!(hlines.len(), 2);
+    assert!(ix.find("hermes:h_cron").unwrap().headless());
+
+    let t3s = ix.find("t3:t3-native-1").unwrap();
+    assert_eq!(t3s.cwd.as_deref(), Some("/Users/me/Documents/entity"));
+    assert!(ix.find("t3:import:codex:old").is_err(), "untouched import shell skipped");
+    let (_, tlines) = index::transcript(&t3s).unwrap();
+    assert_eq!(tlines.len(), 2);
+
+    // 4. FTS5 search across all engines
+    let mut fts = entity_sessions::FtsIndex::open(&r.home.join(".entity/sessions/search.sqlite")).unwrap();
+    let indexed = fts.sync(&ix.sessions()).unwrap();
+    assert!(indexed >= 8);
+    assert_eq!(fts.sync(&ix.sessions()).unwrap(), 0, "incremental no-op on second sync");
+
+    let hits = fts.search("Kretschmann", Some("Redshift"), Some("antigravity"), false, 10).unwrap();
+    assert_eq!(hits.len(), 2, "both user and assistant steps match Kretschmann");
+    assert_eq!(hits[0].project, "Redshift Curvature Theory");
+
+    let h_hits = fts.search("Shopify", None, Some("hermes"), false, 10).unwrap();
+    assert!(!h_hits.is_empty());
+    assert_eq!(h_hits[0].session_key, "hermes:h1");
+
+    let t_hits = fts.search("FTS5 recall", Some("Entity"), Some("t3"), false, 10).unwrap();
+    assert_eq!(t_hits.len(), 1);
+    assert_eq!(t_hits[0].session_key, "t3:t3-native-1");
+}

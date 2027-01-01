@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark"><title>entity · desk</title><style>
+:root{--bg:#17171b;--obsidian:#18191e;--basalt:#22232a;--branch:#45454d;--line:rgba(255,255,255,.09);--line-hi:rgba(255,255,255,.2);--ink:#f5f2ef;--muted:#aaa7a8;--dim:#77757a;--sapphire:#9ab4cb;--ice:#bdcede;--amber:#d9b080;--emerald:#a9c9b4;--vermilion:#df9295;--mono:ui-monospace,monospace;--font:-apple-system,BlinkMacSystemFont,"SF Pro Display",Inter,system-ui,sans-serif}*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#211d22;color:var(--ink);font-family:var(--font);-webkit-font-smoothing:antialiased}button,input,textarea{font:inherit;color:inherit}button{cursor:pointer}button:focus-visible,a:focus-visible{outline:2px solid #dfc6b8;outline-offset:3px}a{color:inherit}input,textarea{min-width:0} .glass-pill,.chip{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:7px 13px;border:1px solid var(--line);border-radius:999px;background:rgba(255,255,255,.06);color:var(--ink);font-size:12px;text-decoration:none}.glass-pill:hover,.chip:hover,.chip.on{background:rgba(255,255,255,.14)}.glass-pill.pri{background:#eee9e4;color:#242126}.tag{font:11px var(--mono);color:var(--muted);background:rgba(255,255,255,.06);border-radius:6px;padding:4px 6px}.side-h{font:10px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
+#viewport{position:fixed;inset:0;overflow:hidden;touch-action:none;cursor:grab;background:radial-gradient(ellipse at 48% 15%,rgba(92,54,77,.34),transparent 42%),radial-gradient(ellipse at 87% 30%,rgba(42,65,78,.28),transparent 38%),radial-gradient(ellipse at 26% 85%,rgba(92,55,62,.31),transparent 46%),#211f22}#viewport.panning{cursor:grabbing}#world{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}.tile{position:absolute;overflow:hidden;border:1px solid rgba(255,255,255,.08);border-radius:24px;background:#242329;box-shadow:0 18px 45px rgba(0,0,0,.18);cursor:grab;touch-action:none;will-change:transform;transition:box-shadow .25s,filter .25s;user-select:none}.tile.dragging{cursor:grabbing;box-shadow:0 35px 80px rgba(0,0,0,.55);z-index:10}.tile:focus-visible{outline:2px solid #e4ccc0;outline-offset:4px}.tile img.cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.photo{background:radial-gradient(ellipse at 30% 12%,#8d7771,transparent 54%),linear-gradient(145deg,#3b4247,#28212b 55%,#141a1b)}.scrim{position:absolute;inset:0;background:linear-gradient(to top,rgba(8,9,12,.95) 0%,rgba(8,9,12,.76) 44%,rgba(8,9,12,.08) 76%,transparent 100%)}.tile img.cover.inset-banner{inset:14px 14px auto;width:calc(100% - 28px);height:58%;object-fit:contain;background:#17181c;border:1px solid rgba(255,255,255,.08);border-radius:14px}.tile-content{position:absolute;bottom:0;left:0;right:0;padding:22px}.tile-title{font-size:15.5px;line-height:1.3;font-weight:550;letter-spacing:-.02em;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.tile-pill,.photo-badge{display:inline-flex;margin-top:12px;max-width:100%;padding:5px 10px;border:1px solid rgba(255,255,255,.12);border-radius:999px;background:rgba(255,255,255,.14);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-decoration:none}.source{font-size:12px;color:#ddd8d5;margin-top:14px}.editorial{background:rgba(26,28,34,.82);backdrop-filter:blur(28px);-webkit-backdrop-filter:blur(28px);padding:21px}.ed-head{display:flex;gap:13px;align-items:center}.badge{height:40px;width:40px;flex:none;border-radius:11px;display:grid;place-items:center;background:linear-gradient(145deg,#b66e69,#665878);font-size:19px}.ed-preview{font-size:14px;line-height:1.5;color:rgba(238,241,246,.70);font-weight:400;margin-top:14px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.ed-preview strong{color:#F4F6FA;font-weight:600}.paper{background:linear-gradient(150deg,#f2f1ed,#c5c4c0 52%,#575557)}.paper-mark{position:absolute;inset:0 0 30%;display:flex;align-items:center;justify-content:center;color:#858079;font:700 70px Georgia,serif;letter-spacing:-.07em}.paper-mark em{color:#a63943;font-style:normal}.dream{background:#060709;display:grid;place-items:center}.dream .tile-title{position:relative;text-align:center;font-size:17px}.stars{position:absolute;inset:0;background-image:radial-gradient(circle at 25% 22%,#555 0 2px,transparent 3px),radial-gradient(circle at 68% 14%,#555 0 2px,transparent 3px),radial-gradient(circle at 83% 35%,#555 0 2px,transparent 3px),radial-gradient(circle at 45% 82%,#555 0 2px,transparent 3px),radial-gradient(circle at 76% 77%,#555 0 2px,transparent 3px);opacity:.4;animation:twinkle 5s ease-in-out infinite alternate}@keyframes twinkle{to{opacity:.18}}
+.orb{position:fixed;z-index:25;bottom:18px;width:36px;height:36px;border:1px solid rgba(255,255,255,.12);border-radius:50%;display:grid;place-items:center;color:#c2bec0;background:rgba(36,36,40,.65);backdrop-filter:blur(22px)}#contextBtn{left:18px}#settingsBtn{right:18px}#dock{position:fixed;z-index:28;bottom:18px;left:50%;transform:translateX(-50%);width:min(480px,calc(100% - 130px));text-align:center}#whisper{border:0;background:transparent;color:#aaa4a9;font-size:13px;padding:10px 16px}#whisper.working{animation:pulse 2s ease-in-out infinite}@keyframes pulse{50%{opacity:.45}}#dockBar{display:none;align-items:center;gap:8px;padding:7px;border-radius:30px;background:rgba(30,29,34,.9);border:1px solid var(--line-hi);backdrop-filter:blur(24px);box-shadow:0 14px 50px #0006}#dock.open #dockBar{display:flex}#dock.open #whisper{display:none}#cmd{flex:1;border:0;outline:0;background:transparent;font-size:14px}#micBtn,#sendBtn{width:34px;height:34px;border:0;border-radius:50%;background:transparent;display:grid;place-items:center}#sendBtn{background:#e8e4e1;color:#222}.live{color:#e2aa9d!important}
+.drawer{position:fixed;z-index:40;left:18px;bottom:64px;width:min(400px,calc(100vw - 36px));max-height:min(76vh,760px);overflow:auto;display:none;padding:20px;border-radius:24px;background:rgba(27,27,32,.95);border:1px solid var(--line-hi);backdrop-filter:blur(28px);box-shadow:0 25px 80px #0008}.drawer.on{display:block}.drawer h2{font-size:19px;margin:0 0 16px}.drawer h3{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:22px 0 8px}.drawer-row,.cmd-row{display:block;width:100%;text-align:left;border:0;border-radius:10px;background:transparent;padding:9px;color:var(--ink);font-size:13px}.drawer-row:hover,.cmd-row:hover{background:#ffffff0d}.drawer small{color:var(--muted);display:block;margin-top:3px}.empty{color:var(--dim);font-size:13px;line-height:1.5}.modal-back{position:fixed;inset:0;z-index:60;display:none;justify-content:center;align-items:flex-start;padding:5vh 14px;background:#08090bbd;backdrop-filter:blur(12px)}.modal-back.on{display:flex}.modal-card{width:min(680px,100%);max-height:90vh;overflow:auto;background:#1c1c21;border:1px solid var(--line-hi);border-radius:24px;box-shadow:0 30px 90px #0008;padding:24px}.modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.modal-card input,.modal-card textarea{background:#121216;border:1px solid var(--line);border-radius:12px;padding:11px;outline:0}.reader h1{font-size:clamp(25px,4vw,38px);line-height:1.12;letter-spacing:-.035em;margin:24px 0}.reader img{max-width:100%;max-height:55vh;object-fit:contain;border-radius:15px}.reader-body{font-size:15px;line-height:1.72;color:#ded9d5;user-select:text;overflow-wrap:anywhere}.reader-body h1,.reader-body h2,.reader-body h3{line-height:1.25;margin:1.5em 0 .5em}.reader-body blockquote{border-left:2px solid #a68d82;margin-left:0;padding-left:18px;color:#bdb4b0}.reader-body pre{overflow:auto;padding:15px;background:#111114;border-radius:12px}.reader-body code{font-family:var(--mono);font-size:.9em}.reader-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:24px}.kbd{font:11px var(--mono);color:var(--muted)}
+  /* GEAR 2: FULL-BLEED LIVE ARTIFACT STAGE */
+  #stageOverlay{position:fixed;inset:0;z-index:26;display:none;background:rgba(9,10,13,.94);backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);padding:64px 20px 88px;overflow:hidden;}
+  #stageOverlay.on{display:flex;flex-direction:column;}
+  .stage-shell{width:100%;max-width:1320px;margin:0 auto;flex:1;min-height:0;display:grid;grid-template-columns:1fr 330px;gap:18px;}
+  @media (max-width:920px){.stage-shell{grid-template-columns:1fr;overflow-y:auto;}}
+  .work-pane{display:flex;flex-direction:column;min-height:0;background:var(--obsidian);border:1px solid var(--line);border-radius:24px;overflow:hidden;}
+  .work-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap;}
+  .work-tabs{display:flex;gap:4px;}
+  .wtab{border:0;background:transparent;color:var(--muted);font-size:12.5px;font-weight:500;padding:6px 12px;border-radius:999px;cursor:pointer;transition:.14s;}
+  .wtab:hover{color:var(--ink);background:rgba(238,241,246,.06);}
+  .wtab.on{background:rgba(238,241,246,.12);color:var(--ink);}
+  .work-body{flex:1;min-height:0;overflow-y:auto;padding:18px 20px;}
+
+  .side-pane{display:flex;flex-direction:column;gap:14px;min-height:0;overflow-y:auto;padding:18px;background:rgba(15,18,24,.76);border:1px solid var(--line);border-radius:24px;}
+  .side-h{font:500 10.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--dim);}
+  .m3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}
+  .m3 div strong{display:block;font-size:20px;font-weight:500;font-variant-numeric:tabular-nums;}
+  .m3 div span{font-size:11px;color:var(--dim);}
+
+  .diff-pre{font:400 12px/1.55 var(--mono);margin:0;white-space:pre-wrap;word-break:break-word;user-select:text;}
+  .da{color:var(--emerald);background:rgba(92,212,154,.08);display:block;padding:0 6px;border-radius:3px;}
+  .dd{color:var(--vermilion);background:rgba(255,71,100,.1);display:block;padding:0 6px;border-radius:3px;}
+  .dh{color:var(--sapphire);display:block;padding:4px 6px 2px;}
+  .chk-row{display:flex;align-items:flex-start;gap:10px;width:100%;text-align:left;padding:9px 12px;border-radius:12px;border:0;background:rgba(238,241,246,.03);color:var(--ink);font-size:14px;line-height:1.45;cursor:pointer;margin-bottom:6px;transition:background .12s;}
+  .chk-row:hover{background:rgba(238,241,246,.07);}
+  .chk-box{width:16px;height:16px;border-radius:5px;border:1.3px solid var(--branch);flex-shrink:0;margin-top:2px;}
+  .chk-row.done{opacity:.48;text-decoration:line-through;}
+  .chk-row.done .chk-box{background:var(--emerald);border-color:var(--emerald);}
+  .exec-log{font:400 12px/1.5 var(--mono);color:var(--muted);background:var(--bg);border:1px solid var(--line);border-radius:14px;padding:12px;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow-y:auto;user-select:text;}
+
+  /* LIVE SCENE FULL-BLEED */
+  #sceneStage{position:fixed;inset:0;z-index:27;display:none;background:rgba(9,10,13,.92);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);padding:64px 20px 88px;overflow-y:auto;}
+  #sceneStage.on{display:flex;flex-direction:column;align-items:center;gap:14px;}
+  .scene-hero{width:min(1100px,100%);background:var(--obsidian);border:1px solid var(--line);border-radius:24px;overflow:hidden;}
+  .scene-hero iframe{width:100%;height:min(64vh,560px);border:0;display:block;background:var(--bg);}
+
+
+@media(max-width:720px){html,body{overflow:hidden}#viewport{overflow-y:auto;touch-action:pan-y;cursor:auto}#world{position:relative!important;transform:none!important;display:flex;flex-direction:column;gap:18px;padding:24px 18px 100px;width:100%}.tile{position:relative!important;transform:none!important;width:100%!important;height:auto!important;min-height:280px;flex:none;touch-action:pan-y}#world>.empty{position:relative!important;left:auto!important;top:auto!important;width:auto!important;padding:30px 0}.tile.editorial{min-height:190px}.tile.dream{min-height:180px}.tile.paper,.tile.photo{aspect-ratio:1/1.05}.orb{bottom:14px}#dock{bottom:14px}.modal-back{padding:0;align-items:flex-end}.modal-card{max-height:94vh;border-radius:24px 24px 0 0}.reader-actions .glass-pill{min-height:42px}#stageOverlay{padding:18px 12px 70px}.stage-shell{display:flex;flex-direction:column;overflow:auto}.work-pane,.side-pane{min-height:360px;flex:none}}
+</style></head><body><main id="viewport" aria-label="Artifact desk"><div id="world"></div></main>
+<button class="orb" id="contextBtn" aria-label="Open Mac context and workspaces"><svg width="19" height="19" viewBox="0 0 20 20" fill="currentColor"><circle cx="10" cy="3" r="1"/><circle cx="6" cy="5" r="1"/><circle cx="10" cy="6" r="1"/><circle cx="14" cy="5" r="1"/><circle cx="3" cy="9" r="1"/><circle cx="6" cy="9" r="1"/><circle cx="10" cy="9" r="1"/><circle cx="14" cy="9" r="1"/><circle cx="17" cy="9" r="1"/><circle cx="6" cy="13" r="1"/><circle cx="10" cy="13" r="1"/><circle cx="14" cy="13" r="1"/><circle cx="10" cy="17" r="1"/></svg></button><button class="orb" id="settingsBtn" aria-label="Settings and operations"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2"/></svg></button>
+<aside class="drawer" id="drawer"><div class="modal-head"><h2>Mac context</h2><button class="glass-pill" id="drawerClose">Close</button></div><button class="glass-pill" id="forageBtn">⌘K &nbsp; Forage memory</button><div id="contextBody"></div></aside>
+<div id="dock"><button id="whisper">Ask entity…</button><div id="dockBar"><button id="micBtn" aria-label="Speak"><svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5M5.5 14.5h5"/></svg></button><input id="cmd" placeholder="Ask entity anything…" autocomplete="off"><button id="sendBtn" aria-label="Send">↑</button></div></div>
+<div id="stageOverlay"><div class="stage-shell" id="stageShell"></div></div><div id="sceneStage"></div>
+<div class="modal-back" id="readerModal"><article class="modal-card reader" id="reader"></article></div>
+<div class="modal-back" id="forageModal"><div class="modal-card"><div class="modal-head"><input id="forageInput" style="flex:1" placeholder="Search memory and vault files…"><button class="glass-pill" data-close>Close</button></div><div id="forageResults"></div></div></div>
+<div class="modal-back" id="opsModal"><div class="modal-card"><div class="modal-head"><h2>Settings &amp; Ops</h2><button class="glass-pill" data-close>Close</button></div><div class="reader-actions"><button class="glass-pill" id="authBtn">Bridge token</button><button class="glass-pill" id="rearrange">Re-arrange desk</button><button class="glass-pill" id="refresh">Force refresh</button><button class="glass-pill" id="sceneBtn" hidden>Open live scene</button></div><h3>Standing Auto Rules</h3><div id="delList"></div><form id="delForm" class="reader-actions"><input id="delInput" style="flex:1" placeholder="Add a standing rule"><button class="glass-pill pri">Add Auto</button></form><h3>Multi-worker Runs</h3><div id="runsList"></div></div></div>
+<div class="modal-back" id="authModal"><div class="modal-card"><div class="modal-head"><h2>Bridge token</h2><button class="glass-pill" data-close>Close</button></div><p class="empty">Saved locally in this browser.</p><input id="tokInput" type="password" placeholder="Bridge token" style="width:100%"><div class="reader-actions"><button class="glass-pill pri" id="tokSave">Connect</button></div></div></div><script>
+(() => {
+const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const qs=new URLSearchParams(location.search); let token=qs.get('token')||localStorage.getItem('entity_token')||''; if(qs.has('token')){localStorage.setItem('entity_token',token);history.replaceState({},'',location.pathname)}
+const apiUrl=p=>{const u=new URL(p,location.origin);if(token)u.searchParams.set('token',token);return u.toString()};
+const safeUrl=p=>{try{const u=new URL(p,location.origin);if(!['http:','https:'].includes(u.protocol))return '';if(u.origin===location.origin&&u.pathname.startsWith('/desk/media/')&&token)u.searchParams.set('token',token);return u.href}catch{return ''}};
+const state={desk:{cards:[]},workspace:{projects:[],hands:[]},jobs:[],scene:{things:[],choices:[]},selectedProjectId:null,activeWorkTab:'file',showScene:false,awaitingScene:false,connected:false,thinking:false};
+const engCol=()=> 'var(--muted)', foley=()=>{};
+let ws, retry=1000, retryTimer; const POS_KEY='entity_desk_pos_v1', CACHE='entity_desk_cache_v1'; let saved={};try{saved=JSON.parse(localStorage.getItem(POS_KEY)||'{}')||{}}catch{}
+const world=$('world'), viewport=$('viewport'); let nodes=[], cam={x:0,y:0,scale:1,tx:0,ty:0,ts:1}, pointer=null, frame=0, last=0;
+const slots=[{x:130,y:55,w:400,h:185},{x:735,y:55,w:400,h:170},{x:0,y:420,w:335,h:355},{x:355,y:260,w:335,h:355},{x:710,y:245,w:335,h:355},{x:1065,y:420,w:335,h:355},{x:1420,y:270,w:335,h:355}];
+function savePositions(){try{localStorage.setItem(POS_KEY,JSON.stringify(Object.fromEntries(nodes.map(n=>[n.id,{x:n.x,y:n.y}]))))}catch{}}
+function overlaps(a,x,y){return nodes.some(b=>b!==a && x < b.x+b.w+20 && x+a.w+20>b.x && y < b.y+b.h+20 && y+a.h+20>b.y)}
+function nearestFree(n,x,y){if(!overlaps(n,x,y))return{x,y};for(let r=25;r<2200;r+=25){for(let a=0;a<Math.PI*2;a+=Math.PI/12){let px=x+Math.cos(a)*r,py=y+Math.sin(a)*r;if(!overlaps(n,px,py))return{x:px,y:py}}}return{x:n.x,y:n.y}}
+function fit(){if(innerWidth<=720||!nodes.length)return;const minX=Math.min(...nodes.map(n=>n.x)),minY=Math.min(...nodes.map(n=>n.y)),maxX=Math.max(...nodes.map(n=>n.x+n.w)),maxY=Math.max(...nodes.map(n=>n.y+n.h)),width=maxX-minX,height=maxY-minY;const scale=Math.min(1,(innerWidth-80)/width,(innerHeight-120)/height);cam.ts=scale;cam.tx=(innerWidth-width*scale)/2-minX*scale;cam.ty=(innerHeight-height*scale)/2-minY*scale}
+function resetLayout(){saved={};try{localStorage.removeItem(POS_KEY)}catch{};nodes.forEach((n,i)=>{n.x=slots[i].x;n.y=slots[i].y;n.vx=n.vy=0;n.el.style.transition='transform .7s cubic-bezier(.2,.8,.2,1),box-shadow .25s';setTimeout(()=>n.el.style.transition='',720)});fit()}
+function tick(t){let dt=Math.min(2,(t-(last||t))/16.67);last=t;cam.x+=(cam.tx-cam.x)*Math.min(1,.13*dt);cam.y+=(cam.ty-cam.y)*Math.min(1,.13*dt);cam.scale+=(cam.ts-cam.scale)*Math.min(1,.13*dt);world.style.transform=`translate3d(${cam.x}px,${cam.y}px,0) scale(${cam.scale})`;
+for(const n of nodes){if(!n.dragging&&(Math.abs(n.vx)+Math.abs(n.vy)>.08)){let x=n.x+n.vx*dt,y=n.y+n.vy*dt;if(!overlaps(n,x,y)){n.x=x;n.y=y}else{n.vx=n.vy=0;savePositions()}n.vx*=Math.pow(.91,dt);n.vy*=Math.pow(.91,dt);if(Math.abs(n.vx)+Math.abs(n.vy)<.1){n.vx=n.vy=0;savePositions()}}n.el.style.transform=`translate3d(${n.x}px,${n.y}px,0) scale(${n.dragging?1.025:1})`};frame=requestAnimationFrame(tick)}
+const cardId=(c,i)=>String(c.id??c.card_id??c.key??i);
+function inline(s){return esc(s).replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1 ↗</a>')}
+function markdown(s){let lines=String(s||'').replace(/\r/g,'').split('\n'),out=[],list=false,code=false,buf=[];const close=()=>{if(list){out.push('</ul>');list=false}};for(const line of lines){if(/^```/.test(line)){close();if(code){out.push('<pre><code>'+esc(buf.join('\n'))+'</code></pre>');buf=[]}code=!code;continue}if(code){buf.push(line);continue}let m;if((m=line.match(/^(#{1,6})\s+(.+)/))){close();let n=m[1].length;out.push(`<h${n}>${inline(m[2])}</h${n}>`)}else if((m=line.match(/^\s*[-*+]\s+(.+)/))){if(!list){out.push('<ul>');list=true}out.push('<li>'+inline(m[1])+'</li>')}else if((m=line.match(/^>\s?(.*)/))){close();out.push('<blockquote>'+inline(m[1])+'</blockquote>')}else{close();if(line.trim())out.push('<p>'+inline(line)+'</p>')}}close();if(code)out.push('<pre><code>'+esc(buf.join('\n'))+'</code></pre>');return out.join('')}
+function imageOf(c){let v=c.image_url||c.image||c.cover_url||c.cover||c.preview_url||c.media_url;return typeof v==='object'?(v.url||v.src||''):v||''}
+function linkOf(c){let v=c.source_url||c.url||c.link_url||c.link;return typeof v==='object'?(v.url||v.href||''):v||''}
+function makeCard(c,i){const theme=['photo','paper','editorial','dream'].includes(c.theme)?c.theme:'editorial',title=c.title||c.headline||'Untitled artifact',img=safeUrl(imageOf(c)),link=safeUrl(linkOf(c)),linkTitle=c.link_title||c.source_title||(typeof c.link==='object'&&c.link.title)||'Open source',preview=c.preview||c.insight||c.summary||c.body_md||'';let content='';
+if(theme==='editorial')content=`<div class="ed-head"><span class="badge">${esc(c.icon||c.emoji||'✦')}</span><div class="tile-title">${esc(title)}</div></div><div class="ed-preview">${inline(String(preview).replace(/\n/g,' '))}</div>`;
+else if(theme==='dream')content=`<div class="stars"></div><div class="tile-title">${esc(title)}</div>`;
+else content=`${theme==='paper'?'<div class="paper-mark">ar<em>X</em>iv</div>':''}${img?`<img class="cover" alt="" src="${esc(img)}" onload="if(this.naturalWidth/this.naturalHeight>1.65 && this.parentElement.clientWidth/this.parentElement.clientHeight<1.3)this.classList.add('inset-banner')" onerror="this.remove()">`:''}<div class="scrim"></div><div class="tile-content">${(c.image_count||c.photo_count)?`<div class="photo-badge">▧ &nbsp;${esc(c.image_count||c.photo_count)}</div>`:''}<div class="tile-title">${esc(title)}</div>${link?`<a class="tile-pill" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(linkTitle)} ↗</a>`:c.source?`<div class="source">🌐 ${esc(typeof c.source==='string'?c.source:c.source.title||'Source')}</div>`:''}</div>`;
+const slot=slots[i], id=cardId(c,i),el=document.createElement('article');el.className='tile '+theme;el.tabIndex=0;el.setAttribute('role','button');el.setAttribute('aria-label','Open '+title);el.style.width=slot.w+'px';el.style.height=slot.h+'px';el.innerHTML=content;world.appendChild(el);
+let pos=saved[id], n={id,c,el,w:slot.w,h:slot.h,x:slot.x,y:slot.y,vx:0,vy:0};nodes.push(n);{let x=pos&&Number.isFinite(pos.x)?pos.x:n.x,y=pos&&Number.isFinite(pos.y)?pos.y:n.y;let free=nearestFree(n,x,y);n.x=free.x;n.y=free.y}el.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openReader(n.c)}});el.addEventListener('pointerdown',e=>{if(e.target.closest('a')||innerWidth<=720||touches.size>1)return;e.stopPropagation();el.setPointerCapture(e.pointerId);n.dragging=true;n.vx=n.vy=0;el.classList.add('dragging');pointer={type:'card',n,id:e.pointerId,sx:e.clientX,sy:e.clientY,x:e.clientX,y:e.clientY,time:performance.now(),moved:false}});el.addEventListener('click',e=>{if(e.target.closest('a'))e.stopPropagation();else if(innerWidth<=720)openReader(c)});return n}
+function renderDesk(){world.replaceChildren();nodes=[];(Array.isArray(state.desk.cards)?state.desk.cards:[]).slice(0,7).forEach(makeCard);if(!nodes.length){let e=document.createElement('div');e.className='empty';e.style.cssText='position:absolute;left:250px;top:200px;width:400px';e.textContent='Your finished artifacts will appear here.';world.appendChild(e)}}
+function applyDesk(d){if(!d||!Array.isArray(d.cards))return;state.desk=d;try{localStorage.setItem(CACHE,JSON.stringify(d))}catch{}renderDesk();fit()}
+const touches=new Map(); let pinch=null;
+viewport.addEventListener('pointerdown',e=>{if(e.pointerType!=='touch'||innerWidth<=720)return;touches.set(e.pointerId,{x:e.clientX,y:e.clientY});if(touches.size===2){if(pointer?.type==='card'){pointer.n.dragging=false;pointer.n.el.classList.remove('dragging');pointer.n.vx=pointer.n.vy=0;savePositions()}pointer=null;const [a,b]=[...touches.values()];pinch={distance:Math.hypot(a.x-b.x,a.y-b.y),scale:cam.ts,x:(a.x+b.x)/2,y:(a.y+b.y)/2,tx:cam.tx,ty:cam.ty}}},true);
+window.addEventListener('pointermove',e=>{if(!touches.has(e.pointerId))return;touches.set(e.pointerId,{x:e.clientX,y:e.clientY});if(pinch&&touches.size>=2){let [a,b]=[...touches.values()],mx=(a.x+b.x)/2,my=(a.y+b.y)/2;let scale=Math.max(.6,Math.min(1.6,pinch.scale*Math.hypot(a.x-b.x,a.y-b.y)/Math.max(1,pinch.distance))),ratio=scale/pinch.scale;cam.ts=scale;cam.tx=mx-(pinch.x-pinch.tx)*ratio;cam.ty=my-(pinch.y-pinch.ty)*ratio}},true);
+window.addEventListener('pointerup',e=>{touches.delete(e.pointerId);if(touches.size<2)pinch=null},true);window.addEventListener('pointercancel',e=>{touches.delete(e.pointerId);if(touches.size<2)pinch=null},true);
+function pointerMove(e){if(!pointer||pointer.id!==e.pointerId)return;let dx=e.clientX-pointer.x,dy=e.clientY-pointer.y,now=performance.now(),elapsed=Math.max(8,now-pointer.time);if(Math.hypot(e.clientX-pointer.sx,e.clientY-pointer.sy)>=6)pointer.moved=true;if(pointer.type==='pan'){cam.tx+=dx;cam.ty+=dy}else{let n=pointer.n,x=n.x+dx/cam.scale,y=n.y+dy/cam.scale;if(!overlaps(n,x,y)){n.x=x;n.y=y;n.vx=(dx/cam.scale)*16.67/elapsed;n.vy=(dy/cam.scale)*16.67/elapsed}else n.vx=n.vy=0}pointer.x=e.clientX;pointer.y=e.clientY;pointer.time=now}
+function pointerEnd(e){if(!pointer||pointer.id!==e.pointerId)return;if(pointer.type==='card'){let n=pointer.n;n.dragging=false;n.el.classList.remove('dragging');if(!pointer.moved){n.vx=n.vy=0;openReader(n.c)}else{n.vx=Math.max(-25,Math.min(25,n.vx));n.vy=Math.max(-25,Math.min(25,n.vy));savePositions()}}viewport.classList.remove('panning');pointer=null}
+viewport.addEventListener('pointerdown',e=>{if(e.target!==viewport&&e.target!==world||innerWidth<=720)return;viewport.setPointerCapture(e.pointerId);pointer={type:'pan',id:e.pointerId,sx:e.clientX,sy:e.clientY,x:e.clientX,y:e.clientY,time:performance.now()};viewport.classList.add('panning')});window.addEventListener('pointermove',pointerMove);window.addEventListener('pointerup',pointerEnd);window.addEventListener('pointercancel',pointerEnd);
+viewport.addEventListener('wheel',e=>{if(innerWidth<=720)return;e.preventDefault();let next=Math.max(.6,Math.min(1.6,cam.ts*Math.exp(-e.deltaY*.0015))), ratio=next/cam.ts;cam.tx=e.clientX-(e.clientX-cam.tx)*ratio;cam.ty=e.clientY-(e.clientY-cam.ty)*ratio;cam.ts=next},{passive:false});viewport.addEventListener('dblclick',e=>{if(e.target===viewport||e.target===world)resetLayout()});
+function openReader(c){const title=c.title||c.headline||'Untitled artifact',img=safeUrl(imageOf(c)),link=safeUrl(linkOf(c)),attachments=Array.isArray(c.attachments)?c.attachments:[];$('reader').innerHTML=`<div class="modal-head"><span class="side-h">Artifact</span><button class="glass-pill" data-close>Close</button></div><h1>${esc(title)}</h1>${img?`<img src="${esc(img)}" alt="" onerror="this.remove()">`:''}<div class="reader-body">${markdown(c.body_md||c.body||c.content||c.summary||c.preview||'')}</div><div class="reader-actions">${link?`<a class="glass-pill" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(c.source_title||'Open source')} ↗</a>`:''}${attachments.map(a=>{let u=safeUrl(typeof a==='string'?a:a.url||a.href||'');return u?`<a class="glass-pill" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(typeof a==='string'?'Attachment':a.title||a.name||'Attachment')} ↗</a>`:''}).join('')}</div><div class="reader-actions"><button class="glass-pill pri" id="deeper">Ask entity to go deeper</button><button class="glass-pill" id="runArtifact">Run on Mac (FreeHand ⇢ Codex)</button>${c.project_id?'<button class="glass-pill" id="openArtifactProject">Open Mac Workspace</button>':''}</div>`;$('readerModal').classList.add('on');$('deeper').onclick=()=>{closeModals();sendSaid(`Go deeper on the artifact “${title}”.\n\n${c.body_md||c.summary||''}`)};$('runArtifact').onclick=()=>{closeModals();if(c.project_id){openProject(c.project_id);state.activeWorkTab='exec';renderProjectStage();let input=$('execIn');if(input)input.value=`Continue work on ${title}: `}else{openDock();$('cmd').value=`Run on Mac (FreeHand ⇢ Codex): work on ${title}. `;$('cmd').focus()}};if(c.project_id)$('openArtifactProject').onclick=()=>{closeModals();openProject(c.project_id)}}
+function openDock(){$('dock').classList.add('open');$('cmd').focus()}function setThinking(on){state.thinking=on;$('whisper').textContent=on?'entity is working...':'Ask entity…';$('whisper').classList.toggle('working',on)}function flashStatus(t){$('whisper').textContent=t||'Ask entity…';setTimeout(()=>{if(!state.thinking)$('whisper').textContent='Ask entity…'},5000)}
+function sendSaid(t){if(!String(t||'').trim())return;if(ws?.readyState!==1){flashStatus('Connecting to entity…');return}state.awaitingScene=true;setThinking(true);ws.send(JSON.stringify({said:String(t).trim()}))}
+function applyWorkspace(w){state.workspace=w||{};try{localStorage.setItem('entity_ws_cache_v1',JSON.stringify(w))}catch{}renderContext();if(state.selectedProjectId)renderProjectStage()}
+async function loadDesk(){try{let r=await fetch(apiUrl('/desk'));if(r.status===401)$('authModal').classList.add('on');if(r.ok)applyDesk(await r.json())}catch{}}
+async function loadWorkspace(){try{let r=await fetch(apiUrl('/workspace'));if(r.status===401)$('authModal').classList.add('on');if(r.ok)applyWorkspace(await r.json())}catch{}}
+async function loadJobs(){try{let r=await fetch(apiUrl('/jobs'));if(r.ok){let d=await r.json();state.jobs=Array.isArray(d)?d:d.jobs||[];if(state.selectedProjectId)renderProjectStage()}}catch{}}
+async function dispatchMacJob(p,engine,brief){if(!brief?.trim())return;try{let r=await fetch(apiUrl('/jobs'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({machine:'mac',project_id:p.id,project_name:p.name,cwd:p.path,engine,brief:brief.trim()})});if(!r.ok)throw Error();let job=await r.json();state.jobs=[job,...state.jobs.filter(x=>x.id!==job.id)];state.activeWorkTab='exec';renderProjectStage()}catch{flashStatus('Could not start Mac job')}}
+function connect(){clearTimeout(retryTimer);if(ws){ws.onclose=null;ws.close()}try{ws=new WebSocket(`${location.protocol==='https:'?'wss:':'ws:'}//${location.host}/${token?'?token='+encodeURIComponent(token):''}`)}catch{return}ws.onopen=()=>{retry=1000;state.connected=true;ws.send(JSON.stringify({hello:{node:'web-presence'}}))};ws.onclose=e=>{state.connected=false;if(e.code===1008||e.code===4401)$('authModal').classList.add('on');retryTimer=setTimeout(connect,retry);retry=Math.min(8000,retry*1.5)};ws.onmessage=e=>{for(const line of String(e.data).split('\n')){let m;try{m=JSON.parse(line)}catch{continue}if(m.desk)applyDesk(m.desk);if(m.workspace)applyWorkspace(m.workspace);if(m.job){state.jobs=[m.job,...state.jobs.filter(j=>j.id!==m.job.id)].slice(0,30);if(state.selectedProjectId)renderProjectStage()}if(m.scene){state.scene=m.scene;let live=(m.scene.things||[]).some(t=>(t.z??0)>-3);$('sceneBtn').hidden=!live;if(live&&state.awaitingScene){state.awaitingScene=false;state.selectedProjectId=null;state.showScene=true;renderOverlays()}}if(m.event&&!m.replay){let k=m.event.kind;if(k==='mind.thinking')setThinking(true);if(k==='mind.done'||k==='mind.said'||k==='mind.failed')setThinking(false);if(k==='mind.failed')flashStatus(m.event.body?.error||'Mind error')}}}}
+function contextList(title,data){if(!Array.isArray(data)||!data.length)return `<h3>${title}</h3><div class="empty">No synced activity available.</div>`;return `<h3>${title}</h3>`+data.slice(0,12).map(x=>{if(typeof x==='string')return `<div class="drawer-row">${esc(x)}</div>`;let label=x.title||x.name||x.app||x.path||x.url||'Untitled',url=safeUrl(x.url||'');return url?`<a class="drawer-row" target="_blank" rel="noopener noreferrer" href="${esc(url)}">${esc(label)} ↗</a>`:`<div class="drawer-row">${esc(label)}${x.age?`<small>${esc(x.age)}</small>`:''}</div>`}).join('')}
+function renderContext(){let w=state.workspace, c=(state.desk&&state.desk.live_context&&Object.keys(state.desk.live_context).length)?state.desk.live_context:(w.context||w.mac_context||w.activity||w);let projects=w.projects||[];$('contextBody').innerHTML=contextList('Chrome tabs',c.chrome_tabs||c.active_tabs||c.tabs||c.chrome?.tabs)+contextList('Recent downloads & PDFs',c.downloads||c.recent_downloads||c.pdfs||c.recent_files)+contextList('Active apps',c.active_apps||c.apps||(c.frontmost_app?[c.frontmost_app]:[]))+contextList('Recent notes',c.notes||c.recent_notes)+`<h3>Workspaces</h3>`+(projects.map(p=>`<button class="drawer-row" data-project="${esc(p.id)}">${esc(p.name)}<small>${esc(p.summary||p.path||'')}</small></button>`).join('')||'<div class="empty">Waiting for a workspace snapshot.</div>');$('contextBody').querySelectorAll('[data-project]').forEach(b=>b.onclick=()=>{ $('drawer').classList.remove('on');openProject(b.dataset.project)})}
+function openProject(id){state.showScene=false;let p=(state.workspace.projects||[]).find(x=>String(x.id)===String(id));if(!p){flashStatus('Workspace is not in the current snapshot');return}state.selectedProjectId=p.id;state.activeWorkTab=p.git_diff?'diff':'file';renderOverlays();renderProjectStage()}
+  function renderDiff(txt) {
+    if (!txt) return `<div style="color:var(--muted);font-size:13.5px">Working tree clean — no unstaged diff.</div>`;
+    return `<pre class="diff-pre">${txt.split("\n").slice(0, 220).map(l => {
+      if (l.startsWith("+") && !l.startsWith("+++")) return `<span class="da">${esc(l)}</span>`;
+      if (l.startsWith("-") && !l.startsWith("---")) return `<span class="dd">${esc(l)}</span>`;
+      if (l.startsWith("@@") || l.startsWith("diff --git")) return `<span class="dh">${esc(l)}</span>`;
+      return esc(l) + "\n";
+    }).join("")}</pre>`;
+  }
+
+  function renderProjectStage() {
+    const p = (state.workspace.projects || []).find(x => x.id === state.selectedProjectId);
+    if (!p) return;
+    const hs = (state.workspace.hands || []).filter(h => h.project_id === p.id);
+    const pjobs = state.jobs.filter(j => j.project_id === p.id).slice(0, 6);
+    const tab = state.activeWorkTab;
+
+    let mainHtml = "";
+    if (tab === "diff") {
+      const dirty = (p.git_dirty || []).length ? `<div style="font:400 12px/1.6 var(--mono);color:var(--amber);margin-bottom:12px">${p.git_dirty.map(esc).join("<br>")}</div>` : "";
+      mainHtml = dirty + renderDiff(p.git_diff);
+    } else if (tab === "exec") {
+      mainHtml = `<form id="execForm" style="display:flex;gap:8px;margin-bottom:14px">
+          <input id="execIn" placeholder="Execute real work inside ${esc(p.name)} on your MacBook…" style="flex:1;background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:9px 15px;font-size:13.5px;outline:none">
+          <button class="glass-pill pri" type="submit">Run (Claude ⇢ Codex)</button>
+        </form>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px">
+          <button class="glass-pill" data-qrun="codex">Codex on Mac</button>
+          <button class="glass-pill" data-qrun="shell">Git Status &amp; Diff</button>
+          <button class="glass-pill" data-qrun="ams">3 Explorers → Referee</button>
+        </div>` +
+        (pjobs.length ? pjobs.map(j => `<div style="margin-bottom:12px">
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+            <span class="tag" style="color:${j.status === "done" ? "var(--emerald)" : j.status === "failed" ? "var(--vermilion)" : "var(--sapphire)"}">${esc(j.status)}</span>
+            <span class="tag">${esc(j.active_engine || j.engine)} · mac</span>
+            ${j.handoff_from ? `<span class="tag" style="color:var(--amber)">⚡ ${esc(j.handoff_from)} ⇢ ${esc(j.active_engine || "codex")}</span>` : ""}
+            <span style="font-size:13px;font-weight:500">${esc(j.brief.slice(0, 100))}</span>
+          </div>
+          <div class="exec-log">${esc((j.log_tail || []).join("\n") || j.output || "Waiting for Mac executor…")}</div>
+          ${j.diff ? `<div style="margin-top:8px">${renderDiff(j.diff)}</div>` : ""}
+        </div>`).join("") : `<div style="color:var(--muted);font-size:13.5px">No Mac jobs dispatched for ${esc(p.name)} yet. Run one above.</div>`);
+    } else {
+      const synthBanner = p.summary ? `<div style="padding:12px 14px;border-radius:14px;background:rgba(82,178,255,.07);border:1px solid rgba(82,178,255,.18);margin-bottom:14px">
+        <div style="font:500 10.5px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--sapphire);margin-bottom:4px">Current Reality</div>
+        <div style="font-size:13.5px;line-height:1.45;color:var(--ink)">${esc(p.summary)}</div>
+        ${(p.open_loops && p.open_loops[0]) ? `<div style="font-size:12.5px;color:var(--ice);margin-top:6px">Next move: ${esc(p.open_loops[0])}</div>` : ""}
+      </div>` : "";
+      const lines = (p.doc_full || "").split("\n");
+      const rendered = lines.map(raw => {
+        const tr = raw.trim();
+        if (!tr) return "";
+        if (tr.startsWith("#")) return `<div style="font-size:15.5px;font-weight:600;margin:12px 0 6px;color:var(--ink)">${esc(tr.replace(/^#+\s*/, ""))}</div>`;
+        if (tr.startsWith("- ") || tr.startsWith("* ")) {
+          const done = /- \[[xX]\]/.test(tr);
+          const clean = tr.replace(/^[-*]\s*(\[[ xX]\]\s*)?/, "");
+          return `<button class="chk-row ${done ? "done" : ""}" data-toggle="${esc(clean.slice(0, 80))}"><span class="chk-box"></span><span style="flex:1">${esc(clean)}</span></button>`;
+        }
+        return `<p style="margin:6px 0;font-size:13.5px;line-height:1.55;color:var(--muted)">${esc(tr)}</p>`;
+      }).join("");
+      mainHtml = synthBanner + rendered + (p.status_doc ? `<form id="appendForm" style="display:flex;gap:8px;margin-top:14px">
+        <input id="appendIn" placeholder="Write directly to ${esc(p.status_doc)} on Mac…" style="flex:1;background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:9px 14px;font-size:13px;outline:none">
+        <button class="glass-pill pri" type="submit">+ Write</button>
+      </form>` : "");
+    }
+
+    $("stageShell").innerHTML = `
+      <div class="work-pane">
+        <div class="work-bar">
+          <div style="display:flex;align-items:center;gap:10px">
+            <button class="glass-pill" id="closeStage" style="height:28px;padding:0 11px">← Field</button>
+            <span style="font-size:15px;font-weight:500">${esc(p.name)}</span>
+            ${p.git_branch ? `<span class="tag">${esc(p.git_branch)}</span>` : ""}
+          </div>
+          <div class="work-tabs">
+            <button class="wtab ${tab === "file" ? "on" : ""}" data-wtab="file">${esc(p.status_doc || "Live File")}</button>
+            <button class="wtab ${tab === "diff" ? "on" : ""}" data-wtab="diff">Git Diff ${(p.git_dirty || []).length ? "(" + p.git_dirty.length + ")" : ""}</button>
+            <button class="wtab ${tab === "exec" ? "on" : ""}" data-wtab="exec">Mac Execution ${pjobs.length ? "(" + pjobs.length + ")" : ""}</button>
+          </div>
+        </div>
+        <div class="work-body">${mainHtml}</div>
+      </div>
+      <aside class="side-pane">
+        <div style="font:400 11.5px var(--mono);color:var(--dim)">${esc(p.path)} · ${esc(p.machine)}</div>
+        <div class="m3">${(p.metrics || []).slice(0, 3).map(m => `<div><strong>${esc(m.value)}</strong><span>${esc(m.label)}</span></div>`).join("")}</div>
+        <div style="border-top:1px solid var(--line);padding-top:12px">
+          <div class="side-h" style="margin-bottom:8px">Recent Hands · ${hs.length}</div>
+          ${hs.slice(0, 6).map(h => `<div style="padding:8px 10px;border-radius:12px;background:rgba(238,241,246,.03);margin-bottom:6px">
+            <div style="display:flex;justify-content:space-between;font:500 11px var(--mono);color:${engCol(h.engine)}"><span>${esc(h.engine)} · ${esc(h.machine)}</span><span style="color:var(--dim)">${esc(h.age)}</span></div>
+            <div style="font-size:12.5px;color:var(--ink);margin-top:3px;line-height:1.35">${esc(h.title)}</div>
+          </div>`).join("") || `<div style="font-size:12.5px;color:var(--dim)">No recent hands</div>`}
+        </div>
+        <div style="border-top:1px solid var(--line);padding-top:12px">
+          <div class="side-h" style="margin-bottom:8px">Recent Files</div>
+          ${(p.recent_files || []).map(f => `<div style="display:flex;justify-content:space-between;font-size:12.5px;padding:4px 0;color:var(--muted)"><span>${f.dir ? "📁 " : ""}${esc(f.name)}</span><span style="font:500 11px var(--mono);color:var(--dim)">${esc(f.age)}</span></div>`).join("")}
+        </div>
+      </aside>`;
+
+    $("closeStage").onclick = () => { state.selectedProjectId = null; renderOverlays(); };
+    $("stageShell").querySelectorAll("[data-wtab]").forEach(b => b.onclick = () => { state.activeWorkTab = b.dataset.wtab; renderProjectStage(); });
+    $("stageShell").querySelectorAll("[data-toggle]").forEach(b => b.onclick = () => { foley("lock"); dispatchMacJob(p, "doc_toggle", JSON.stringify({ file: p.status_doc, line: b.dataset.toggle })); });
+    const af = $("appendForm");
+    if (af) af.onsubmit = e => { e.preventDefault(); const v = $("appendIn").value.trim(); if (!v) return; $("appendIn").value = ""; dispatchMacJob(p, "doc_append", JSON.stringify({ file: p.status_doc, text: v })); };
+    const ef = $("execForm");
+    if (ef) ef.onsubmit = e => { e.preventDefault(); const v = $("execIn").value.trim(); if (!v) return; $("execIn").value = ""; dispatchMacJob(p, "auto", v); };
+    $("stageShell").querySelectorAll("[data-qrun]").forEach(b => b.onclick = () => {
+      const m = b.dataset.qrun;
+      if (m === "shell") dispatchMacJob(p, "shell", "git status -sb 2>/dev/null; ls -la | head -n 20");
+      else if (m === "codex") dispatchMacJob(p, "codex", "Inspect this project's real files and git status, run the fastest verification check, and report concrete findings.");
+      else { state.selectedProjectId = null; renderOverlays(); sendSaid(`[${p.name} · ${p.path}] Run an AMS 3-explorer -> cross-lab judge run to find the highest-leverage next move.`); }
+    });
+  }
+
+  // --- LIVE SCENE / ELICIT RENDERER ---
+  function renderSceneStage() {
+    const s = state.scene;
+    const things = (s.things || []).filter(t => (t.z ?? 0) > -3);
+    const items = things.map(t => {
+      const k = (t.kind || "").toLowerCase(), body = String(t.body || "");
+      const hm = body.match(/^(?:hash:)?((?:b3|q):[^\s]+)/);
+      if (k === "view" && body) return `<div class="scene-hero"><iframe sandbox="allow-scripts" srcdoc="${esc(body)}"></iframe></div>`;
+      if (k === "elicit" && body) {
+        let ep = null; try { ep = JSON.parse(body); } catch {}
+        if (ep && Array.isArray(ep.questions)) {
+          return `<div class="scene-hero" style="padding:20px" data-elicit="${esc(t.id)}">
+            <div style="font-size:16px;font-weight:500;margin-bottom:12px">${esc(ep.title || t.label)}</div>
+            ${ep.questions.map((q, qi) => `<div style="margin-bottom:12px"><div style="font-size:13px;color:var(--muted);margin-bottom:6px">${esc(q.prompt)}</div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">${(q.options || []).map(o => `<button class="chip" data-eq="${esc(t.id)}:${qi}" data-multi="${q.multi ? 1 : 0}" data-pr="${esc(q.prompt)}" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}</div></div>`).join("")}
+            <button class="glass-pill pri" data-esub="${esc(t.id)}">Submit answers ✓</button>
+          </div>`;
+        }
+      }
+      if (k === "photo" && hm) return `<div class="scene-hero" style="padding:12px"><img src="${apiUrl("/blob/" + encodeURIComponent(hm[1]) + "?thumb=960")}" style="width:100%;max-height:60vh;object-fit:contain;border-radius:14px"></div>`;
+      if (k === "message" || (k === "person" && t.state === "needs")) {
+        return `<div class="scene-hero" style="padding:18px;max-width:680px">
+          <div style="font-size:14px;font-weight:500;margin-bottom:8px">${esc(t.label)}</div>
+          <textarea data-draft="${esc(t.id)}" data-orig="${esc(body)}" style="width:100%;min-height:90px;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:10px;font-size:13.5px;outline:none">${esc(body)}</textarea>
+          <div style="display:flex;justify-content:flex-end;margin-top:8px"><button class="glass-pill pri" data-send-draft="${esc(t.id)}">Send reply ✓</button></div>
+        </div>`;
+      }
+      return `<div class="scene-hero" style="padding:18px;max-width:780px"><div style="font-size:14.5px;font-weight:500;margin-bottom:6px">${esc(t.label)}</div><div style="font-size:13.5px;color:var(--muted);white-space:pre-wrap">${esc(body)}</div></div>`;
+    }).join("");
+    const choices = (s.choices || []).map(c => `<button class="glass-pill ${c.icon === "yes" ? "pri" : ""}" data-ch="${esc(c.id)}">${esc(c.label)}</button>`).join("");
+    $("sceneStage").innerHTML = `
+      <div style="width:min(1100px,100%);display:flex;justify-content:space-between;align-items:center">
+        <button class="glass-pill" id="closeScene">← Field</button>
+        <div style="font-size:14.5px;font-weight:500">${esc(s.caption || "")}</div>
+        <div style="width:70px"></div>
+      </div>
+      ${items}
+      ${choices ? `<div style="display:flex;gap:8px;flex-wrap:wrap">${choices}</div>` : ""}`;
+    $("closeScene").onclick = () => { state.showScene = false; renderOverlays(); };
+    $("sceneStage").querySelectorAll("[data-ch]").forEach(b => b.onclick = () => { if (ws?.readyState === 1) { setThinking(true, "Thinking…"); ws.send(JSON.stringify({ choice: { id: b.dataset.ch } })); } });
+    $("sceneStage").querySelectorAll("[data-eq]").forEach(b => b.onclick = () => {
+      if (b.dataset.multi !== "1") $("sceneStage").querySelectorAll(`[data-eq="${CSS.escape(b.dataset.eq)}"]`).forEach(x => { if (x !== b) x.classList.remove("on"); });
+      b.classList.toggle("on");
+    });
+    $("sceneStage").querySelectorAll("[data-esub]").forEach(b => b.onclick = () => {
+      const box = $("sceneStage").querySelector(`[data-elicit="${CSS.escape(b.dataset.esub)}"]`);
+      const m = new Map();
+      box.querySelectorAll("[data-eq].on").forEach(c => { if (!m.has(c.dataset.pr)) m.set(c.dataset.pr, []); m.get(c.dataset.pr).push(c.dataset.opt); });
+      if (m.size) sendSaid("Elicited spec: " + Array.from(m.entries()).map(([k, v]) => `${k} -> ${v.join(", ")}`).join(" | "));
+    });
+    $("sceneStage").querySelectorAll("[data-send-draft]").forEach(b => b.onclick = () => {
+      const ta = $("sceneStage").querySelector(`textarea[data-draft="${CSS.escape(b.dataset.sendDraft)}"]`);
+      if (!ta) return;
+      const orig = ta.dataset.orig || "", ed = ta.value.trim();
+      if (ed && ed !== orig.trim() && ws?.readyState === 1) ws.send(JSON.stringify({ draft_edit: { thing: b.dataset.sendDraft, original: orig, edited: ed } }));
+      if (ed) sendSaid("Send this exact reply: " + ed);
+    });
+  }
+
+function renderOverlays(){$('stageOverlay').classList.toggle('on',!!state.selectedProjectId);$('sceneStage').classList.toggle('on',state.showScene);if(state.showScene)renderSceneStage()}
+function closeModals(){document.querySelectorAll('.modal-back').forEach(x=>x.classList.remove('on'))}document.addEventListener('click',e=>{if(e.target.matches('.modal-back')||e.target.closest('[data-close]'))closeModals()});
+$('contextBtn').onclick=()=>{$('drawer').classList.toggle('on');renderContext()};$('drawerClose').onclick=()=>$('drawer').classList.remove('on');$('settingsBtn').onclick=()=>{$('drawer').classList.remove('on');$('opsModal').classList.add('on');refreshOps()};$('whisper').onclick=openDock;$('sceneBtn').onclick=()=>{closeModals();state.showScene=true;state.selectedProjectId=null;renderOverlays()};$('rearrange').onclick=()=>{closeModals();resetLayout()};$('refresh').onclick=()=>{closeModals();Promise.allSettled([loadDesk(),loadWorkspace(),loadJobs()]);flashStatus('Refreshing…')};$('authBtn').onclick=()=>{closeModals();$('tokInput').value=token;$('authModal').classList.add('on')};$('tokSave').onclick=()=>{token=$('tokInput').value.trim();localStorage.setItem('entity_token',token);closeModals();connect();loadDesk();loadWorkspace();loadJobs()};
+function submitDock(){let t=$('cmd').value.trim();if(!t)return;$('cmd').value='';let p=(state.workspace.projects||[]).find(x=>x.id===state.selectedProjectId);sendSaid(p?`[${p.name} · ${p.path} · ${p.machine}] ${t}`:t);$('dock').classList.remove('open')}$('sendBtn').onclick=submitDock;$('cmd').onkeydown=e=>{if(e.key==='Enter')submitDock()};let recognition;const SR=window.SpeechRecognition||window.webkitSpeechRecognition;$('micBtn').onclick=()=>{if(!SR){flashStatus('Voice input is unavailable in this browser');return}if(recognition){recognition.stop();return}recognition=new SR();recognition.lang='en-US';recognition.interimResults=true;recognition.onstart=()=>$('micBtn').classList.add('live');recognition.onend=()=>{recognition=null;$('micBtn').classList.remove('live')};recognition.onresult=e=>{ $('cmd').value=Array.from(e.results).map(r=>r[0].transcript).join('');if(e.results[e.results.length-1].isFinal)submitDock()};recognition.start()};
+function openForage(){$('drawer').classList.remove('on');$('forageModal').classList.add('on');$('forageInput').value='';renderForage('',{});$('forageInput').focus()}$('forageBtn').onclick=openForage;let ft,fa;$('forageInput').oninput=()=>{let q=$('forageInput').value.trim();clearTimeout(ft);if(fa)fa.abort();renderForage(q,{});if(q.length<2)return;ft=setTimeout(async()=>{fa=new AbortController();try{let r=await fetch(apiUrl(`/forage?q=${encodeURIComponent(q)}&limit=10`),{signal:fa.signal});if(r.ok)renderForage(q,await r.json())}catch{}},150)};
+function renderForage(q,d){let low=q.toLowerCase(),ps=(state.workspace.projects||[]).filter(p=>!low||`${p.name} ${p.summary||''} ${p.domain||''}`.toLowerCase().includes(low));let html=ps.map(p=>`<button class="cmd-row" data-fp="${esc(p.id)}">${esc(p.name)}<small class="empty"> ${esc(p.summary||'')}</small></button>`).join('');html+=(d.l0_facts||[]).map(x=>`<div class="cmd-row">${esc(typeof x==='string'?x:x.text||x.fact||JSON.stringify(x))}</div>`).join('');html+=(d.events||[]).map(x=>`<button class="cmd-row" data-ask="${esc('Recall '+(x.ref||'')+': '+(x.snippet||''))}">${esc(x.snippet||x.kind)}</button>`).join('');html+=(d.files||[]).map(x=>`<button class="cmd-row" data-ask="${esc('Pull up '+x.name+' (hash:'+x.hash+') and summarize.')}">${esc(x.name)} <small class="empty">${esc(x.snippet||x.path||'')}</small></button>`).join('');$('forageResults').innerHTML=html||'<p class="empty">No matches.</p>';$('forageResults').querySelectorAll('[data-fp]').forEach(b=>b.onclick=()=>{closeModals();openProject(b.dataset.fp)});$('forageResults').querySelectorAll('[data-ask]').forEach(b=>b.onclick=()=>{closeModals();sendSaid(b.dataset.ask)})}
+async function refreshOps(){try{let [dr,rr]=await Promise.all([fetch(apiUrl('/delegation')),fetch(apiUrl('/runs?limit=10'))]),d=dr.ok?await dr.json():{},r=rr.ok?await rr.json():{};$('delList').innerHTML=(d.rules||[]).map(x=>`<div class="modal-head drawer-row"><span>${esc(x.rule)}</span><button class="glass-pill" data-remove="${esc(x.id)}">Remove</button></div>`).join('')||'<div class="empty">No standing rules yet.</div>';$('delList').querySelectorAll('[data-remove]').forEach(b=>b.onclick=async()=>{await fetch(apiUrl('/delegation'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete',id:b.dataset.remove})});refreshOps()});$('runsList').innerHTML=(r.runs||[]).map(x=>`<div class="drawer-row">${esc(x.goal)}<small>${esc(x.status)} · ${(x.explorers||[]).length} workers → ${esc(x.judge?.model||'judge')}</small></div>`).join('')||'<div class="empty">No multi-worker runs yet.</div>'}catch{$('runsList').innerHTML='<div class="empty">Could not load operations.</div>'}}$('delForm').onsubmit=async e=>{e.preventDefault();let rule=$('delInput').value.trim();if(!rule)return;try{let r=await fetch(apiUrl('/delegation'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rule,scope:'global',auto:true})});if(r.ok){$('delInput').value='';refreshOps()}}catch{flashStatus('Could not save rule')}};
+window.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();openForage();return}if(e.key==='Escape'){closeModals();$('drawer').classList.remove('on');$('dock').classList.remove('open');state.selectedProjectId=null;state.showScene=false;renderOverlays();return}if(['INPUT','TEXTAREA'].includes(document.activeElement?.tagName))return;if(e.key.toLowerCase()==='r')resetLayout();if(e.key==='/'||e.key===' '){e.preventDefault();openDock()}});
+try{let d=JSON.parse(localStorage.getItem(CACHE)||'null');if(d)applyDesk(d);else renderDesk()}catch{renderDesk()}try{let w=JSON.parse(localStorage.getItem('entity_ws_cache_v1')||'null');if(w)applyWorkspace(w)}catch{}fit();cam.x=cam.tx;cam.y=cam.ty;cam.scale=cam.ts;requestAnimationFrame(tick);connect();loadDesk();loadWorkspace();loadJobs();window.addEventListener('resize',()=>{if(innerWidth>720)fit()});
+})();
+</script></body></html>

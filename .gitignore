@@ -2,11 +2,24 @@ target/
 node_modules/
 dist/
 .DS_Store
-# personal data and scans never go in git
+._*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.build/
+xcuserdata/
+# personal data, scans, and generated media never go in git
 scan/
 data/
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.db
+*.db-wal
+*.db-shm
+*.m4a
+*.wav
+*.mp3
 .env
 .claude/
 CLAUDE.local.md

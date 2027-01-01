@@ -11,6 +11,11 @@ A JARVIS-like personal operating system meant to **replace the owner's computer*
 
 Rust workspace + Tauri v2 shell + Swift voice face (Python prototype as fallback). Public, MIT OR Apache-2.0, at github.com/shunyaekam/entity.
 
+## Mandatory canon
+
+Read [docs/CANON.md](docs/CANON.md) as the mandatory product and competitive benchmark canon.
+Keep its principles, evidence, scorecard and milestones current as the project changes.
+
 ## Read these for context
 
 | Doc | What it holds |

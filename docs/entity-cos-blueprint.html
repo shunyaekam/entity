@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ENTITY // 3D SYSTEM SCHEMATIC</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #07090d;
+    color: #d8e1ee;
+    font-family: "SF Mono", "JetBrains Mono", Menlo, Monaco, monospace;
+    user-select: none;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+
+  /* Minimal CAD Corner HUD */
+  .hud-tl {
+    position: fixed; top: 14px; left: 16px;
+    display: flex; flex-direction: column; gap: 8px;
+    pointer-events: auto;
+    z-index: 10;
+  }
+  .hud-title {
+    font-size: 11px; letter-spacing: 0.14em; color: #7e8fa8;
+    text-transform: uppercase;
+  }
+  .hud-title b { color: #e6eef8; font-weight: 600; }
+  .modes {
+    display: flex; gap: 4px; flex-wrap: wrap;
+  }
+  .modes button {
+    background: rgba(11, 15, 22, 0.88);
+    border: 1px solid #243044;
+    color: #8ea0ba;
+    font-family: inherit;
+    font-size: 11px;
+    padding: 6px 10px;
+    cursor: pointer;
+    letter-spacing: 0.04em;
+    transition: border-color 0.15s, color 0.15s, background 0.15s;
+  }
+  .modes button:hover { border-color: #4d678c; color: #e6eef8; }
+  .modes button.active {
+    border-color: #62d4ff;
+    color: #62d4ff;
+    background: rgba(98, 212, 255, 0.09);
+  }
+  .modes button.warn.active {
+    border-color: #ff6b7a;
+    color: #ff6b7a;
+    background: rgba(255, 107, 122, 0.09);
+  }
+  .modes button.ok.active {
+    border-color: #4ce3a0;
+    color: #4ce3a0;
+    background: rgba(76, 227, 160, 0.09);
+  }
+
+  /* Top-Right minimal legend & controls */
+  .hud-tr {
+    position: fixed; top: 14px; right: 16px;
+    font-size: 10px; color: #677790; text-align: right;
+    line-height: 1.6; pointer-events: none;
+    letter-spacing: 0.05em;
+  }
+  .hud-tr span { color: #9fb0c8; }
+
+  /* Bottom-Left Technical Inspector Strip */
+  .inspector {
+    position: fixed; bottom: 16px; left: 16px;
+    width: min(560px, calc(100vw - 32px));
+    background: rgba(9, 12, 18, 0.92);
+    border: 1px solid #26344a;
+    border-left: 3px solid #62d4ff;
+    padding: 12px 14px;
+    font-size: 12px;
+    line-height: 1.5;
+    z-index: 10;
+  }
+  .inspector.err { border-left-color: #ff6b7a; }
+  .inspector.ok  { border-left-color: #4ce3a0; }
+  .insp-hdr {
+    display: flex; justify-content: space-between; align-items: baseline;
+    margin-bottom: 6px; border-bottom: 1px solid #1b2535; padding-bottom: 5px;
+  }
+  .insp-name { font-size: 13px; font-weight: 600; color: #eef4fc; letter-spacing: 0.04em; }
+  .insp-tag  { font-size: 10px; color: #7e92ad; text-transform: uppercase; }
+  .insp-row  { margin-top: 3px; color: #c7d4e6; }
+  .insp-row b { color: #7b93b4; font-weight: 600; margin-right: 6px; font-size: 10px; letter-spacing: 0.08em; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="hud-tl">
+  <div class="hud-title"><b>SYS.SCHEMATIC</b> // 3D ARCHITECTURE DRAFT</div>
+  <div class="modes">
+    <button id="m-openclaw" onclick="setMode('openclaw')">[1] OPENCLAW DAEMON</button>
+    <button id="m-hermes" onclick="setMode('hermes')">[2] HERMES AGENT</button>
+    <button id="m-current" class="warn" onclick="setMode('current')">[3] ENTITY · TODAY (6-PIECE TANGLE)</button>
+    <button id="m-target" class="ok" onclick="setMode('target')">[4] CORE + FILES + NODES + PLUGS</button>
+    <button id="m-triad" class="ok active" onclick="setMode('triad')">[5] IRREDUCIBLE TRIAD (STATE · LOOP · PORTS)</button>
+  </div>
+</div>
+
+<div class="hud-tr">
+  DRAG <span>ORBIT</span> · SHIFT+DRAG <span>PAN</span> · SCROLL <span>ZOOM</span> · CLICK <span>INSPECT MODULE</span> · R <span>RESET</span><br/>
+  PULSES: <span style="color:#62d4ff">SENSORY Δ</span> · <span style="color:#ff6b7a">ERROR ε</span> · <span style="color:#4ce3a0">ACTION / PRIOR</span> · <span style="color:#a78bfa">SLEEP DREAM</span>
+</div>
+
+<div class="inspector ok" id="inspector">
+  <div class="insp-hdr">
+    <span class="insp-name" id="i-name">CLICK ANY 3D NODE</span>
+    <span class="insp-tag" id="i-tag">ENTITY · TARGET</span>
+  </div>
+  <div class="insp-row"><b>ROLE</b><span id="i-role">Select a block in the 3D schematic to inspect its inputs, outputs, and structural fix.</span></div>
+  <div class="insp-row"><b>I/O</b><span id="i-io">Drag to orbit 360°, scroll to zoom, or press 1–4 to compare OpenClaw, Hermes, and Entity.</span></div>
+  <div class="insp-row"><b>FIX</b><span id="i-fix">Compare wire density between [3] Current and [4] Target.</span></div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Camera state
+const cam = { yaw: -0.68, pitch: 0.56, dist: 14.5, panX: 0, panY: 0 };
+function resetCam() { cam.yaw = -0.68; cam.pitch = 0.56; cam.dist = 14.5; cam.panX = 0; cam.panY = 0; }
+
+// Schematic Models
+const MODELS = {
+  openclaw: {
+    label: "OPENCLAW DAEMON MODEL",
+    nodes: [
+      { id: "ch",  x: -4.2, y: 1.6, z: 0,   w: 2.3, h: 0.7, d: 2.6, col: "#62d4ff", title: "CHANNELS", sub: "WhatsApp / TG / Slack / Web",
+        role: "All user messages enter through one gateway.", io: "User chat -> Normalized message stream", fix: "Clean single front door. No separate polling scripts." },
+      { id: "gw",  x: 0,    y: 1.6, z: 0,   w: 2.6, h: 1.1, d: 2.6, col: "#4ce3a0", title: "GATEWAY DAEMON", sub: "1 Always-On Process + Cron",
+        role: "Owns sessions, heartbeats, and tool routing.", io: "Channels + Cron -> Agent Session", fix: "Simple single spine. No voice/mail/lamp tangle." },
+      { id: "mem", x: 0,    y: -1.4, z: 0,  w: 2.6, h: 0.8, d: 2.4, col: "#a78bfa", title: "MARKDOWN MEMORY", sub: "SOUL.md / MEMORY.md / Daily",
+        role: "Plain text files on disk act as long-term memory.", io: "Pre-compaction flush -> Disk files", fix: "Zero DB complexity, but scales poorly past 100k+ personal files." },
+      { id: "llm", x: 4.2,  y: 1.6, z: 0,   w: 2.3, h: 0.9, d: 2.4, col: "#ffb84d", title: "AGENT SESSION", sub: "Claude / OpenAI / Local",
+        role: "Runs reasoning loop and calls local tools.", io: "Prompt + Memory -> Reply / Tool Call", fix: "Sends full personality + memory prefix every turn." }
+    ],
+    edges: [
+      { a: "ch", b: "gw",  col: "#62d4ff" },
+      { a: "gw", b: "llm", col: "#4ce3a0" },
+      { a: "gw", b: "mem", col: "#a78bfa" },
+      { a: "llm", b: "gw", col: "#4ce3a0" }
+    ]
+  },
+
+  hermes: {
+    label: "HERMES AGENT MODEL (NOUS)",
+    nodes: [
+      { id: "io",   x: -4.2, y: 1.8, z: 0,   w: 2.3, h: 0.7, d: 2.4, col: "#62d4ff", title: "MULTI-CHANNEL I/O", sub: "CLI / TG / Discord / Cron",
+        role: "Decoupled user and scheduled triggers.", io: "Triggers -> Resident Hermes Daemon", fix: "Clean separation between I/O and execution." },
+      { id: "core", x: 0,    y: 1.8, z: 0,   w: 2.6, h: 1.1, d: 2.6, col: "#4ce3a0", title: "HERMES DAEMON", sub: "Cognitive Router + Scheduler",
+        role: "Persistent resident manager for tasks and skills.", io: "Events -> Skill / Sub-harness RPC", fix: "Delegates heavy coding down to thin sub-harnesses." },
+      { id: "mem",  x: 0,    y: -1.4, z: 0,  w: 2.6, h: 0.8, d: 2.4, col: "#a78bfa", title: "3-TIER MEMORY", sub: "MEMORY.md + USER.md + Skills",
+        role: "Stores user profile and learned reusable skills.", io: "Completed runs -> Updated skill store", fix: "Self-improving skill loop, but cloud-API centric." },
+      { id: "rpc",  x: 4.2,  y: 1.8, z: 0,   w: 2.3, h: 0.9, d: 2.4, col: "#ffb84d", title: "THIN SUB-HARNESS", sub: "Pi / Code Runner (stdio RPC)",
+        role: "Executes isolated code edits via JSON stdio.", io: "Task JSON -> Tool trace + Diff", fix: "Keeps main daemon context clean and small." }
+    ],
+    edges: [
+      { a: "io",   b: "core", col: "#62d4ff" },
+      { a: "core", b: "rpc",  col: "#4ce3a0" },
+      { a: "core", b: "mem",  col: "#a78bfa" },
+      { a: "rpc",  b: "core", col: "#4ce3a0" }
+    ]
+  },
+
+  current: {
+    label: "ENTITY · CURRENT (MONOLITH + GAPS)",
+    nodes: [
+      { id: "senses", x: -4.8, y: 2.2, z: -2.0, w: 2.4, h: 0.7, d: 2.0, col: "#62d4ff", title: "BOOK SENSES", sub: "Mic/AUX · Webcam · CallKit · Chrome",
+        role: "Captures room voice, phone audio, app timeline, and screen.", io: "Raw audio + OS events -> entity-face / entity-day", fix: "Works well, but voice settings were untestable offline." },
+      { id: "apps",   x: -4.8, y: 2.2, z: 2.0,  w: 2.4, h: 0.7, d: 2.0, col: "#ff6b7a", title: "LIVE TRACKERS", sub: "Gmail · Calendar · iMessage · Health",
+        role: "Polls personal messages and schedules every few seconds.", io: "Unread items -> Jammed into voice daemon", fix: "GAP: Lives inside voice daemon; 60% dropped as NO_REPLY." },
+      { id: "cos",    x: 0,    y: 2.0, z: 0,    w: 2.9, h: 1.3, d: 2.8, col: "#ff6b7a", title: "ENTITY-COS (3,554 LOC)", sub: "Voice + SIP + Mail + Gate + Lamp",
+        role: "Single giant Python script doing 9 unrelated jobs.", io: "All audio + all trackers + T3 board -> CoS Thread", fix: "GAP: Monolith. Editing one feature risks breaking room voice." },
+      { id: "work",   x: 4.8,  y: 2.2, z: -2.0, w: 2.5, h: 0.8, d: 2.2, col: "#4ce3a0", title: "T3 WORKSPACES", sub: "Physics · Carbon · Quantivex · Grad",
+        role: "Where your real daily engineering and research runs.", io: "CoS commands -> Worker threads -> Git/Files", fix: "GAP: New threads start blank; must re-search history." },
+      { id: "llms",   x: 4.8,  y: 2.2, z: 2.0,  w: 2.5, h: 0.8, d: 2.0, col: "#ffb84d", title: "LLM SUBSCRIPTIONS", sub: "Gemini Neon · Claude · Codex ($0 API)",
+        role: "Runs reasoning on flat-rate subscriptions.", io: "Prompts + Tool calls -> Actions", fix: "Zero API cost is a huge win; keep this." },
+      { id: "vault",  x: 0,    y: -1.8, z: 0,   w: 4.6, h: 0.9, d: 3.0, col: "#a78bfa", title: "BACKDESK LINUX VAULT (877 GB)", sub: "recall.sqlite · Nextcloud · Immich · Dream · SIP",
+        role: "Always-on home server indexing your entire life.", io: "Files + Nightly Dream -> MODEL.md + Search", fix: "GAP: MODEL.md lagged 2 days behind book; no project briefs." }
+    ],
+    edges: [
+      { a: "senses", b: "cos",   col: "#62d4ff" },
+      { a: "apps",   b: "cos",   col: "#ff6b7a" },
+      { a: "cos",    b: "work",  col: "#4ce3a0" },
+      { a: "cos",    b: "llms",  col: "#ffb84d" },
+      { a: "work",   b: "llms",  col: "#ffb84d" },
+      { a: "cos",    b: "vault", col: "#ff6b7a" },
+      { a: "work",   b: "vault", col: "#a78bfa" }
+    ]
+  },
+
+  target: {
+    label: "ENTITY · NOV AXIOM: CORE + FILES + NODES + PLUGS",
+    nodes: [
+      { id: "nodes",  x: -4.8, y: 1.8, z: 0,    w: 2.7, h: 1.0, d: 3.4, col: "#62d4ff", title: "1. NODES (SENSES & CANVAS)", sub: "Mac Face · SIP Phone · iOS · Lamp · Visual Shell",
+        role: "Thin edge I/O + visual workbench (Scene JSON). Captures voice/app/mail/cal events and renders work at full fidelity.",
+        io: "World signals -> Perturbation Δ | Core commands -> Speech / Scene / Lamp",
+        fix: "Zero brain on the edge; self-tested audio & visual lenses." },
+      { id: "core",   x: 0,    y: 2.2, z: 0,    w: 3.0, h: 1.2, d: 2.8, col: "#4ce3a0", title: "2. CORE (NERVOUS DAEMON)", sub: "Event Bus · Fast Reflex · Closed-Loop Evals",
+        role: "One always-on loop. Routes every perturbation Δ to silent memory, local reflex, deep plug, or rare ✓ interrupt.",
+        io: "Events + Pinned Canon -> Memory update / Reflex / Plug dispatch",
+        fix: "Replaces 3,554-LOC monolith + NO_REPLY sink; merges original Kernel + Mind." },
+      { id: "canon",  x: 0,    y: 0.1, z: 0,    w: 3.6, h: 0.6, d: 2.6, col: "#38f2c2", title: "PINNED CANON SPINE (ZERO-SEARCH BOOT)", sub: "MODEL.md · CANON.md · projects/<name>.md",
+        role: "Auto-compiled 1-page briefs pinned with provenance IDs. Auto-injected into every new thread & plug on turn 1.",
+        io: "Raw Files (L2) -> Auto-compiled briefs -> Frozen KV-cache prefix",
+        fix: "SOLVES AMNESIA: No agent ever has to re-dig your history to orient." },
+      { id: "files",  x: 0,    y: -2.0, z: 0,   w: 4.8, h: 0.9, d: 3.2, col: "#a78bfa", title: "3. FILES (IMMUTABLE TERRITORY)", sub: "877GB Backdesk Vault · recall.sqlite · turns.sqlite",
+        role: "Lossless raw traces + throwaway SQLite/FTS5 index + time-pyramid consolidation (day -> week -> month -> you.md).",
+        io: "Every trace -> Append-only disk truth -> Deep SQL/FTS5 on demand",
+        fix: "Files are the territory; SQLite is the throwaway map." },
+      { id: "plugs",  x: 4.8,  y: 1.8, z: 0,    w: 2.8, h: 1.0, d: 3.4, col: "#ffb84d", title: "4. PLUGS (EXECUTION HANDS)", sub: "T3 Code · Compute (book/backdesk) · Shell · Browser",
+        role: "Swappable hands & engines (Gemini/Claude/Codex). T3 Code is just ONE plug for deep coding—NOT the center.",
+        io: "Task + Pinned Canon -> Reversible work now / Irreversible staged at ✓",
+        fix: "Restores distributed compute placement + swappable harnesses." }
+    ],
+    edges: [
+      { a: "nodes", b: "core",  col: "#62d4ff" },
+      { a: "core",  b: "nodes", col: "#4ce3a0" },
+      { a: "files", b: "canon", col: "#a78bfa" },
+      { a: "canon", b: "core",  col: "#38f2c2" },
+      { a: "canon", b: "plugs", col: "#38f2c2" },
+      { a: "core",  b: "plugs", col: "#4ce3a0" },
+      { a: "plugs", b: "core",  col: "#ffb84d" },
+      { a: "plugs", b: "files", col: "#a78bfa" }
+    ]
+  },
+
+  triad: {
+    label: "ENTITY · ACTIVE-INFERENCE TRIAD (STATE · LOOP · PORTS)",
+    enclosures: [
+      { x: -5.4, y: 1.4,  z: 0.0, w: 3.4, h: 4.8, d: 4.6, col: "#62d4ff", title: "ORGAN 1 // PORTS (BOUNDARY TRANSDUCERS)" },
+      { x: 0.2,  y: 2.0,  z: 0.0, w: 4.4, h: 4.4, d: 4.4, col: "#4ce3a0", title: "ORGAN 2 // LOOP (ACTIVE-INFERENCE DAEMON)" },
+      { x: 5.8,  y: -1.1, z: 0.0, w: 4.4, h: 4.2, d: 4.4, col: "#a78bfa", title: "ORGAN 3 // STATE (MACHINE-NATIVE SQLITE)" }
+    ],
+    nodes: [
+      // ORGAN 1: PORTS
+      { id: "p_voice", x: -5.4, y: 3.0,  z: -1.0, w: 2.6, h: 0.65, d: 1.7, col: "#62d4ff", title: "VOICE PORT (book)", sub: "AEC3 · VAD · SmartTurn · Phonon",
+        role: "Full-duplex room audio: Mac mic + CoreAudio tap -> 33-tap sinc AEC3 -> Silero VAD -> Smart Turn -> Phonon STT/TTS -> AUX.",
+        io: "Room speech -> Text Δ | TTS -> AUX (~128ms barge-in)",
+        fix: "Pure edge transducer; zero orchestration logic." },
+      { id: "p_phone", x: -5.4, y: 1.9,  z: 1.0,  w: 2.6, h: 0.65, d: 1.7, col: "#62d4ff", title: "PHONE PORT (backdesk)", sub: "Asterisk · SIP Bridge · CallKit",
+        role: "Mobile voice boundary over Tailscale (dial 100) via Asterisk + entity-sip-bridge.",
+        io: "iPhone CallKit <-> Normalized voice turns",
+        fix: "Shares identical State & Loop with desk room voice." },
+      { id: "p_vis",   x: -5.4, y: 0.8,  z: -1.0, w: 2.6, h: 0.65, d: 1.7, col: "#62d4ff", title: "VISION PORT (HYBRID)", sub: "$5 Cam ISP -> Cosmos -> SRD-SG1",
+        role: "Hardware ISP motion gate -> Edge Cosmos Tokenizer / 3-stage diff -> ambient SRD-SG1 text deltas.",
+        io: "Pixels -> Sparse text Δ + on-demand 256px ROI / 4x4 sheets",
+        fix: "Zero raw video streaming; wakes frontier VLM only on surprise." },
+      { id: "p_dig",   x: -5.4, y: -0.3, z: 1.0,  w: 2.6, h: 0.70, d: 1.9, col: "#ffb84d", title: "DIGITAL & ROBOT HANDS", sub: "Mail/Cal/iMsg · T3 Code · Robots",
+        role: "Digital senses (gwscli, imsg, X, recall) + deep T3 Code workbenches + future physical robot actuators.",
+        io: "App deltas -> LOOP | Smallest corrective action <- LOOP",
+        fix: "T3 Code is just one pluggable Port, not the center." },
+
+      // ORGAN 2: LOOP
+      { id: "l_pred",  x: 0.2,  y: 3.4,  z: -1.0, w: 2.8, h: 0.60, d: 1.5, col: "#4ce3a0", title: "PREDICTION GENERATOR", sub: "Expected Next State from Priors",
+        role: "Generates expected next sensory & project state from Active Priors before new signals arrive.",
+        io: "Active Priors -> Expected State P",
+        fix: "Turns passive polling into predictive coding." },
+      { id: "l_comp",  x: 0.2,  y: 2.1,  z: 0.0,  w: 2.6, h: 0.75, d: 1.8, col: "#ff6b7a", title: "COMPARATOR (ε = R − P/D)", sub: "Continuous Surprise & Goal-Gap",
+        role: "Computes prediction error ε = Reality − Prediction and goal gap against Desired States.",
+        io: "Port Reality R + Prediction P + Desired D -> Error ε",
+        fix: "Heart of the cybernetic loop: drives ε toward zero." },
+      { id: "l_gate",  x: -0.8, y: 0.8,  z: 1.1,  w: 2.1, h: 0.60, d: 1.4, col: "#ff6b7a", title: "SURPRISE GATE", sub: "Drop ε≈0 Silently (NO_REPLY)",
+        role: "Precision-weighted filter: drops zero-surprise routine noise silently at 0 tokens.",
+        io: "Low ε -> Drop | High ε -> Active Inference Router",
+        fix: "Eliminates 60% wasted LLM turns." },
+      { id: "l_rout",  x: 1.2,  y: 0.8,  z: -1.0, w: 2.2, h: 0.65, d: 1.5, col: "#4ce3a0", title: "ACTIVE INFERENCE ROUTER", sub: "Path A: Priors | Path B: Action",
+        role: "Dual-path policy: Path A updates Active Priors (perception); Path B dispatches smallest Port action.",
+        io: "High ε -> State Update (A) or Port Action (B)",
+        fix: "Reversible work runs now; irreversible routes to ✓ Gate." },
+      { id: "l_hum",   x: 0.2,  y: 3.4,  z: 1.2,  w: 2.4, h: 0.55, d: 1.3, col: "#ffb84d", title: "HUMAN DECISION GATE (✓)", sub: "Send · Spend · Delete · High-Stakes",
+        role: "Hard boundary for irreversible external commitments or high-uncertainty choices.",
+        io: "Gated action -> Voice/Phone Port for spoken ✓",
+        fix: "Only reason Entity interrupts you unsolicited." },
+
+      // ORGAN 3: STATE
+      { id: "s_pri",   x: 5.8,  y: 0.3,  z: -1.0, w: 3.0, h: 0.65, d: 1.6, col: "#a78bfa", title: "ACTIVE PRIORS (CORTEX)", sub: "Typed SQLite World Model (No .md)",
+        role: "Compressed machine-native state of fleet, projects, room geometry, and invariants (SQLite structs).",
+        io: "Path A updates + Sleep Replay -> Prediction Generator",
+        fix: "Machine-native ground truth; zero prose drift." },
+      { id: "s_des",   x: 5.8,  y: 0.3,  z: 1.0,  w: 3.0, h: 0.65, d: 1.6, col: "#38f2c2", title: "DESIRED STATES & ORACLES", sub: "Typed Goals + Executable Checks",
+        role: "Pinned target states + falsifiable verification oracles (expected vs actual).",
+        io: "Pinned Targets -> Comparator & Zero-Search Boot",
+        fix: "No agent ever re-searches history to know your goals." },
+      { id: "s_hip",   x: 5.8,  y: -1.3, z: -1.0, w: 3.0, h: 0.65, d: 1.6, col: "#62d4ff", title: "SURPRISE BUFFER (HIPPOCAMPUS)", sub: "Append-Only High-ε Delta Log",
+        role: "Stores ONLY high-surprise events that violated expectation (routine noise dropped at gate).",
+        io: "High-ε deltas -> Structured SQLite/FTS5 log",
+        fix: "Tiny, high-signal episodic trace instead of noisy transcripts." },
+      { id: "s_slp",   x: 5.8,  y: -1.3, z: 1.0,  w: 3.0, h: 0.65, d: 1.6, col: "#a78bfa", title: "SLEEP CONSOLIDATION (DREAM)", sub: "Nightly Replay -> Update Priors",
+        role: "Offline nightly replay on backdesk distills episodic deltas into updated Cortex priors & prunes noise.",
+        io: "Hippocampus deltas -> Refined Active Priors",
+        fix: "Continuous overnight sharpening without blocking live voice." },
+      { id: "s_md",    x: 5.8,  y: -3.2, z: 0.0,  w: 2.8, h: 0.45, d: 1.4, col: "#677790", title: "DISPOSABLE .MD EXPORT", sub: "Optional Human View (Outside Canon)",
+        role: "Read-only Markdown export rendered on demand for human inspection. Never source of truth.",
+        io: "SQLite State -> Disposable .md view",
+        fix: "Keeps human readability without polluting machine state." }
+    ],
+    edges: [
+      // Sensory deltas (Cyan)
+      { a: "p_voice", b: "l_comp", col: "#62d4ff" },
+      { a: "p_phone", b: "l_comp", col: "#62d4ff" },
+      { a: "p_vis",   b: "l_comp", col: "#62d4ff" },
+      { a: "p_dig",   b: "l_comp", col: "#62d4ff" },
+      // Priors & Desired -> Loop (Emerald/Teal)
+      { a: "s_pri",   b: "l_pred", col: "#4ce3a0" },
+      { a: "l_pred",  b: "l_comp", col: "#4ce3a0" },
+      { a: "s_des",   b: "l_comp", col: "#38f2c2" },
+      // Error ε (Red/Coral)
+      { a: "l_comp",  b: "l_gate", col: "#ff6b7a" },
+      { a: "l_gate",  b: "l_rout", col: "#ff6b7a" },
+      { a: "l_gate",  b: "s_hip",  col: "#62d4ff" },
+      // Active Inference Dual Path (Emerald)
+      { a: "l_rout",  b: "s_pri",  col: "#4ce3a0" },
+      { a: "l_rout",  b: "p_dig",  col: "#4ce3a0" },
+      { a: "l_rout",  b: "l_hum",  col: "#ffb84d" },
+      { a: "l_hum",   b: "p_voice",col: "#ffb84d" },
+      // Sleep Consolidation (Violet)
+      { a: "s_hip",   b: "s_slp",  col: "#a78bfa" },
+      { a: "s_slp",   b: "s_pri",  col: "#a78bfa" },
+      { a: "s_pri",   b: "s_md",   col: "#677790" }
+    ]
+  }
+};
+
+let mode = 'triad';
+let selectedId = 'loop';
+
+function setMode(m) {
+  mode = m;
+  ['openclaw','hermes','current','target','triad'].forEach(k => {
+    document.getElementById('m-' + k).classList.toggle('active', k === m);
+  });
+  const first = MODELS[m].nodes.find(n => n.id === 'l_comp' || n.id === 'loop') || MODELS[m].nodes[0];
+  selectNode(first);
+}
+
+function selectNode(n) {
+  selectedId = n.id;
+  const box = document.getElementById('inspector');
+  box.className = 'inspector ' + (n.col === '#ff6b7a' ? 'err' : (n.col === '#4ce3a0' ? 'ok' : ''));
+  document.getElementById('i-name').textContent = n.title + ' — ' + n.sub;
+  document.getElementById('i-tag').textContent = MODELS[mode].label;
+  document.getElementById('i-role').textContent = n.role;
+  document.getElementById('i-io').textContent = n.io;
+  document.getElementById('i-fix').textContent = n.fix;
+}
+
+// 3D Projection
+function project(x, y, z) {
+  const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const rx = x * cy - z * sy;
+  const rz = x * sy + z * cy;
+  const ry = y * cp - rz * sp;
+  const rz2 = y * sp + rz * cp + cam.dist;
+  const fov = Math.min(W, H) * 0.95;
+  const scale = fov / Math.max(1.5, rz2);
+  return { sx: W * 0.5 + cam.panX + rx * scale, sy: H * 0.52 + cam.panY - ry * scale, z: rz2, scale };
+}
+
+function drawGrid() {
+  ctx.strokeStyle = 'rgba(42, 58, 82, 0.28)';
+  ctx.lineWidth = 1;
+  const y = -2.4;
+  for (let i = -8; i <= 8; i += 2) {
+    const a = project(i, y, -6), b = project(i, y, 6);
+    ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+  }
+  for (let j = -6; j <= 6; j += 2) {
+    const a = project(-8, y, j), b = project(8, y, j);
+    ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+  }
+}
+
+let hitBoxes = [];
+
+function drawPrism(n) {
+  const hw = n.w / 2, hh = n.h / 2, hd = n.d / 2;
+  const verts = [
+    [n.x-hw, n.y-hh, n.z-hd], [n.x+hw, n.y-hh, n.z-hd],
+    [n.x+hw, n.y-hh, n.z+hd], [n.x-hw, n.y-hh, n.z+hd],
+    [n.x-hw, n.y+hh, n.z-hd], [n.x+hw, n.y+hh, n.z-hd],
+    [n.x+hw, n.y+hh, n.z+hd], [n.x-hw, n.y+hh, n.z+hd],
+  ].map(v => project(v[0], v[1], v[2]));
+
+  const faces = [
+    { idx: [4,5,6,7], shade: 0.20 }, // top
+    { idx: [0,1,5,4], shade: 0.10 },
+    { idx: [1,2,6,5], shade: 0.13 },
+    { idx: [2,3,7,6], shade: 0.08 },
+    { idx: [3,0,4,7], shade: 0.11 },
+  ];
+  const isSel = n.id === selectedId;
+
+  faces.sort((f1, f2) => {
+    const z1 = f1.idx.reduce((s,i)=>s+verts[i].z,0)/4;
+    const z2 = f2.idx.reduce((s,i)=>s+verts[i].z,0)/4;
+    return z2 - z1;
+  });
+
+  for (const f of faces) {
+    ctx.beginPath();
+    f.idx.forEach((vi, k) => k ? ctx.lineTo(verts[vi].sx, verts[vi].sy) : ctx.moveTo(verts[vi].sx, verts[vi].sy));
+    ctx.closePath();
+    ctx.fillStyle = `rgba(14, 20, 30, 0.86)`;
+    ctx.fill();
+    ctx.strokeStyle = isSel ? '#ffffff' : n.col;
+    ctx.globalAlpha = isSel ? 0.95 : 0.65;
+    ctx.lineWidth = isSel ? 1.8 : 1.1;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // Top label
+  const c = project(n.x, n.y + hh + 0.18, n.z);
+  ctx.textAlign = 'center';
+  ctx.font = '600 11px "SF Mono", Menlo, monospace';
+  ctx.fillStyle = isSel ? '#ffffff' : n.col;
+  ctx.fillText(n.title, c.sx, c.sy - 4);
+  ctx.font = '400 9.5px "SF Mono", Menlo, monospace';
+  ctx.fillStyle = '#8fa3be';
+  ctx.fillText(n.sub, c.sx, c.sy + 9);
+
+  // Bounding box for click hit-test
+  const xs = verts.map(v => v.sx), ys = verts.map(v => v.sy);
+  hitBoxes.push({
+    node: n,
+    minX: Math.min(...xs), maxX: Math.max(...xs),
+    minY: Math.min(...ys), maxY: Math.max(...ys),
+    depth: c.z
+  });
+}
+
+function drawEnclosure(enc) {
+  const hw = enc.w / 2, hh = enc.h / 2, hd = enc.d / 2;
+  const v = [
+    [enc.x-hw, enc.y-hh, enc.z-hd], [enc.x+hw, enc.y-hh, enc.z-hd],
+    [enc.x+hw, enc.y-hh, enc.z+hd], [enc.x-hw, enc.y-hh, enc.z+hd],
+    [enc.x-hw, enc.y+hh, enc.z-hd], [enc.x+hw, enc.y+hh, enc.z-hd],
+    [enc.x+hw, enc.y+hh, enc.z+hd], [enc.x-hw, enc.y+hh, enc.z+hd],
+  ].map(p => project(p[0], p[1], p[2]));
+  const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = enc.col;
+  ctx.globalAlpha = 0.28;
+  ctx.lineWidth = 1.1;
+  for (const [a, b] of edges) {
+    ctx.beginPath(); ctx.moveTo(v[a].sx, v[a].sy); ctx.lineTo(v[b].sx, v[b].sy); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  const top = project(enc.x, enc.y + hh + 0.35, enc.z);
+  ctx.globalAlpha = 0.9;
+  ctx.font = '700 10.5px "SF Mono", Menlo, monospace';
+  ctx.fillStyle = enc.col;
+  ctx.textAlign = 'center';
+  ctx.fillText(enc.title, top.sx, top.sy);
+  ctx.restore();
+}
+
+function render(t) {
+  ctx.clearRect(0, 0, W, H);
+  drawGrid();
+
+  const m = MODELS[mode];
+  if (m.enclosures) {
+    for (const enc of m.enclosures) drawEnclosure(enc);
+  }
+  const byId = Object.fromEntries(m.nodes.map(n => [n.id, n]));
+
+  // Draw wires & animated packets
+  for (let i = 0; i < m.edges.length; i++) {
+    const e = m.edges[i];
+    const na = byId[e.a], nb = byId[e.b];
+    if (!na || !nb) continue;
+    const pa = project(na.x, na.y, na.z);
+    const pb = project(nb.x, nb.y, nb.z);
+
+    ctx.beginPath();
+    ctx.moveTo(pa.sx, pa.sy);
+    ctx.lineTo(pb.sx, pb.sy);
+    ctx.strokeStyle = e.col;
+    ctx.globalAlpha = 0.35;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // Animated packet dot
+    const u = ((t * 0.00045) + i * 0.23) % 1;
+    const px = na.x + (nb.x - na.x) * u;
+    const py = na.y + (nb.y - na.y) * u;
+    const pz = na.z + (nb.z - na.z) * u;
+    const pp = project(px, py, pz);
+    ctx.beginPath();
+    ctx.arc(pp.sx, pp.sy, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = e.col;
+    ctx.fill();
+  }
+
+  // Painter's algorithm sort for 3D prisms
+  hitBoxes = [];
+  const sorted = [...m.nodes].sort((a, b) => project(b.x, b.y, b.z).z - project(a.x, a.y, a.z).z);
+  for (const n of sorted) drawPrism(n);
+
+  // Glowing comparator pulse ring at the heart of LOOP in Triad mode
+  if (mode === 'triad') {
+    const lp = byId['l_comp'];
+    if (lp) {
+      const c = project(lp.x, lp.y, lp.z);
+      const r = 20 + Math.sin(t * 0.0045) * 5;
+      ctx.beginPath();
+      ctx.arc(c.sx, c.sy, r, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 107, 122, 0.65)';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    }
+  }
+
+  requestAnimationFrame(render);
+}
+
+// Mouse / Keyboard controls
+let dragging = false, panning = false, moved = false, lx = 0, ly = 0;
+canvas.addEventListener('mousedown', e => {
+  dragging = true; moved = false;
+  panning = e.shiftKey || e.button === 2;
+  lx = e.clientX; ly = e.clientY;
+});
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  const dx = e.clientX - lx, dy = e.clientY - ly;
+  if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+  lx = e.clientX; ly = e.clientY;
+  if (panning) {
+    cam.panX += dx; cam.panY += dy;
+  } else {
+    cam.yaw += dx * 0.007;
+    cam.pitch = Math.max(-0.2, Math.min(1.35, cam.pitch + dy * 0.007));
+  }
+});
+window.addEventListener('mouseup', e => {
+  if (dragging && !moved) {
+    const mx = e.clientX, my = e.clientY;
+    const hits = hitBoxes.filter(b => mx >= b.minX && mx <= b.maxX && my >= b.minY && my <= b.maxY);
+    if (hits.length) {
+      hits.sort((a, b) => a.depth - b.depth);
+      selectNode(hits[0].node);
+    }
+  }
+  dragging = false;
+});
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  cam.dist = Math.max(7, Math.min(26, cam.dist + e.deltaY * 0.01));
+}, { passive: false });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+window.addEventListener('keydown', e => {
+  if (e.key === '1') setMode('openclaw');
+  if (e.key === '2') setMode('hermes');
+  if (e.key === '3') setMode('current');
+  if (e.key === '4') setMode('target');
+  if (e.key === '5') setMode('triad');
+  if (e.key === 'r' || e.key === 'R') resetCam();
+});
+
+setMode('triad');
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

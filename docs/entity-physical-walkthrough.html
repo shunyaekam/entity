@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ENTITY // PHYSICAL DOCUMENTARY</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #05070b; color: #e4ecf7;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+    user-select: none;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; }
+
+  /* Floating whisper-quiet phase label */
+  .phase-tag {
+    position: fixed; top: 28px; left: 50%; transform: translateX(-50%);
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 11px; letter-spacing: 0.22em; text-transform: uppercase;
+    color: rgba(130, 215, 255, 0.78);
+    pointer-events: none; transition: opacity 0.4s;
+  }
+
+  /* Cinematic minimal subtitle */
+  .sub-wrap {
+    position: fixed; bottom: 76px; left: 50%; transform: translateX(-50%);
+    width: min(740px, 88vw); text-align: center;
+    pointer-events: none;
+  }
+  .sub {
+    display: inline-block;
+    font-size: 16px; font-weight: 400; line-height: 1.5;
+    color: rgba(235, 242, 252, 0.92);
+    background: rgba(5, 7, 11, 0.58);
+    backdrop-filter: blur(8px);
+    padding: 8px 18px; border-radius: 999px;
+    transition: opacity 0.35s;
+  }
+
+  /* Unobtrusive bottom player bar */
+  .player {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    width: min(640px, 90vw);
+    display: flex; align-items: center; gap: 14px;
+    background: rgba(10, 14, 22, 0.72);
+    backdrop-filter: blur(10px);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 999px;
+    padding: 8px 16px;
+    z-index: 10;
+  }
+  .play-btn {
+    background: none; border: none; color: #e4ecf7;
+    font-size: 14px; cursor: pointer; width: 26px; height: 26px;
+    display: grid; place-items: center;
+  }
+  .play-btn:hover { color: #62d4ff; }
+  .scrub {
+    flex: 1; height: 4px; background: rgba(255,255,255,0.12);
+    border-radius: 999px; cursor: pointer; position: relative;
+  }
+  .scrub-fill {
+    height: 100%; width: 0%; background: linear-gradient(90deg, #62d4ff, #4ce3a0);
+    border-radius: 999px; pointer-events: none;
+  }
+  .time {
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 11px; color: #8da0ba; min-width: 72px; text-align: right;
+  }
+
+  /* Autoplay fallback overlay (only visible if browser blocks unmuted autoplay) */
+  .gate {
+    position: fixed; inset: 0; z-index: 20;
+    background: rgba(5, 7, 11, 0.78);
+    backdrop-filter: blur(10px);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; cursor: pointer; transition: opacity 0.4s;
+  }
+  .gate.hidden { opacity: 0; pointer-events: none; }
+  .gate-circle {
+    width: 74px; height: 74px; border-radius: 50%;
+    border: 1.5px solid rgba(98, 212, 255, 0.75);
+    display: grid; place-items: center;
+    font-size: 24px; color: #62d4ff;
+    box-shadow: 0 0 40px rgba(98, 212, 255, 0.25);
+  }
+  .gate-lbl {
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 12px; letter-spacing: 0.18em; color: #c7d6ea;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="phase-tag" id="phase">01 · ACOUSTIC CAPTURE</div>
+<div class="sub-wrap"><div class="sub" id="sub"></div></div>
+
+<div class="player">
+  <button class="play-btn" id="play-btn" onclick="togglePlay()">❚❚</button>
+  <div class="scrub" id="scrub"><div class="scrub-fill" id="scrub-fill"></div></div>
+  <button class="play-btn" id="mic-btn" title="Voice Barge-In Pause" onclick="toggleMic()" style="width:auto;padding:0 6px;font-size:11px;color:#8da0ba;">🎙 OFF</button>
+  <div class="time" id="time">0:00 / 1:07</div>
+</div>
+
+<div class="gate" id="gate" onclick="startFilm()">
+  <div class="gate-circle">▶</div>
+  <div class="gate-lbl">CLICK TO PLAY · PHONON-31M NARRATED FILM (1:07)</div>
+</div>
+
+<audio id="aud" src="entity-walkthrough-narration.m4a" preload="auto"></audio>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const aud = document.getElementById('aud');
+let W = 0, H = 0, DPR = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+const TOTAL = 67.50;
+const BEATS = [
+  { id: 0, start: 0.00,  end: 9.09,  tag: "01 · ACOUSTIC ECHO",          sub: "Every voice starts as a pressure wave hitting your MacBook microphone. Without echo cancellation, your own speaker bounces straight back." },
+  { id: 1, start: 9.09,  end: 18.02, tag: "02 · PHASE CANCELLATION",     sub: "WebRTC echo cancellation inverts the speaker wave in real time. The two waves collide and cancel to zero." },
+  { id: 2, start: 18.02, end: 27.67, tag: "03 · UNIFIED MEMORY",         sub: "Your voice flows into Apple Silicon unified memory, turning into clean tokens in 50 ms. Now watch three real events arrive at once." },
+  { id: 3, start: 27.67, end: 49.56, tag: "04 · 2-STAGE DECISION ENGINE",sub: "Event A (5 group pings) → Stage 1 drops to SQLite (0 tok). Event B (T3 done) → Stage 2 updates state/background hand. Event C (send/spend) → Human Gate ✓ → Speaker." },
+  { id: 4, start: 49.56, end: 57.77, tag: "05 · BOUNDARY PORTS",         sub: "Encrypted Tailscale beams connect your Mac to Backdesk's vault and phone, while your camera compresses 10,000 pixels into 16 crisp tiles." },
+  { id: 5, start: 57.77, end: 67.50, tag: "06 · 128ms BARGE-IN",         sub: "Speech streams back out your speaker. Speak or press Space anytime to freeze this film on the exact frame. One closed, silent loop." }
+];
+
+// Optional Web Audio Mic Barge-In Listener (freezes film when you speak)
+let micActive = false, micStream = null, micAnalyser = null, micData = null;
+async function toggleMic() {
+  const btn = document.getElementById('mic-btn');
+  if (micActive) {
+    micActive = false;
+    if (micStream) micStream.getTracks().forEach(t => t.stop());
+    micStream = null; micAnalyser = null;
+    btn.textContent = '🎙 OFF'; btn.style.color = '#8da0ba';
+    return;
+  }
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(micStream);
+    micAnalyser = ac.createAnalyser();
+    micAnalyser.fftSize = 512;
+    src.connect(micAnalyser);
+    micData = new Float32Array(micAnalyser.fftSize);
+    micActive = true;
+    btn.textContent = '🎙 LIVE'; btn.style.color = '#4ce3a0';
+  } catch {
+    btn.textContent = '🎙 N/A';
+  }
+}
+
+let playing = false;
+let simTime = 0;
+let lastTs = performance.now();
+
+function startFilm() {
+  document.getElementById('gate').classList.add('hidden');
+  aud.play().then(() => { playing = true; updateBtn(); }).catch(() => { playing = true; updateBtn(); });
+}
+
+function togglePlay() {
+  if (playing) {
+    aud.pause(); playing = false;
+  } else {
+    document.getElementById('gate').classList.add('hidden');
+    if (simTime >= TOTAL - 0.1) { simTime = 0; aud.currentTime = 0; }
+    aud.play().catch(() => {});
+    playing = true;
+  }
+  updateBtn();
+}
+
+function updateBtn() {
+  document.getElementById('play-btn').textContent = playing ? '❚❚' : '▶';
+}
+
+document.getElementById('scrub').addEventListener('click', e => {
+  const r = e.currentTarget.getBoundingClientRect();
+  const u = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  simTime = u * TOTAL;
+  if (!isNaN(aud.duration)) aud.currentTime = simTime;
+});
+
+window.addEventListener('keydown', e => {
+  if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+});
+
+// Try auto-playing immediately; if browser blocks audio, keep gate visible
+aud.play().then(() => {
+  document.getElementById('gate').classList.add('hidden');
+  playing = true; updateBtn();
+}).catch(() => {});
+
+// Particle pool for noise & tokens
+const particles = Array.from({ length: 70 }, (_, i) => ({
+  seed: i * 1.618,
+  yOff: ((i * 37) % 100 - 50) * 3.2,
+  speed: 0.22 + (i % 7) * 0.04,
+  high: i % 19 === 0
+}));
+
+function fmt(s) {
+  const m = Math.floor(s / 60);
+  const sec = Math.floor(s % 60);
+  return `${m}:${sec < 10 ? '0' : ''}${sec}`;
+}
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+
+// Smooth camera pan across the 6 spatial scenes
+let camX = 0;
+
+function draw(now) {
+  const dt = Math.min(0.05, (now - lastTs) / 1000);
+  lastTs = now;
+
+  if (playing) {
+    // Check live mic barge-in interrupt
+    if (micActive && micAnalyser && micData) {
+      micAnalyser.getFloatTimeDomainData(micData);
+      let s = 0; for (let i = 0; i < micData.length; i++) s += micData[i] * micData[i];
+      if (Math.sqrt(s / micData.length) > 0.08) {
+        aud.pause(); playing = false; updateBtn();
+      }
+    }
+    if (!aud.paused && !isNaN(aud.currentTime)) {
+      simTime = aud.currentTime;
+    } else {
+      simTime += dt;
+    }
+    if (simTime >= TOTAL) {
+      simTime = TOTAL; playing = false; updateBtn();
+    }
+  }
+
+  // Update HUD
+  const beat = BEATS.find(b => simTime >= b.start && simTime < b.end) || BEATS[BEATS.length - 1];
+  document.getElementById('phase').textContent = beat.tag;
+  document.getElementById('sub').textContent = beat.sub;
+  document.getElementById('scrub-fill').style.width = (simTime / TOTAL * 100) + '%';
+  document.getElementById('time').textContent = `${fmt(simTime)} / ${fmt(TOTAL)}`;
+
+  // Clear with deep cinematic vignette
+  const bg = ctx.createRadialGradient(W * 0.5, H * 0.5, 40, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
+  bg.addColorStop(0, '#0d1420');
+  bg.addColorStop(1, '#04060a');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const cx = W * 0.5, cy = H * 0.48;
+  const localT = (simTime - beat.start) / Math.max(0.1, beat.end - beat.start);
+
+  // Smooth camera offset
+  const targetCamX = beat.id * 40;
+  camX = lerp(camX, targetCamX, 0.05);
+
+  ctx.save();
+
+  // =========================================================================
+  // BEAT 0: ACOUSTIC PRESSURE RINGS + ECHO COLLISION
+  // =========================================================================
+  if (beat.id === 0) {
+    const srcX = W * 0.22, micX = W * 0.55, spkX = W * 0.80;
+    // Expanding cyan voice rings
+    for (let i = 0; i < 6; i++) {
+      const r = ((simTime * 110 + i * 52) % 310) + 14;
+      ctx.beginPath();
+      ctx.arc(srcX, cy, r, -0.7, 0.7);
+      ctx.strokeStyle = `rgba(98, 212, 255, ${(1 - r / 324) * 0.75})`;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    // Red speaker echo rings appear at t > 3.2s
+    const echoAlpha = clamp01((simTime - 3.0) / 1.2);
+    if (echoAlpha > 0) {
+      for (let i = 0; i < 5; i++) {
+        const r = ((simTime * 130 + i * 55) % 275) + 14;
+        ctx.beginPath();
+        ctx.arc(spkX, cy - 90, r, Math.PI * 0.65, Math.PI * 1.15);
+        ctx.strokeStyle = `rgba(255, 94, 114, ${(1 - r / 289) * 0.8 * echoAlpha})`;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
+    }
+    // Sleek MacBook silhouette at micX
+    ctx.strokeStyle = 'rgba(200, 220, 245, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(micX - 42, cy + 56); ctx.lineTo(micX + 42, cy + 56);
+    ctx.moveTo(micX - 30, cy + 56); ctx.lineTo(micX - 30, cy - 36);
+    ctx.lineTo(micX + 30, cy - 36); ctx.lineTo(micX + 30, cy + 56);
+    ctx.stroke();
+    // Live corrupted waveform inside screen
+    ctx.beginPath();
+    for (let x = -24; x <= 24; x += 2) {
+      const y = Math.sin(x * 0.25 - simTime * 10) * 8 + echoAlpha * Math.sin(x * 0.7 + simTime * 19) * 14;
+      if (x === -24) ctx.moveTo(micX + x, cy + 10 + y); else ctx.lineTo(micX + x, cy + 10 + y);
+    }
+    ctx.strokeStyle = echoAlpha > 0.3 ? '#ff5e72' : '#62d4ff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // =========================================================================
+  // BEAT 1: PHASE-INVERTED AEC3 CANCELLATION
+  // =========================================================================
+  if (beat.id === 1) {
+    const cancel = clamp01((localT - 0.25) / 0.45);
+    const w = Math.min(680, W * 0.74), x0 = cx - w / 2;
+
+    // Top: Red echo wave + Emerald inverted reference wave merging
+    const sep = (1 - cancel) * 44;
+    for (const sign of [1, -1]) {
+      ctx.beginPath();
+      for (let i = 0; i <= w; i += 3) {
+        const u = i / w, env = Math.sin(u * Math.PI);
+        const y = cy - 40 + sign * sep + sign * Math.sin(u * 26 - simTime * 9) * 28 * env * (1 - cancel * 0.92);
+        if (i === 0) ctx.moveTo(x0 + i, y); else ctx.lineTo(x0 + i, y);
+      }
+      ctx.strokeStyle = sign === 1 ? `rgba(255, 94, 114, ${1 - cancel * 0.7})` : `rgba(76, 227, 160, ${0.85})`;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
+    // Bottom: Resulting razor-clean cyan voice wave
+    ctx.beginPath();
+    for (let i = 0; i <= w; i += 3) {
+      const u = i / w, env = Math.sin(u * Math.PI);
+      const noise = (1 - cancel) * Math.sin(u * 48 + simTime * 17) * 18 * env;
+      const y = cy + 85 + Math.sin(u * 14 - simTime * 7) * 22 * env + noise;
+      if (i === 0) ctx.moveTo(x0 + i, y); else ctx.lineTo(x0 + i, y);
+    }
+    ctx.strokeStyle = '#62d4ff';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+  }
+
+  // =========================================================================
+  // BEAT 2: M4 PRO UNIFIED MEMORY CHANNEL + APP PING FLOOD
+  // =========================================================================
+  if (beat.id === 2) {
+    const chY = cy + 20;
+    // Glowing unified memory optical channel
+    const g = ctx.createLinearGradient(0, chY - 18, 0, chY + 18);
+    g.addColorStop(0, 'rgba(98,212,255,0)');
+    g.addColorStop(0.5, 'rgba(98,212,255,0.18)');
+    g.addColorStop(1, 'rgba(98,212,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(W * 0.1, chY - 18, W * 0.8, 36);
+
+    // Clean voice tokens gliding left -> right
+    for (let i = 0; i < 9; i++) {
+      const u = ((simTime * 0.32 + i / 9) % 1);
+      const x = W * 0.12 + u * W * 0.76;
+      ctx.beginPath(); ctx.arc(x, chY, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#62d4ff'; ctx.fill();
+    }
+    // App ping flood raining down after localT > 0.35
+    const flood = clamp01((localT - 0.3) / 0.3);
+    if (flood > 0) {
+      for (const p of particles) {
+        const u = (simTime * p.speed + p.seed) % 1;
+        const x = cx + p.yOff * 2.2;
+        const y = lerp(H * 0.12, chY + 12, u);
+        ctx.beginPath(); ctx.arc(x, y, 2.8, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(255, 110, 125, ${0.75 * flood})`;
+        ctx.fill();
+      }
+    }
+  }
+
+  // =========================================================================
+  // BEAT 3: CONCRETE 3-EVENT 2-STAGE DECISION ENGINE (Zero Vagueness)
+  // =========================================================================
+  if (beat.id === 3) {
+    const xIn = W * 0.14, xS1 = W * 0.36, xS2 = W * 0.62, xOut = W * 0.86;
+    const yA = cy - 115, yB = cy, yC = cy + 115;
+
+    // Stage 1 translucent barrier (Deterministic Rule + Surprise Gate)
+    const g1 = ctx.createLinearGradient(xS1 - 14, 0, xS1 + 14, 0);
+    g1.addColorStop(0, 'rgba(98,212,255,0)'); g1.addColorStop(0.5, 'rgba(98,212,255,0.38)'); g1.addColorStop(1, 'rgba(98,212,255,0)');
+    ctx.fillStyle = g1; ctx.fillRect(xS1 - 14, cy - 165, 28, 330);
+
+    // Stage 2 translucent core (Decision Router + Compact Active State)
+    const g2 = ctx.createLinearGradient(xS2 - 16, 0, xS2 + 16, 0);
+    g2.addColorStop(0, 'rgba(76,227,160,0)'); g2.addColorStop(0.5, 'rgba(76,227,160,0.38)'); g2.addColorStop(1, 'rgba(76,227,160,0)');
+    ctx.fillStyle = g2; ctx.fillRect(xS2 - 16, cy - 165, 32, 330);
+
+    ctx.font = '600 10px "SF Mono", Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#62d4ff'; ctx.fillText('STAGE 1 · SURPRISE GATE', xS1, cy - 176);
+    ctx.fillStyle = '#4ce3a0'; ctx.fillText('STAGE 2 · DECISION ROUTER', xS2, cy - 176);
+
+    // Helper for clean glowing flow lines
+    const line = (x1, y1, x2, y2, col, a = 0.35) => {
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+      ctx.strokeStyle = col; ctx.globalAlpha = a; ctx.lineWidth = 1.6; ctx.stroke(); ctx.globalAlpha = 1;
+    };
+
+    // EVENT A: 5 routine group-chat pings -> Stage 1 -> Drop to SQLite (0 tokens)
+    const aFocus = localT < 0.36 ? 1.0 : 0.45;
+    line(xIn, yA, xS1, yA, '#62d4ff', 0.4 * aFocus);
+    line(xS1, yA, xS1, yA + 48, '#7e93b0', 0.5 * aFocus);
+    for (let i = 0; i < 5; i++) {
+      const u = (simTime * 0.42 + i * 0.18) % 1;
+      const px = lerp(xIn, xS1, u);
+      ctx.beginPath(); ctx.arc(px, yA + (i - 2) * 3, 2.8, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(98, 212, 255, ${0.85 * aFocus})`; ctx.fill();
+    }
+    ctx.textAlign = 'left';
+    ctx.fillStyle = `rgba(180, 210, 240, ${aFocus})`;
+    ctx.fillText('A · 5 GROUP PINGS', xIn, yA - 16);
+    ctx.fillStyle = `rgba(130, 155, 185, ${aFocus})`;
+    ctx.fillText('ε=0 → SQLite (0 tok)', xS1 + 14, yA + 38);
+
+    // EVENT B: Finished T3 thread -> Stage 1 -> Stage 2 -> Branch 1 (State) + Branch 2 (Background Hand)
+    const bFocus = (localT >= 0.30 && localT < 0.68) ? 1.0 : 0.45;
+    line(xIn, yB, xS2, yB, '#4ce3a0', 0.5 * bFocus);
+    line(xS2, yB, xOut, yB - 34, '#a78bfa', 0.6 * bFocus);
+    line(xS2, yB, xOut, yB + 34, '#4ce3a0', 0.6 * bFocus);
+    const uB = (simTime * 0.38) % 1;
+    const bx = lerp(xIn, xOut, uB);
+    const by = bx < xS2 ? yB : lerp(yB, yB - 34, (bx - xS2) / (xOut - xS2));
+    const by2 = bx < xS2 ? yB : lerp(yB, yB + 34, (bx - xS2) / (xOut - xS2));
+    ctx.beginPath(); ctx.arc(bx, by, 4.4, 0, Math.PI * 2); ctx.fillStyle = `rgba(167, 139, 250, ${bFocus})`; ctx.fill();
+    if (bx >= xS2) { ctx.beginPath(); ctx.arc(bx, by2, 4.4, 0, Math.PI * 2); ctx.fillStyle = `rgba(76, 227, 160, ${bFocus})`; ctx.fill(); }
+    ctx.fillStyle = `rgba(76, 227, 160, ${bFocus})`; ctx.fillText('B · T3 DONE / CAM Δ', xIn, yB - 14);
+    ctx.fillStyle = `rgba(167, 139, 250, ${bFocus})`; ctx.fillText('B1 · QUIET STATE UPDATE', xOut - 135, yB - 42);
+    ctx.fillStyle = `rgba(76, 227, 160, ${bFocus})`; ctx.fillText('B2 · SAFE BG HAND', xOut - 135, yB + 50);
+
+    // EVENT C: Urgent email send / spend -> Stage 1 -> Stage 2 -> Branch 3 (Human Gate ✓ -> Speaker)
+    const cFocus = localT >= 0.62 ? 1.0 : 0.45;
+    line(xIn, yC, xOut, yC, '#ff6b7a', 0.65 * cFocus);
+    const uC = (simTime * 0.36 + 0.5) % 1;
+    const cxP = lerp(xIn, xOut, uC);
+    ctx.beginPath(); ctx.arc(cxP, yC, 5.2, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255, 107, 122, ${cFocus})`; ctx.fill();
+    ctx.fillStyle = `rgba(255, 130, 145, ${cFocus})`; ctx.fillText('C · SEND / SPEND / BLOCKER', xIn, yC - 14);
+    ctx.fillStyle = `rgba(255, 184, 77, ${cFocus})`; ctx.fillText('B3 · HUMAN GATE ✓ → AUX / PHONE', xOut - 175, yC - 14);
+  }
+
+  // =========================================================================
+  // BEAT 4: TAILSCALE FIBER ARCS + CAMERA PIXEL COLLAPSE (10,000 -> 16 TILES)
+  // =========================================================================
+  if (beat.id === 4) {
+    const macX = W * 0.24, bdX = W * 0.52, camXPos = W * 0.78;
+    // Glowing Tailscale laser arc (Mac -> Backdesk)
+    ctx.beginPath();
+    ctx.moveTo(macX, cy);
+    ctx.quadraticCurveTo((macX + bdX) / 2, cy - 130, bdX, cy);
+    ctx.strokeStyle = 'rgba(98, 212, 255, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Traveling encrypted packet along arc
+    for (let i = 0; i < 3; i++) {
+      const u = (simTime * 0.45 + i / 3) % 1;
+      const ax = (1-u)*(1-u)*macX + 2*(1-u)*u*((macX+bdX)/2) + u*u*bdX;
+      const ay = (1-u)*(1-u)*cy + 2*(1-u)*u*(cy-130) + u*u*cy;
+      ctx.beginPath(); ctx.arc(ax, ay, 4.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#62d4ff'; ctx.fill();
+    }
+    // Nodes as clean glowing rings
+    for (const [nx, col] of [[macX, '#62d4ff'], [bdX, '#a78bfa']]) {
+      ctx.beginPath(); ctx.arc(nx, cy, 24, 0, Math.PI * 2);
+      ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke();
+    }
+
+    // Camera pixel grid collapsing smoothly into 4x4 contact-sheet tiles
+    const collapse = clamp01((localT - 0.25) / 0.5);
+    const gridN = 4;
+    const spread = lerp(34, 22, collapse);
+    for (let r = 0; r < gridN; r++) {
+      for (let c = 0; c < gridN; c++) {
+        const tx = camXPos + (c - 1.5) * spread;
+        const ty = cy + (r - 1.5) * spread;
+        const active = ((r * 3 + c + Math.floor(simTime * 2)) % 5) === 0;
+        ctx.fillStyle = active ? 'rgba(76, 227, 160, 0.85)' : 'rgba(76, 227, 160, 0.16)';
+        ctx.fillRect(tx - 7, ty - 7, 14, 14);
+      }
+    }
+  }
+
+  // =========================================================================
+  // BEAT 5: CLOSED LOOP TTS -> AUX + 128ms BARGE-IN FLUSH
+  // =========================================================================
+  if (beat.id === 5) {
+    const barged = simTime >= 61.8;
+    const w = Math.min(680, W * 0.74), x0 = cx - w / 2;
+
+    if (!barged) {
+      // Smooth emerald TTS wave streaming out
+      ctx.beginPath();
+      for (let i = 0; i <= w; i += 3) {
+        const u = i / w, env = Math.sin(u * Math.PI);
+        const y = cy + Math.sin(u * 20 - simTime * 10) * 30 * env;
+        if (i === 0) ctx.moveTo(x0 + i, y); else ctx.lineTo(x0 + i, y);
+      }
+      ctx.strokeStyle = '#4ce3a0'; ctx.lineWidth = 2.6; ctx.stroke();
+    } else {
+      // Instant 128ms flush -> calm breathing closed loop ring
+      const fade = clamp01((simTime - 61.8) / 0.25);
+      // Flat zeroed speaker line
+      ctx.beginPath(); ctx.moveTo(x0, cy); ctx.lineTo(x0 + w, cy);
+      ctx.strokeStyle = `rgba(255, 184, 77, ${1 - fade * 0.6})`;
+      ctx.lineWidth = 1.6; ctx.stroke();
+
+      // Calm breathing closed loop ring
+      const r = 68 + Math.sin(simTime * 2.5) * 6;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(76, 227, 160, ${fade * 0.75})`;
+      ctx.lineWidth = 2.2; ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+  requestAnimationFrame(draw);
+}
+
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

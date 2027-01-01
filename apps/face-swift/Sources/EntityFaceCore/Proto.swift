@@ -29,9 +29,16 @@ public func eventLine(_ kind: String, _ body: [String: Any], node: String) -> St
 public enum Inbound: Equatable, Sendable {
     case say(String)
     case hush
+    case state(String)
+    case chime(String)
+    case reloadVoiceprint
+    case enrollLast
+    case speakerThreshold(Float)
+    case transcribeWav(reqId: String, path: String, verify: Bool, threshold: Float?)
+    case synthWav(reqId: String, text: String, outWav: String)
 }
 
-/// One stdin line → something to say, a hush, or nothing.
+/// One stdin line → something to say, a hush, a subtle chime, live state for the talker, or voiceprint control.
 public func parseInbound(_ raw: String) -> Inbound? {
     let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if line.isEmpty { return nil }
@@ -39,18 +46,44 @@ public func parseInbound(_ raw: String) -> Inbound? {
     guard var o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return .say(line) }
     if let kind = o["kind"] as? String {  // a proto::Event
         if kind == "face.hush" { return .hush }
+        if kind == "face.reload_voiceprint" { return .reloadVoiceprint }
+        if kind == "face.enroll_last" { return .enrollLast }
+        if kind == "face.chime" {
+            let name = (o["body"] as? String) ?? ((o["body"] as? [String: Any])?["name"] as? String) ?? "think"
+            return .chime(name)
+        }
+        if kind == "face.state" {
+            if let s = o["body"] as? String { return .state(s) }
+            if let b = o["body"] as? [String: Any], let s = (b["state"] ?? b["text"]) as? String { return .state(s) }
+            return nil
+        }
         guard ["mind.said", "say", "face.say"].contains(kind) else { return nil }
         if let s = o["body"] as? String { return s.isEmpty ? nil : .say(s) }
         o = o["body"] as? [String: Any] ?? [:]
     }
     if o["hush"] as? Bool == true { return .hush }
+    if o["reload_voiceprint"] as? Bool == true { return .reloadVoiceprint }
+    if o["enroll_last"] as? Bool == true { return .enrollLast }
+    if let th = (o["speaker_threshold"] as? NSNumber)?.floatValue { return .speakerThreshold(th) }
+    if let path = o["transcribe_wav"] as? String, !path.isEmpty {
+        let reqId = (o["req_id"] as? String) ?? ulid()
+        let verify = (o["verify"] as? Bool) ?? false
+        let th = (o["threshold"] as? NSNumber)?.floatValue
+        return .transcribeWav(reqId: reqId, path: path, verify: verify, threshold: th)
+    }
+    if let text = o["synth_wav"] as? String, let outWav = o["out_wav"] as? String, !outWav.isEmpty {
+        let reqId = (o["req_id"] as? String) ?? ulid()
+        return .synthWav(reqId: reqId, text: text, outWav: outWav)
+    }
+    if let c = o["chime"] as? String { return .chime(c) }
+    if let s = o["state"] as? String { return .state(s) }
     for k in ["say", "text"] {
         if let s = o[k] as? String, !s.trimmingCharacters(in: .whitespaces).isEmpty { return .say(s) }
     }
     return nil
 }
 
-/// Split so the first audio comes from a short first piece.
+/// Split into natural complete sentences (no mid-sentence comma chopping — Phonon streams in 80 ms frames).
 public func sentences(_ text: String) -> [String] {
     var out: [String] = []
     var cur = ""
@@ -65,12 +98,6 @@ public func sentences(_ text: String) -> [String] {
     }
     let rest = cur.trimmingCharacters(in: .whitespaces)
     if !rest.isEmpty { out.append(rest) }
-    // a long first sentence: cut at the first comma to start sooner
-    if let first = out.first, first.count > 80, let comma = first.prefix(80).firstIndex(of: ",") {
-        let a = String(first[...comma]).trimmingCharacters(in: .whitespaces)
-        let b = String(first[first.index(after: comma)...]).trimmingCharacters(in: .whitespaces)
-        out.replaceSubrange(0...0, with: b.isEmpty ? [a] : [a, b])
-    }
     return out
 }
 

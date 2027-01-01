@@ -13,7 +13,7 @@ let package = Package(
     ],
     dependencies: [
         // Diarizer off: the face never needs it.
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.4", traits: ["TTS", "NemoTextProcessing"]),
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.8", traits: ["TTS", "NemoTextProcessing"]),
     ],
     targets: [
         .target(

@@ -75,19 +75,25 @@ public final class Turns {
 
     public let on: Float = 0.5, off: Float = 0.35
     public let startN = 3          // 96 ms of speech starts a turn
-    public let preN = 10           // 320 ms pre-roll kept for the STT
+    public let preN = 20           // 640 ms pre-roll kept for the STT (prevents soft/barge-in onset clipping)
     public let checkN: Int         // first Smart Turn check after this much silence
     public let maxN: Int           // end regardless after this much silence
     public let smart: SmartTurn?
+    public let smartThreshold: Float
 
     public private(set) var speaking = false
-    private var run = 0, nextCheck = 0
+    private var run = 0, dipRun = 0, nextCheck = 0, voicedBlocks = 0
     private var pre: [[Float]] = []
     private var utt: [Float] = []
     public var turnMs: [Double] = []
 
-    public init(smart: SmartTurn?, checkMs: Int, endMs: Int) {
+    /// Minimum voiced blocks (~1.2 s) before Smart Turn is allowed to end a turn on the first silence check.
+    /// Prevents short mid-thought starters ("Well, I think...", "And...") from being cut off prematurely.
+    private let minVoicedForEarlySmart = max(1, 1200 * SR / 1000 / BLOCK)
+
+    public init(smart: SmartTurn?, checkMs: Int, endMs: Int, smartThreshold: Float = 0.88) {
         self.smart = smart
+        self.smartThreshold = smartThreshold
         checkN = max(1, checkMs * SR / 1000 / BLOCK)
         maxN = max(1, endMs * SR / 1000 / BLOCK)
         nextCheck = checkN
@@ -96,56 +102,92 @@ public final class Turns {
     public func reset() {
         speaking = false
         run = 0
+        dipRun = 0
+        voicedBlocks = 0
         nextCheck = checkN
         pre = []
         utt = []
     }
 
-    public func push(_ b: [Float], _ p: Float, on onOverride: Float? = nil) -> Event? {
+    public func push(_ b: [Float], _ p: Float, on onOverride: Float? = nil, startNOverride: Int? = nil, minRms: Float = 0, suppressStart: Bool = false) -> Event? {
         let on = onOverride ?? self.on
+        let needStart = startNOverride ?? self.startN
         if !speaking {
-            pre = Array((pre + [b]).suffix(preN + startN))
-            run = p >= on ? run + 1 : 0
-            if run >= startN {
-                speaking = true; run = 0; nextCheck = checkN
+            pre = Array((pre + [b]).suffix(preN + max(startN, needStart)))
+            if suppressStart {
+                run = 0
+                dipRun = 0
+                return nil
+            }
+            let loudEnough: Bool
+            if minRms > 0 {
+                var sumSq: Float = 0
+                for x in b { sumSq += x * x }
+                loudEnough = sqrtf(sumSq / Float(max(1, b.count))) >= minRms
+            } else {
+                loudEnough = true
+            }
+            if p >= on && loudEnough {
+                run += 1
+                dipRun = 0
+            } else if run > 0 && p >= off && dipRun == 0 {
+                // Allow a single 32 ms consonant/plosive dip without discarding onset progress
+                dipRun = 1
+            } else {
+                run = 0
+                dipRun = 0
+            }
+            if run >= needStart {
+                speaking = true; voicedBlocks = run; run = 0; dipRun = 0; nextCheck = checkN
                 utt = pre.flatMap { $0 }; pre = []
                 return .start
             }
             return nil
         }
         utt += b
-        if p < off { run += 1 } else { run = 0; nextCheck = checkN }
+        if p < off { run += 1 } else { voicedBlocks += 1; run = 0; nextCheck = checkN }
         var prob: Float? = nil, ms = 0.0
         var done = run >= maxN
-        if !done, let smart, run >= nextCheck {
+        let effNextCheck = voicedBlocks < minVoicedForEarlySmart ? max(nextCheck, min(maxN, checkN + (checkN / 2))) : nextCheck
+        if !done, let smart, run >= effNextCheck {
             let t = now()
             prob = (try? smart.prob(utt)) ?? 0
             ms = (now() - t) * 1000
             turnMs.append(ms)
-            if prob! > 0.5 { done = true } else { nextCheck = run + 4 }  // ask again 128 ms later
+            if prob! >= smartThreshold { done = true } else { nextCheck = run + 5 }  // ask again 160 ms later
         }
         guard done else { return nil }
         speaking = false
         let n = run
         run = 0
+        voicedBlocks = 0
         let audio = utt
         utt = []
         return .end(audio: audio, silentBlocks: n, turnProb: prob, turnMs: ms)
     }
 }
 
-/// Parakeet TDT 0.6B v3 (int8 encoder) on the ANE, one call per turn.
+/// Parakeet / Phonon-2.5 / Bark 3.0 Clean (ANE) STT, one call per turn.
 public final class Stt {
     public let asr: AsrManager
+    public let variant: String
 
-    public init(_ asr: AsrManager) { self.asr = asr }
+    public init(_ asr: AsrManager, variant: String = "v3") { self.asr = asr; self.variant = variant }
 
-    public static func load() async throws -> Stt {
-        let v = AsrModelVersion.v3
-        let models = try await AsrModels.downloadAndLoad(to: Models.fluid.appendingPathComponent(Repo.parakeetV3.folderName), version: v)
+    public static func load(variant: String = "v3") async throws -> Stt {
+        let (v, repo): (AsrModelVersion, Repo) = {
+            switch variant.lowercased() {
+            case "phonon2", "phonon-2": return (.phonon2, .phonon2)
+            case "phonon25", "phonon-2.5": return (.phonon25, .phonon25)
+            case "bark3", "bark-3": return (.bark3, .bark3)
+            case "bark3-clean", "bark3clean", "bark-3-clean": return (.bark3Clean, .bark3Clean)
+            default: return (.v3, .parakeetV3)
+            }
+        }()
+        let models = try await AsrModels.downloadAndLoad(to: Models.fluid.appendingPathComponent(repo.folderName), version: v)
         let asr = AsrManager(config: .default)
         try await asr.loadModels(models)
-        let s = Stt(asr)
+        let s = Stt(asr, variant: variant)
         _ = try? await s.transcribe((0..<SR).map { _ in Float.random(in: -1e-3...1e-3) })  // warm
         return s
     }

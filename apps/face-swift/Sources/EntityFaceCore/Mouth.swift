@@ -225,6 +225,35 @@ public final class Speaker {
         for s in (cache[text] != nil ? [text] : sentences(text)) {
             guard current(g) else { return }
             let cached = cache[s]
+            if cached == nil, #available(macOS 15.0, iOS 18.0, *), let fast = tts as? FastStreamingTts {
+                do {
+                    let frames = try await fast.stream(s)
+                    var sentSamples = 0
+                    for try await frame in frames {
+                        guard current(g) else { return }
+                        lock.lock()
+                        sink.put(frame)
+                        putTotal += frame.count
+                        sentSamples += frame.count
+                        lock.unlock()
+                        if first {
+                            let ms = (now() - t0) * 1000
+                            ttfa.append(ms)
+                            log(String(format: "tts first audio %.0f ms  (%@)", ms, String(s.prefix(40))))
+                            onFirstAudio?(s, ms)
+                            first = false
+                        }
+                    }
+                    if sentSamples > 0, current(g) {
+                        lock.lock()
+                        marks.append((putTotal, s))
+                        lock.unlock()
+                    }
+                } catch {
+                    log("tts stream error on \"\(s.prefix(40))\": \(error)")
+                }
+                continue
+            }
             var a = cached
             if a == nil {
                 do { a = try await tts.synth(s) } catch { log("tts error on \"\(s.prefix(40))\": \(error)") }

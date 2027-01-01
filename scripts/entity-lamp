@@ -1,0 +1,1600 @@
+#!/usr/bin/env python3
+"""
+entity-lamp — Truffle-Style Ambient Lamp Synchronizer for Entity.
+
+Hooks into Entity's unified Signal Bus (~/.entity/cos/board.sqlite + entity-cos /status)
+to drive an organic, plant-like ambient lamp organism (see note://apple/6924 & note://apple/6919):
+  1. Perceptual OKLCH color engine + circadian blackbody Kelvin curve (low melanopic EDI at night,
+     crisp natural daylight during peak focus) + natural beauty palettes (sky, ember, forest, campfire).
+  2. Real-time voice sync: gently modulates brightness/warmth with Entity's voice state
+     (idle, listening, thinking, speaking + low-pass filtered RMS envelope).
+  3. Activity & Signal Bus sync: responds organically to focus/deep_work, alerts, wind_down,
+     calendar, mail, iMessage, health, and T3 transitions with smooth decaying nudges.
+  4. Pluggable local hardware adapters (zero external deps): virtual, WLED, WiZ, Govee LAN,
+     Hue, and macOS HomeKit Shortcuts bridge, plus mDNS/LAN `discover`.
+
+Usage:
+  entity-lamp run [--backend virtual|wled|wiz|govee|hue|homekit] [--host IP] [--palette circadian]
+  entity-lamp discover
+  entity-lamp status
+  entity-lamp set [--kelvin 2200] [--brightness 0.4] [--palette ember] [--mode manual|auto]
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import http.server
+import json
+import math
+import os
+import signal
+import socket
+import socketserver
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+COS_DIR = HOME / ".entity" / "cos"
+BOARD_DB_PATH = COS_DIR / "board.sqlite"
+LAMP_STATE_PATH = COS_DIR / "lamp_state.json"
+DEFAULT_COS_URL = "http://127.0.0.1:7879"
+DEFAULT_LAMP_PORT = 7881
+DEFAULT_ORGANISM_CTRL = ("127.0.0.1", 8791)
+DEFAULT_ORGANISM_SCREEN = ("127.0.0.1", 8792)
+DEFAULT_ORGANISM_VOICE = ("127.0.0.1", 8793)
+DEFAULT_LAT = 43.6532   # Toronto
+DEFAULT_LON = -79.3832
+
+
+# --------------------------------------------------------------------------- Toronto Sun & Moon Ephemeris (from living-lamp/apps/sky)
+
+_HORIZON_DEG = -0.833
+
+
+def _jd(unix_s: float) -> float:
+    return unix_s / 86400.0 + 2440587.5
+
+
+def _norm360(x: float) -> float:
+    return x % 360.0
+
+
+def _sidereal_deg(jd: float) -> float:
+    return _norm360(280.46061837 + 360.98564736629 * (jd - 2451545.0))
+
+
+def sun_longitude(unix_s: float) -> float:
+    n = _jd(unix_s) - 2451545.0
+    l = 280.460 + 0.9856474 * n
+    g = math.radians(357.528 + 0.9856003 * n)
+    return _norm360(l + 1.915 * math.sin(g) + 0.020 * math.sin(2.0 * g))
+
+
+def _sun_equatorial(unix_s: float) -> tuple[float, float]:
+    n = _jd(unix_s) - 2451545.0
+    lam = math.radians(sun_longitude(unix_s))
+    eps = math.radians(23.439 - 0.0000004 * n)
+    ra = math.degrees(math.atan2(math.cos(eps) * math.sin(lam), math.cos(lam)))
+    dec = math.degrees(math.asin(max(-1.0, min(1.0, math.sin(eps) * math.sin(lam)))))
+    return _norm360(ra), dec
+
+
+def _moon_ecliptic(unix_s: float) -> tuple[float, float, float]:
+    t = (_jd(unix_s) - 2451545.0) / 36525.0
+    s = lambda a, b: math.sin(math.radians(a + b * t))
+    c = lambda a, b: math.cos(math.radians(a + b * t))
+    lam = (
+        218.32 + 481267.881 * t
+        + 6.29 * s(135.0, 477198.87) - 1.27 * s(259.3, -413335.36)
+        + 0.66 * s(235.7, 890534.22) + 0.21 * s(269.9, 954397.74)
+        - 0.19 * s(357.5, 35999.05) - 0.11 * s(186.5, 966404.03)
+    )
+    beta = (
+        5.13 * s(93.3, 483202.02) + 0.28 * s(228.2, 960400.89)
+        - 0.28 * s(318.3, 6003.15) - 0.17 * s(217.6, -407332.21)
+    )
+    par = (
+        0.9508 + 0.0518 * c(135.0, 477198.87) + 0.0095 * c(259.3, -413335.36)
+        + 0.0078 * c(235.7, 890534.22) + 0.0028 * c(269.9, 954397.74)
+    )
+    return _norm360(lam), beta, par
+
+
+def _altitude(ra: float, dec: float, unix_s: float, lat: float, lon: float) -> float:
+    ha = math.radians(_sidereal_deg(_jd(unix_s)) + lon - ra)
+    phi, delta = math.radians(lat), math.radians(dec)
+    v = math.sin(phi) * math.sin(delta) + math.cos(phi) * math.cos(delta) * math.cos(ha)
+    return math.degrees(math.asin(max(-1.0, min(1.0, v))))
+
+
+def sun_altitude(unix_s: float, lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON) -> float:
+    ra, dec = _sun_equatorial(unix_s)
+    return _altitude(ra, dec, unix_s, lat, lon)
+
+
+def moon_altitude(unix_s: float, lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON) -> float:
+    lam, beta, par = _moon_ecliptic(unix_s)
+    l, b = math.radians(lam), math.radians(beta)
+    x = math.cos(b) * math.cos(l)
+    y = 0.9175 * math.cos(b) * math.sin(l) - 0.3978 * math.sin(b)
+    z = 0.3978 * math.cos(b) * math.sin(l) + 0.9175 * math.sin(b)
+    ra = _norm360(math.degrees(math.atan2(y, x)))
+    dec = math.degrees(math.asin(max(-1.0, min(1.0, z))))
+    a = _altitude(ra, dec, unix_s, lat, lon)
+    return a - par * math.cos(math.radians(a))
+
+
+def moon_elongation(unix_s: float) -> float:
+    return _norm360(_moon_ecliptic(unix_s)[0] - sun_longitude(unix_s))
+
+
+def _smoothstep(x: float) -> float:
+    x = max(0.0, min(1.0, x))
+    return x * x * (3.0 - 2.0 * x)
+
+
+def compute_sky_snapshot(
+    unix_s: float | None = None,
+    lat: float = DEFAULT_LAT,
+    lon: float = DEFAULT_LON,
+    min_pct: float = 22.0,
+    max_pct: float = 82.0,
+    fade_min: float = 60.0,
+) -> dict[str, Any]:
+    """Compute real solar + lunar sky curve (bright when sky is dim, fades at peak moon)."""
+    now = time.time() if unix_s is None else float(unix_s)
+    tz_off = float(datetime.datetime.now().astimezone().utcoffset().total_seconds())  # type: ignore[union-attr]
+    # Find sunrise/sunset crossings around now
+    crossings: list[tuple[float, bool]] = []
+    t = now - 40.0 * 3600.0
+    end = now + 40.0 * 3600.0
+    step = 240.0
+    prev = sun_altitude(t, lat, lon) - _HORIZON_DEG
+    while t < end:
+        nt = min(t + step, end)
+        nxt = sun_altitude(nt, lat, lon) - _HORIZON_DEG
+        if (prev < 0.0) != (nxt < 0.0) and prev != nxt:
+            lo, hi = t, nt
+            for _ in range(18):
+                mid = 0.5 * (lo + hi)
+                if ((sun_altitude(mid, lat, lon) - _HORIZON_DEG) < 0.0) == (prev < 0.0):
+                    lo = mid
+                else:
+                    hi = mid
+            crossings.append((0.5 * (lo + hi), nxt > prev))
+        t, prev = nt, nxt
+
+    s0 = next((ct for ct, up in reversed(crossings) if up and ct <= now), None)
+    s1 = next((ct for ct, up in crossings if not up and s0 is not None and ct > s0), None)
+    s2 = next((ct for ct, up in crossings if up and s1 is not None and ct > s1), None)
+
+    s_alt = sun_altitude(now, lat, lon)
+    m_alt = moon_altitude(now, lat, lon)
+    m_ill = 100.0 * (1.0 - abs(moon_elongation(now) / 180.0 - 1.0))
+
+    if s0 is None or s1 is None or s2 is None:
+        return {
+            "sun_alt_deg": round(s_alt, 2),
+            "moon_alt_deg": round(m_alt, 2),
+            "moon_full_pct": round(m_ill, 1),
+            "sky_level_pct": 48.0,
+            "phase": "twilight",
+        }
+
+    noon_sin = 0.05
+    tt = s0
+    while tt < s1:
+        noon_sin = max(noon_sin, math.sin(math.radians(sun_altitude(tt, lat, lon))))
+        tt += 600.0
+
+    # Moon culmination between sunset and next sunrise (fallback: 01:30 local)
+    best_m_t, best_m_alt = None, -99.0
+    tt = s1
+    while tt < s2:
+        ma = moon_altitude(tt, lat, lon)
+        if ma > best_m_alt:
+            best_m_alt, best_m_t = ma, tt
+        tt += 300.0
+    day0 = math.floor((s1 + tz_off) / 86400.0) * 86400.0 - tz_off
+    fallback_off = day0 + 90.0 * 60.0
+    if fallback_off < s1:
+        fallback_off += 86400.0
+    cand_off = best_m_t if (best_m_t is not None and best_m_alt > 5.0) else fallback_off
+    earliest = s1 + 90.0 * 60.0
+    latest = max(earliest, s2 - 3600.0)
+    off_t = max(earliest, min(latest, cand_off))
+    fade_start = max(s1, off_t - fade_min * 60.0)
+
+    if now < s1:
+        u = max(0.0, min(1.0, math.sin(math.radians(s_alt)) / noon_sin))
+        day_lvl = min_pct + (max_pct - min_pct) * (1.0 - u)
+        sky_lvl = day_lvl * _smoothstep((now - s0) / 600.0)
+        phase = "solar_day" if s_alt > 10.0 else "golden_hour"
+    elif now < fade_start:
+        sky_lvl = max_pct
+        phase = "evening_sky"
+    elif now < off_t:
+        sky_lvl = max_pct * (1.0 - _smoothstep((now - fade_start) / max(1.0, off_t - fade_start)))
+        phase = "lunar_fade"
+    else:
+        sky_lvl = 6.0  # gentle ember floor if lamp stays on past lunar fade
+        phase = "deep_night"
+
+    def _fmt(ts: float) -> str:
+        m = int(round(((ts + tz_off) % 86400.0) / 60.0)) % 1440
+        return f"{m // 60:02d}:{m % 60:02d}"
+
+    return {
+        "sun_alt_deg": round(s_alt, 2),
+        "moon_alt_deg": round(m_alt, 2),
+        "moon_full_pct": round(m_ill, 1),
+        "sunrise": _fmt(s0),
+        "sunset": _fmt(s1),
+        "lunar_fade_start": _fmt(fade_start),
+        "lunar_off": _fmt(off_t),
+        "sky_level_pct": round(sky_lvl, 1),
+        "phase": phase,
+    }
+
+
+# --------------------------------------------------------------------------- World Weather & Work-State Watchers
+
+class WeatherFeed:
+    """Zero-key local weather fetcher (Open-Meteo, cached 20 min, graceful offline fallback)."""
+
+    def __init__(self, lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON, refresh_s: float = 1200.0):
+        self.lat = lat
+        self.lon = lon
+        self.refresh_s = refresh_s
+        self._last_fetch = 0.0
+        self.current: dict[str, Any] = {"condition": "clear", "cloud_pct": 0, "temp_c": None, "code": 0}
+
+    @staticmethod
+    def classify_wmo(code: int, cloud_pct: float) -> str:
+        if code in {95, 96, 99}:
+            return "storm"
+        if code in {51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82}:
+            return "rain"
+        if code in {71, 73, 75, 77, 85, 86}:
+            return "snow"
+        if code in {45, 48} or cloud_pct >= 75:
+            return "overcast"
+        if cloud_pct >= 35 or code in {2, 3}:
+            return "cloudy"
+        return "clear"
+
+    def poll(self) -> dict[str, Any]:
+        now = time.monotonic()
+        if self._last_fetch and (now - self._last_fetch) < self.refresh_s:
+            return self.current
+        self._last_fetch = now
+        url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={self.lat}&longitude={self.lon}"
+            "&current=temperature_2m,cloud_cover,weather_code,is_day"
+        )
+        try:
+            with urllib.request.urlopen(url, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8")).get("current") or {}
+            code = int(data.get("weather_code") or 0)
+            cloud = float(data.get("cloud_cover") or 0.0)
+            self.current = {
+                "condition": self.classify_wmo(code, cloud),
+                "cloud_pct": round(cloud, 1),
+                "temp_c": data.get("temperature_2m"),
+                "code": code,
+            }
+        except Exception:
+            pass
+        return self.current
+
+
+def compute_world_target(
+    sky: dict[str, Any],
+    weather: dict[str, Any],
+    now_dt: datetime.datetime | None = None,
+) -> tuple[tuple[int, int, int], float]:
+    """Combine astronomical sun/moon state + local weather into a rich, purple-free RGB + level setpoint."""
+    now_dt = now_dt or datetime.datetime.now()
+    circ_col, _, _ = circadian_target(now_dt)
+    s_alt = float(sky.get("sun_alt_deg") or 0.0)
+    cond = str(weather.get("condition") or "clear")
+
+    # Anchor base hue/chroma from real sun elevation (zero purple-white cast on rainbow-coated LEDs)
+    if s_alt > 18.0:
+        base = OklchColor(0.62, 0.12, 68.0)   # rich warm sunlit gold
+        lvl = 44.0
+    elif s_alt > 0.0:
+        base = OklchColor(0.56, 0.15, 48.0)   # golden hour amber
+        lvl = 50.0
+    elif s_alt > -10.0:
+        base = OklchColor(0.46, 0.16, 36.0)   # twilight ember
+        lvl = 42.0
+    else:
+        base = OklchColor(0.34, 0.15, 28.0)   # deep night warm amber-red
+        lvl = 24.0 if now_dt.hour < 23 and now_dt.hour >= 6 else 18.0
+
+    # Blend gentle circadian anchor
+    col = lerp_oklch(base, circ_col, 0.25)
+
+    # Subtle living weather tint (never harsh)
+    if cond == "storm":
+        col = lerp_oklch(col, OklchColor(0.48, 0.14, 248.0), 0.35)
+    elif cond == "rain":
+        col = lerp_oklch(col, OklchColor(0.52, 0.13, 212.0), 0.26)
+    elif cond == "snow":
+        col = lerp_oklch(col, OklchColor(0.60, 0.10, 195.0), 0.18)
+    elif cond == "overcast":
+        col = lerp_oklch(col, OklchColor(0.50, 0.13, 52.0), 0.15)
+
+    r, g, b = oklch_to_rgb(col)
+    # Normalise RGB to full chroma so brightness carries luminance cleanly
+    m = max(r, g, b)
+    if m > 0:
+        scale = 255.0 / m
+        r = min(255, int(round(r * scale)))
+        g = min(255, int(round(g * scale)))
+        b = min(255, int(round(b * scale)))
+    return (r, g, b), round(lvl, 1)
+
+
+def map_signal_to_poke(sig: dict[str, Any]) -> tuple[str, str | None]:
+    """Map a normalized SignalBus event to `(poke_kind, optional_work_override)`."""
+    src = str(sig.get("source") or "").lower()
+    kind = str(sig.get("kind") or "").lower()
+    if src == "t3":
+        if kind == "run_completed":
+            return "good", None
+        if kind == "waiting_for_input":
+            return "warn", "agents"
+        if kind == "run_failed":
+            return "bad", None
+        return "info", None
+    if src in {"imsg", "imessage"}:
+        return "imsg", None
+    if src in {"mail", "gmail"}:
+        return "mail", None
+    if src in {"calendar", "cal"}:
+        return "calendar", None
+    if src == "health":
+        if kind in {"wind_down", "sleep"}:
+            return "health", "wind_down"
+        return "health", None
+    if src == "focus" or kind in {"focus", "deep_work"}:
+        return "info", "focus"
+    return "info", None
+
+
+class WorkContextWatcher:
+    """Zero-token local watcher for frontmost macOS app, HID idle seconds, and active T3 agents."""
+
+    FOCUS_APPS = {
+        "cursor", "t3 code", "terminal", "ghostty", "iterm2", "xcode", "zed",
+        "code", "visual studio code", "obsidian", "warp", "wezterm", "alacritty",
+    }
+    CINEMA_APPS = {"vlc", "iina", "quicktime player", "tv", "mpv", "infuse"}
+
+    def __init__(self) -> None:
+        self.front_app: str = ""
+        self.idle_s: float = 0.0
+        self.running_threads: int = 0
+        self.waiting_threads: int = 0
+        self.work_state: str = "idle"
+
+    @staticmethod
+    def _get_front_app() -> str:
+        try:
+            r1 = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True, timeout=0.6)
+            asn = (r1.stdout or "").strip()
+            if not asn:
+                return ""
+            r2 = subprocess.run(["lsappinfo", "info", "-only", "name", asn], capture_output=True, text=True, timeout=0.6)
+            out = (r2.stdout or "").strip()
+            if "=" in out:
+                return out.split("=", 1)[1].strip().strip('"')
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _get_idle_seconds() -> float:
+        try:
+            r = subprocess.run(["ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True, timeout=0.8)
+            for ln in (r.stdout or "").splitlines():
+                if '"HIDIdleTime"' in ln and "=" in ln:
+                    raw = ln.split("=", 1)[1].strip().split()[0]
+                    return int(raw) / 1e9
+        except Exception:
+            pass
+        return 0.0
+
+    def sample(self, board: list[dict[str, Any]] | None = None, now_dt: datetime.datetime | None = None) -> dict[str, Any]:
+        self.front_app = self._get_front_app()
+        self.idle_s = self._get_idle_seconds()
+        board = board or []
+        self.running_threads = sum(1 for t in board if str(t.get("status") or "").lower() == "running")
+        self.waiting_threads = sum(1 for t in board if int(t.get("pending_reqs") or 0) > 0)
+        now_dt = now_dt or datetime.datetime.now()
+        app_low = self.front_app.lower()
+
+        if self.waiting_threads > 0 or self.running_threads > 0:
+            state = "agents"
+        elif app_low in self.CINEMA_APPS:
+            state = "cinema"
+        elif self.idle_s < 180.0 and app_low in self.FOCUS_APPS:
+            state = "focus"
+        elif now_dt.hour >= 23 or now_dt.hour < 6:
+            state = "wind_down"
+        else:
+            state = "idle"
+        self.work_state = state
+        return {
+            "front_app": self.front_app,
+            "idle_s": round(self.idle_s, 1),
+            "running_threads": self.running_threads,
+            "waiting_threads": self.waiting_threads,
+            "work_state": state,
+        }
+
+
+class OrganismClient:
+    """Thin UDP client to the Rust `living-lamp` organism daemon (:8791 ctrl, :8793 voice)."""
+
+    def __init__(
+        self,
+        ctrl_addr: tuple[str, int] = DEFAULT_ORGANISM_CTRL,
+        voice_addr: tuple[str, int] = DEFAULT_ORGANISM_VOICE,
+    ):
+        self.ctrl_addr = ctrl_addr
+        self.voice_addr = voice_addr
+        self._lock = threading.Lock()
+
+    def send(self, line: str, expect_reply: bool = True, timeout_s: float = 0.6) -> str:
+        with self._lock:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.settimeout(timeout_s)
+                    s.sendto(line.encode("utf-8"), self.ctrl_addr)
+                    if not expect_reply:
+                        return "ok"
+                    data, _ = s.recvfrom(4096)
+                    return data.decode("utf-8", errors="replace").strip()
+            except Exception as e:
+                return f"err {e}"
+
+    def send_voice(self, state: str, rms: float | None = None) -> None:
+        try:
+            msg = f"voice {state}" + (f" {rms:.3f}" if rms is not None else "") + "\n"
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.sendto(msg.encode("utf-8"), self.voice_addr)
+        except Exception:
+            pass
+
+    def status_json(self) -> dict[str, Any]:
+        raw = self.send("status json", expect_reply=True, timeout_s=0.5)
+        if raw.startswith("{"):
+            try:
+                return json.loads(raw)
+            except Exception:
+                pass
+        return {}
+
+
+# --------------------------------------------------------------------------- Perceptual OKLCH Color Engine
+
+@dataclasses.dataclass(frozen=True)
+class OklchColor:
+    """Perceptually uniform OKLCH color: L in [0,1], C in [0,0.4], H in [0,360)."""
+    L: float
+    C: float
+    H: float
+
+    def clamped(self) -> "OklchColor":
+        return OklchColor(
+            L=max(0.0, min(1.0, self.L)),
+            C=max(0.0, min(0.4, self.C)),
+            H=self.H % 360.0,
+        )
+
+
+def _srgb_to_linear(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _linear_to_srgb(c: float) -> float:
+    c = max(0.0, min(1.0, c))
+    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def rgb_to_oklch(r: int, g: int, b: int) -> OklchColor:
+    """Convert 8-bit sRGB (0..255) to perceptual OKLCH."""
+    rl = _srgb_to_linear(max(0, min(255, r)) / 255.0)
+    gl = _srgb_to_linear(max(0, min(255, g)) / 255.0)
+    bl = _srgb_to_linear(max(0, min(255, b)) / 255.0)
+
+    l = 0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl
+    m = 0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl
+    s = 0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl
+
+    l_ = math.copysign(abs(l) ** (1.0 / 3.0), l)
+    m_ = math.copysign(abs(m) ** (1.0 / 3.0), m)
+    s_ = math.copysign(abs(s) ** (1.0 / 3.0), s)
+
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    b_ = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+
+    C = math.hypot(a, b_)
+    H = (math.degrees(math.atan2(b_, a)) + 360.0) % 360.0
+    return OklchColor(L=L, C=C, H=H).clamped()
+
+
+def oklch_to_rgb(col: OklchColor) -> tuple[int, int, int]:
+    """Convert perceptual OKLCH to 8-bit sRGB (0..255) with gamut clamping."""
+    c = col.clamped()
+    h_rad = math.radians(c.H)
+    a = c.C * math.cos(h_rad)
+    b = c.C * math.sin(h_rad)
+
+    l_ = c.L + 0.3963377774 * a + 0.2158037573 * b
+    m_ = c.L - 0.1055613458 * a - 0.0638541728 * b
+    s_ = c.L - 0.0894841775 * a - 1.2914855480 * b
+
+    l = l_ * l_ * l_
+    m = m_ * m_ * m_
+    s = s_ * s_ * s_
+
+    rl = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    gl = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    bl = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+
+    return (
+        int(round(_linear_to_srgb(rl) * 255)),
+        int(round(_linear_to_srgb(gl) * 255)),
+        int(round(_linear_to_srgb(bl) * 255)),
+    )
+
+
+def lerp_oklch(a: OklchColor, b: OklchColor, t: float) -> OklchColor:
+    """Smooth perceptual OKLCH interpolation along shortest hue arc."""
+    t = max(0.0, min(1.0, t))
+    dh = ((b.H - a.H + 180.0) % 360.0) - 180.0
+    # If either endpoint is nearly achromatic, preserve the chromatic hue
+    if a.C < 0.008:
+        h = b.H
+    elif b.C < 0.008:
+        h = a.H
+    else:
+        h = (a.H + dh * t) % 360.0
+    return OklchColor(
+        L=a.L + (b.L - a.L) * t,
+        C=a.C + (b.C - a.C) * t,
+        H=h,
+    ).clamped()
+
+
+def kelvin_to_rgb(kelvin: float) -> tuple[int, int, int]:
+    """Planckian blackbody locus approximation (1500K candle/ember -> 6500K crisp daylight)."""
+    k = max(1500.0, min(12000.0, float(kelvin))) / 100.0
+    if k <= 66.0:
+        r = 255.0
+        g = 99.4708025861 * math.log(k) - 161.1195681661
+        b = 0.0 if k <= 19.0 else 138.5177312231 * math.log(k - 10.0) - 305.0447927307
+    else:
+        r = 329.698727446 * ((k - 60.0) ** -0.1332047592)
+        g = 288.1221695283 * ((k - 60.0) ** -0.0755148492)
+        b = 255.0
+    return (
+        int(round(max(0.0, min(255.0, r)))),
+        int(round(max(0.0, min(255.0, g)))),
+        int(round(max(0.0, min(255.0, b)))),
+    )
+
+
+def kelvin_to_oklch(kelvin: float, brightness: float = 0.75) -> OklchColor:
+    """Convert blackbody Kelvin + target brightness (0..1) into perceptual OKLCH."""
+    r, g, b = kelvin_to_rgb(kelvin)
+    base = rgb_to_oklch(r, g, b)
+    scale = max(0.05, min(1.0, float(brightness)))
+    return OklchColor(L=max(0.08, min(0.96, base.L * scale)), C=base.C * (0.45 + 0.55 * scale), H=base.H).clamped()
+
+
+# Natural beauty palettes (OKLCH anchors)
+PALETTES: dict[str, tuple[OklchColor, OklchColor]] = {
+    "sky": (OklchColor(0.76, 0.09, 232.0), OklchColor(0.68, 0.11, 212.0)),
+    "ember": (OklchColor(0.46, 0.14, 38.0), OklchColor(0.36, 0.13, 28.0)),
+    "forest": (OklchColor(0.62, 0.10, 148.0), OklchColor(0.54, 0.09, 134.0)),
+    "campfire": (OklchColor(0.50, 0.16, 44.0), OklchColor(0.34, 0.15, 26.0)),
+}
+
+
+def circadian_target(now_dt: datetime.datetime | None = None) -> tuple[OklchColor, int, str]:
+    """Return (OklchColor, kelvin, phase_name) grounded in circadian biology & melanopic EDI."""
+    now_dt = now_dt or datetime.datetime.now()
+    hr = now_dt.hour + now_dt.minute / 60.0
+
+    if 6.0 <= hr < 9.0:
+        # Dawn ramp: 2200K -> 4800K
+        t = (hr - 6.0) / 3.0
+        k = int(round(2200 + (4800 - 2200) * t))
+        br = 0.38 + 0.44 * t
+        return kelvin_to_oklch(k, br), k, "dawn"
+    if 9.0 <= hr < 16.0:
+        # Peak focus daylight: warm sunlit gold (3400K, 0.50 L) — eliminates pinkish-purple cast on rainbow-coated LED & gives wide voice headroom
+        k = 3400
+        return kelvin_to_oklch(k, 0.50), k, "daylight"
+    if 16.0 <= hr < 20.0:
+        # Golden hour / sunset: 4800K -> 2600K
+        t = (hr - 16.0) / 4.0
+        k = int(round(4800 - (4800 - 2600) * t))
+        br = 0.78 - 0.24 * t
+        return kelvin_to_oklch(k, br), k, "golden_hour"
+    if 20.0 <= hr < 23.0:
+        # Evening wind-down (low melanopic EDI): 2600K -> 1950K
+        t = (hr - 20.0) / 3.0
+        k = int(round(2600 - (2600 - 1950) * t))
+        br = 0.52 - 0.22 * t
+        return kelvin_to_oklch(k, br), k, "wind_down"
+    # Night ember (23:00–06:00): minimal melanopic EDI, amber-red 1850K
+    k = 1850
+    return kelvin_to_oklch(k, 0.22), k, "night_ember"
+
+
+# --------------------------------------------------------------------------- Autonomic Lamp Organism
+
+class LampOrganism:
+    """Plant-like autonomous light organism driven by circadian baseline + Signal Bus + voice sync."""
+
+    def __init__(self, palette: str = "circadian"):
+        self.palette = palette
+        self.mode = "auto"  # "auto" | "manual"
+        self.manual_color: OklchColor | None = None
+        self.manual_kelvin: int | None = None
+
+        self.current_color, self.current_kelvin, self.phase = circadian_target()
+        self.voice_state = "idle"  # idle | listening | thinking | speaking
+        self.voice_rms_smooth = 0.0
+
+        # Active stream nudge (decays smoothly back to circadian/palette baseline)
+        self.nudge_color: OklchColor | None = None
+        self.nudge_strength: float = 0.0
+        self.nudge_label: str = ""
+        self.activity_mode: str = "normal"  # normal | focus | wind_down
+
+    def apply_signal(self, sig: dict[str, Any]) -> None:
+        """Map a normalized SignalBus event to an organic color nudge or activity mode."""
+        src = str(sig.get("source") or "").lower()
+        kind = str(sig.get("kind") or "").lower()
+        title = str(sig.get("title") or "")
+
+        if src == "focus" or kind in {"focus", "deep_work"}:
+            self.activity_mode = "focus"
+            self.nudge_color = OklchColor(0.84, 0.04, 215.0)
+            self.nudge_strength = 0.55
+            self.nudge_label = f"focus:{title[:32]}"
+        elif kind in {"wind_down", "sleep"}:
+            self.activity_mode = "wind_down"
+            self.nudge_color = kelvin_to_oklch(1850, 0.24)
+            self.nudge_strength = 0.85
+            self.nudge_label = "wind_down"
+        elif src == "t3" and kind in {"waiting_for_input", "run_failed"}:
+            self.nudge_color = OklchColor(0.72, 0.15, 68.0)  # warm amber-gold alert
+            self.nudge_strength = 0.70
+            self.nudge_label = f"alert:{title[:32]}"
+        elif src == "t3" and kind == "run_completed":
+            self.nudge_color = PALETTES["forest"][0]
+            self.nudge_strength = 0.45
+            self.nudge_label = f"done:{title[:32]}"
+        elif src == "calendar":
+            self.nudge_color = PALETTES["sky"][0]
+            self.nudge_strength = 0.65
+            self.nudge_label = f"cal:{title[:32]}"
+        elif src == "health":
+            self.nudge_color = PALETTES["forest"][1]
+            self.nudge_strength = 0.50
+            self.nudge_label = f"health:{title[:32]}"
+        else:
+            # Gentle ripple for mail, imsg, deals, or other external streams
+            self.nudge_color = PALETTES["sky"][1]
+            self.nudge_strength = 0.35
+            self.nudge_label = f"{src}:{title[:32]}"
+
+    def update_voice(self, voice_state: str, rms: float | None = None) -> None:
+        self.voice_state = voice_state or "idle"
+        if rms is not None:
+            r = max(0.0, min(1.0, float(rms)))
+            # Low-pass filter so speaking modulation is organic, never jarring
+            self.voice_rms_smooth = 0.75 * self.voice_rms_smooth + 0.25 * r
+        elif self.voice_state != "speaking":
+            self.voice_rms_smooth *= 0.80
+
+    def step(self, dt_s: float = 0.2, now_mono: float | None = None, now_dt: datetime.datetime | None = None) -> dict[str, Any]:
+        """Advance the organism by dt_s and return the rendered lamp frame."""
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        now_dt = now_dt or datetime.datetime.now()
+
+        if self.mode == "manual" and self.manual_color is not None:
+            target = self.manual_color
+            kelvin = self.manual_kelvin or 3000
+            self.phase = "manual"
+        else:
+            circ_col, kelvin, self.phase = circadian_target(now_dt)
+            if self.palette in PALETTES:
+                c0, c1 = PALETTES[self.palette]
+                wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * now_mono / 18.0)
+                pal_col = lerp_oklch(c0, c1, wave)
+                # Blend palette with circadian luminance so night stays gentle
+                target = OklchColor(
+                    L=0.55 * pal_col.L + 0.45 * circ_col.L,
+                    C=pal_col.C,
+                    H=pal_col.H,
+                ).clamped()
+            else:
+                target = circ_col
+
+            # Activity mode override
+            if self.activity_mode == "wind_down":
+                target = lerp_oklch(target, kelvin_to_oklch(1850, 0.22), 0.75)
+                kelvin = 1850
+
+            # Organic autonomic breathing (slow 12s cycle, subtle ±3% lightness, ±2° hue)
+            breath = math.sin(2.0 * math.pi * now_mono / 12.0)
+            target = OklchColor(
+                L=target.L + 0.025 * breath,
+                C=target.C,
+                H=(target.H + 2.0 * breath) % 360.0,
+            ).clamped()
+
+            # Apply decaying Signal Bus nudge
+            if self.nudge_color is not None and self.nudge_strength > 0.01:
+                target = lerp_oklch(target, self.nudge_color, self.nudge_strength)
+                # Exponential decay (~25s half-life)
+                self.nudge_strength *= math.exp(-dt_s / 25.0)
+                if self.nudge_strength <= 0.01:
+                    self.nudge_strength = 0.0
+                    self.nudge_label = ""
+
+        # Real-time voice modulation (silky 20 Hz ambient swell, zero flicker)
+        if self.voice_state == "listening":
+            target = OklchColor(L=target.L + 0.05, C=max(0.05, target.C), H=target.H).clamped()
+        elif self.voice_state == "thinking":
+            think_wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * now_mono / 4.5)
+            think_col = lerp_oklch(target, OklchColor(0.68, 0.10, 195.0), 0.45)
+            target = OklchColor(L=max(0.25, target.L - 0.06 + 0.16 * think_wave), C=think_col.C, H=think_col.H).clamped()
+        elif self.voice_state == "speaking":
+            if self.voice_rms_smooth > 0.02:
+                env = self.voice_rms_smooth
+            else:
+                # Smooth, organic 2.4s vocal cadence wave (never rapid/flickery)
+                env = 0.55 + 0.45 * math.sin(2.0 * math.pi * now_mono / 2.4)
+            speak_col = OklchColor(0.76, 0.14, 72.0)  # warm golden-amber
+            target = lerp_oklch(target, speak_col, 0.55)
+            target = OklchColor(L=max(0.32, min(0.88, 0.48 + 0.30 * env)), C=target.C, H=target.H).clamped()
+
+        # Silky exponential smoothing (tau ~ 0.45s -> 20 Hz butter-smooth fades, zero stepping)
+        alpha = 1.0 - math.exp(-dt_s / 0.45)
+        self.current_color = lerp_oklch(self.current_color, target, alpha)
+        self.current_kelvin = kelvin
+        r, g, b = oklch_to_rgb(self.current_color)
+        return {
+            "ts": time.time(),
+            "mode": self.mode,
+            "palette": self.palette,
+            "phase": self.phase,
+            "voice_state": self.voice_state,
+            "nudge": self.nudge_label,
+            "kelvin": self.current_kelvin,
+            "oklch": {
+                "L": round(self.current_color.L, 4),
+                "C": round(self.current_color.C, 4),
+                "H": round(self.current_color.H, 2),
+            },
+            "rgb": [r, g, b],
+            "hex": f"#{r:02x}{g:02x}{b:02x}",
+            "brightness": round(self.current_color.L, 3),
+        }
+
+
+# --------------------------------------------------------------------------- Pluggable Hardware Adapters
+
+class LampAdapter:
+    name = "base"
+
+    def push(self, frame: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+
+class VirtualLampAdapter(LampAdapter):
+    """Writes live lamp state atomically to ~/.entity/cos/lamp_state.json."""
+    name = "virtual"
+
+    def __init__(self, path: Path = LAMP_STATE_PATH):
+        self.path = path
+
+    def push(self, frame: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(frame, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.path)
+
+
+class WLEDAdapter(LampAdapter):
+    """WLED HTTP JSON API (/json/state)."""
+    name = "wled"
+
+    def __init__(self, host: str):
+        self.url = f"http://{host}/json/state"
+
+    def push(self, frame: dict[str, Any]) -> None:
+        r, g, b = frame["rgb"]
+        bri = max(1, min(255, int(round(frame["brightness"] * 255))))
+        payload = {"on": True, "bri": bri, "transition": 4, "seg": [{"col": [[r, g, b]]}]}
+        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=1.0):
+                pass
+        except Exception:
+            pass
+
+
+class WiZAdapter(LampAdapter):
+    """Philips WiZ / Matter-over-WiFi LAN UDP (port 38899)."""
+    name = "wiz"
+
+    def __init__(self, host: str, port: int = 38899):
+        self.addr = (host, port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def push(self, frame: dict[str, Any]) -> None:
+        r, g, b = frame["rgb"]
+        dimming = max(10, min(100, int(round(frame["brightness"] * 100))))
+        msg = json.dumps({"method": "setPilot", "params": {"r": r, "g": g, "b": b, "dimming": dimming}}).encode()
+        try:
+            self.sock.sendto(msg, self.addr)
+        except Exception:
+            pass
+
+
+class GoveeLANAdapter(LampAdapter):
+    """Govee LAN API UDP (port 4003)."""
+    name = "govee"
+
+    def __init__(self, host: str, port: int = 4003):
+        self.addr = (host, port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def push(self, frame: dict[str, Any]) -> None:
+        r, g, b = frame["rgb"]
+        bri = max(1, min(100, int(round(frame["brightness"] * 100))))
+        try:
+            self.sock.sendto(json.dumps({"msg": {"cmd": "colorwc", "data": {"color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0}}}).encode(), self.addr)
+            self.sock.sendto(json.dumps({"msg": {"cmd": "brightness", "data": {"value": bri}}}).encode(), self.addr)
+        except Exception:
+            pass
+
+
+class HomeKitShortcutsAdapter(LampAdapter):
+    """macOS HomeKit/Matter bridge via Shortcuts CLI (rate-limited to avoid spamming)."""
+    name = "homekit"
+
+    def __init__(self, shortcut_name: str = "Entity Lamp Set"):
+        self.shortcut_name = shortcut_name
+        self._last_push = 0.0
+        self._last_hex = ""
+
+    def push(self, frame: dict[str, Any]) -> None:
+        now = time.monotonic()
+        if frame["hex"] == self._last_hex or (now - self._last_push) < 3.0:
+            return
+        self._last_push = now
+        self._last_hex = frame["hex"]
+        try:
+            subprocess.Popen(
+                ["shortcuts", "run", self.shortcut_name],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).communicate(input=json.dumps(frame), timeout=2)
+        except Exception:
+            pass
+
+
+class LampbusAdapter(LampAdapter):
+    """Drives local `lampbus serve` over its 5-byte high-precision UDP stream (r, g, b, bri_hi, bri_lo)."""
+    name = "lampbus"
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 8789):
+        if ":" in host:
+            h, p_str = host.rsplit(":", 1)
+            host = h or "127.0.0.1"
+            try:
+                port = int(p_str)
+            except ValueError:
+                pass
+        elif not host:
+            # Auto-read udp_stream from ~/.config/lampbus/config.json if present
+            cfg_p = HOME / ".config/lampbus/config.json"
+            if cfg_p.exists():
+                try:
+                    addr = json.loads(cfg_p.read_text(encoding="utf-8")).get("udp_stream") or ""
+                    if ":" in addr:
+                        h, p_str = addr.rsplit(":", 1)
+                        host = h or "127.0.0.1"
+                        port = int(p_str)
+                except Exception:
+                    pass
+            host = host or "127.0.0.1"
+        self.addr = (host, port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    @staticmethod
+    def encode_frame(frame: dict[str, Any]) -> bytes:
+        r, g, b = frame["rgb"]
+        # Normalize RGB to full saturation chroma so lampbus brightness controls luminance cleanly
+        m = max(r, g, b)
+        if m > 0:
+            scale = 255.0 / m
+            r = min(255, int(round(r * scale)))
+            g = min(255, int(round(g * scale)))
+            b = min(255, int(round(b * scale)))
+        bri_10k = max(100, min(10000, int(round(float(frame.get("brightness", 0.5)) * 10000.0))))
+        return bytes([r, g, b, (bri_10k >> 8) & 0xFF, bri_10k & 0xFF])
+
+    def push(self, frame: dict[str, Any]) -> None:
+        try:
+            self.sock.sendto(self.encode_frame(frame), self.addr)
+        except Exception:
+            pass
+
+
+def make_adapter(backend: str, host: str = "") -> LampAdapter:
+    b = (backend or "lampbus").lower()
+    if b == "lampbus":
+        return LampbusAdapter(host)
+    if b == "wled" and host:
+        return WLEDAdapter(host)
+    if b == "wiz" and host:
+        return WiZAdapter(host)
+    if b == "govee" and host:
+        return GoveeLANAdapter(host)
+    if b == "homekit":
+        return HomeKitShortcutsAdapter(host or "Entity Lamp Set")
+    return VirtualLampAdapter()
+
+
+# --------------------------------------------------------------------------- Hardware Discovery
+
+def discover_lamps(timeout_s: float = 2.0) -> list[dict[str, str]]:
+    """Browse mDNS for HomeKit (_hap), Matter (_matter), WLED (_wled), Hue (_hue), and WiZ (_wiz)."""
+    services = ["_hap._tcp", "_matter._tcp", "_wled._tcp", "_hue._tcp", "_wiz._udp"]
+    procs: list[tuple[str, subprocess.Popen[str]]] = []
+    for svc in services:
+        try:
+            p = subprocess.Popen(["dns-sd", "-B", svc, "local."], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            procs.append((svc, p))
+        except Exception:
+            pass
+    time.sleep(timeout_s)
+    found: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for svc, p in procs:
+        p.terminate()
+        try:
+            out, _ = p.communicate(timeout=1.0)
+        except Exception:
+            p.kill()
+            out = ""
+        for ln in out.splitlines():
+            if " Add " in ln and svc in ln:
+                parts = ln.split(svc, 1)
+                inst = parts[1].strip().lstrip(".") if len(parts) > 1 else ""
+                if inst and (svc, inst) not in seen:
+                    seen.add((svc, inst))
+                    found.append({"protocol": svc, "name": inst})
+    return found
+
+
+# --------------------------------------------------------------------------- Daemon & CLI
+
+class EntityLampDaemon:
+    """Runs LampOrganism loop, subscribes to SignalBus + entity-cos /status, and serves HTTP control."""
+
+    def __init__(
+        self,
+        adapter: LampAdapter,
+        palette: str = "circadian",
+        cos_url: str = DEFAULT_COS_URL,
+        db_path: Path = BOARD_DB_PATH,
+        port: int = DEFAULT_LAMP_PORT,
+    ):
+        self.adapter = adapter
+        self.virtual = VirtualLampAdapter()
+        self.organism = LampOrganism(palette=palette)
+        self.cos_url = cos_url.rstrip("/")
+        self.db_path = db_path
+        self.port = port
+        self.stop_event = threading.Event()
+        self.voice_override_until = 0.0
+        self._last_signal_id = self._latest_signal_id()
+        self.last_frame: dict[str, Any] = self.organism.step(dt_s=0.1)
+
+    def _latest_signal_id(self) -> int:
+        if not self.db_path.exists():
+            return 0
+        try:
+            with sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0) as con:
+                row = con.execute("SELECT MAX(id) FROM signals").fetchone()
+                return int(row[0] or 0) if row else 0
+        except sqlite3.Error:
+            return 0
+
+    def _poll_signal_bus(self) -> None:
+        if not self.db_path.exists():
+            return
+        try:
+            with sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0) as con:
+                rows = con.execute(
+                    "SELECT id, source, kind, title, summary, priority FROM signals WHERE id > ? ORDER BY id ASC LIMIT 10",
+                    (self._last_signal_id,),
+                ).fetchall()
+            for r in rows:
+                self._last_signal_id = int(r[0])
+                self.organism.apply_signal({"source": r[1], "kind": r[2], "title": r[3], "summary": r[4], "priority": r[5]})
+        except sqlite3.Error:
+            pass
+
+    def _poll_cos_voice(self) -> None:
+        if time.monotonic() < self.voice_override_until:
+            return
+        try:
+            with urllib.request.urlopen(f"{self.cos_url}/status", timeout=0.6) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            vstate = data.get("voice_state")
+            if not vstate:
+                # Fallback for older entity-cos instances: infer speaking from latest transcript entry
+                vstate = "idle"
+                tr = data.get("transcript") or []
+                if tr:
+                    last = tr[-1]
+                    who = str(last.get("who") or "")
+                    ts_str = str(last.get("ts") or "")
+                    txt = str(last.get("text") or "")
+                    try:
+                        now_t = datetime.datetime.now()
+                        h, m, s = (int(x) for x in ts_str.split(":"))
+                        ev_t = now_t.replace(hour=h, minute=m, second=s, microsecond=0)
+                        age = (now_t - ev_t).total_seconds()
+                        est_dur = max(2.5, len(txt) / 13.0)
+                        if who in {"entity", "entity_phone"} and 0.0 <= age <= est_dur:
+                            vstate = "speaking"
+                        elif who == "you" and 0.0 <= age <= 6.0:
+                            vstate = "thinking"
+                    except Exception:
+                        pass
+            self.organism.update_voice(str(vstate))
+        except Exception:
+            self.organism.update_voice("idle")
+
+    def _start_http(self) -> None:
+        daemon = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _json(self, code: int, payload: Any) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/status":
+                    self._json(200, {"ok": True, "backend": daemon.adapter.name, "frame": daemon.last_frame})
+                else:
+                    self._json(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/api/set":
+                    if "palette" in body:
+                        daemon.organism.palette = str(body["palette"])
+                        daemon.organism.mode = "auto"
+                    if "mode" in body:
+                        daemon.organism.mode = str(body["mode"])
+                    if "kelvin" in body:
+                        k = int(body["kelvin"])
+                        br = float(body.get("brightness", 0.6))
+                        daemon.organism.manual_kelvin = k
+                        daemon.organism.manual_color = kelvin_to_oklch(k, br)
+                        daemon.organism.mode = "manual"
+                    self._json(200, {"ok": True, "frame": daemon.last_frame})
+                elif path == "/api/voice":
+                    daemon.voice_override_until = time.monotonic() + float(body.get("hold_s", 4.0))
+                    daemon.organism.update_voice(str(body.get("voice_state", "idle")), body.get("rms"))
+                    self._json(200, {"ok": True})
+                else:
+                    self._json(404, {"error": "not found"})
+
+        class ReusableTCPServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        srv = ReusableTCPServer(("127.0.0.1", self.port), Handler)
+        print(f"[lamp] control API on http://127.0.0.1:{self.port}/status (backend={self.adapter.name})", file=sys.stderr, flush=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def _poll_loop(self) -> None:
+        """Background I/O thread for SignalBus + entity-cos /status so the 20 Hz render loop never blocks."""
+        tick = 0
+        while not self.stop_event.is_set():
+            if tick % 3 == 0:
+                self._poll_signal_bus()
+            self._poll_cos_voice()
+            tick += 1
+            self.stop_event.wait(0.35)
+
+    def run(self) -> None:
+        self._start_http()
+        threading.Thread(target=self._poll_loop, daemon=True).start()
+
+        def handle_sig(signum: int, _frame: Any) -> None:
+            self.stop_event.set()
+
+        signal.signal(signal.SIGINT, handle_sig)
+        signal.signal(signal.SIGTERM, handle_sig)
+
+        # Rock-solid 20 Hz non-blocking render loop (matches lampbus 20 fps animations)
+        dt = 0.05
+        tick = 0
+        while not self.stop_event.is_set():
+            t0 = time.monotonic()
+            frame = self.organism.step(dt_s=dt)
+            self.last_frame = frame
+            self.adapter.push(frame)
+            if self.adapter.name != "virtual" and tick % 10 == 0:
+                self.virtual.push(frame)
+            tick += 1
+            elapsed = time.monotonic() - t0
+            wait_s = max(0.005, dt - elapsed)
+            self.stop_event.wait(wait_s)
+
+
+def cmd_discover(_args: argparse.Namespace) -> int:
+    found = discover_lamps(timeout_s=2.0)
+    if not found:
+        print("No local mDNS smart lamps found.")
+        return 0
+    print(f"{'PROTOCOL':<16} {'DEVICE'}")
+    print("-" * 64)
+    for item in found:
+        print(f"{item['protocol']:<16} {item['name']}")
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    if LAMP_STATE_PATH.exists():
+        print(LAMP_STATE_PATH.read_text(encoding="utf-8").strip())
+        return 0
+    frame = LampOrganism().step(dt_s=0.1)
+    print(json.dumps(frame, indent=2))
+    return 0
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {}
+    if args.palette:
+        payload["palette"] = args.palette
+    if args.mode:
+        payload["mode"] = args.mode
+    if args.kelvin is not None:
+        payload["kelvin"] = args.kelvin
+    if args.brightness is not None:
+        payload["brightness"] = args.brightness
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{args.port}/api/set",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=2.0) as resp:
+        print(resp.read().decode("utf-8"))
+    return 0
+
+
+class OrganismBridgeDaemon:
+    """Feeds Entity's world, solar/lunar sky, weather, work-state, SignalBus pokes, and mode apps into Rust `living-lamp`."""
+
+    def __init__(
+        self,
+        cos_url: str = DEFAULT_COS_URL,
+        db_path: Path = BOARD_DB_PATH,
+        port: int = DEFAULT_LAMP_PORT,
+        lat: float = DEFAULT_LAT,
+        lon: float = DEFAULT_LON,
+        ctrl_addr: tuple[str, int] = DEFAULT_ORGANISM_CTRL,
+    ):
+        self.cos_url = cos_url.rstrip("/")
+        self.db_path = db_path
+        self.port = port
+        self.lat = lat
+        self.lon = lon
+        self.client = OrganismClient(ctrl_addr=ctrl_addr)
+        self.virtual = VirtualLampAdapter()
+        self.weather = WeatherFeed(lat=lat, lon=lon)
+        self.work_watcher = WorkContextWatcher()
+        self.stop_event = threading.Event()
+        self._last_signal_id = self._latest_signal_id()
+        self._last_work_sent = ""
+        self._last_agent_sent = ""
+        self._subapp_proc: subprocess.Popen[Any] | None = None
+        self._subapp_name: str = ""
+        self._subapp_lock = threading.Lock()
+        self.active_mode: str = "living"
+        self.last_sky: dict[str, Any] = compute_sky_snapshot(lat=lat, lon=lon)
+        self.last_weather: dict[str, Any] = self.weather.current
+        self.last_work: dict[str, Any] = {"work_state": "idle"}
+        self.last_status: dict[str, Any] = {}
+
+    def _latest_signal_id(self) -> int:
+        if not self.db_path.exists():
+            return 0
+        try:
+            with sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0) as con:
+                row = con.execute("SELECT MAX(id) FROM signals").fetchone()
+                return int(row[0] or 0) if row else 0
+        except sqlite3.Error:
+            return 0
+
+    def _stop_subapp(self) -> None:
+        with self._subapp_lock:
+            proc = self._subapp_proc
+            self._subapp_proc = None
+            self._subapp_name = ""
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                proc.kill()
+
+    def _start_subapp(self, name: str, cmd: list[str]) -> str:
+        self._stop_subapp()
+        if not Path(cmd[0]).exists():
+            return f"err binary not found: {cmd[0]}"
+        with self._subapp_lock:
+            self._subapp_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._subapp_name = name
+        return "ok"
+
+    def set_mode(self, mode: str, display: int = 1, release: bool = False) -> dict[str, Any]:
+        m = mode.strip().lower()
+        if m in {"screen", "screen-sync", "screen_sync", "tv"}:
+            self.client.send("wake")
+            res = self._start_subapp(
+                "screen",
+                [str(HOME / ".local/bin/lampbus-screen"), "--to", "127.0.0.1:8792", "--display", str(display)],
+            )
+            self.active_mode = "screen"
+            return {"ok": res == "ok", "mode": "screen", "display": display, "reply": res}
+        if m in {"music", "audio"}:
+            self.client.send("wake")
+            res = self._start_subapp(
+                "music",
+                [str(HOME / ".local/bin/lampbus-music"), "--to", "127.0.0.1:8792"],
+            )
+            self.active_mode = "music"
+            return {"ok": res == "ok", "mode": "music", "reply": res}
+
+        self._stop_subapp()
+        if release:
+            self.client.send("release")
+        reply = self.client.send(f"mode {m}")
+        if reply == "ok":
+            self.active_mode = m
+        return {"ok": reply == "ok", "mode": self.active_mode, "reply": reply}
+
+    def _poll_signal_bus(self) -> None:
+        if not self.db_path.exists():
+            return
+        try:
+            with sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0) as con:
+                rows = con.execute(
+                    "SELECT id, source, kind, title, summary, priority FROM signals WHERE id > ? ORDER BY id ASC LIMIT 12",
+                    (self._last_signal_id,),
+                ).fetchall()
+            for r in rows:
+                self._last_signal_id = int(r[0])
+                sig = {"source": r[1], "kind": r[2], "title": r[3], "summary": r[4], "priority": r[5]}
+                poke_kind, work_override = map_signal_to_poke(sig)
+                self.client.send(f"poke {poke_kind}", expect_reply=False)
+                if work_override:
+                    self.client.send(f"work {work_override}", expect_reply=False)
+                print(f"[lamp-bridge] signal {sig['source']}:{sig['kind']} -> poke {poke_kind}", file=sys.stderr, flush=True)
+        except sqlite3.Error:
+            pass
+
+    def _poll_cos_and_work(self) -> None:
+        board: list[dict[str, Any]] = []
+        try:
+            with urllib.request.urlopen(f"{self.cos_url}/status", timeout=0.6) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            board = data.get("board") or []
+            vstate = str(data.get("voice_state") or "idle")
+            if vstate == "thinking":
+                self.client.send_voice("thinking")
+        except Exception:
+            pass
+
+        work = self.work_watcher.sample(board=board)
+        self.last_work = work
+        ws = str(work.get("work_state") or "idle")
+        if ws != self._last_work_sent:
+            self._last_work_sent = ws
+            self.client.send(f"work {ws}", expect_reply=False)
+        # Mirror explicit agent attention state when waiting for user input
+        ag = "needs-you" if work["waiting_threads"] > 0 else "idle"
+        if ag != self._last_agent_sent:
+            self._last_agent_sent = ag
+            self.client.send(f"agent {ag}", expect_reply=False)
+
+    def _poll_world_and_sky(self) -> None:
+        self.last_sky = compute_sky_snapshot(lat=self.lat, lon=self.lon)
+        self.last_weather = self.weather.poll()
+        rgb, pct = compute_world_target(self.last_sky, self.last_weather)
+        self.client.send(f"sky {self.last_sky['sky_level_pct']:.1f}", expect_reply=False)
+        self.client.send(f"world {rgb[0]} {rgb[1]} {rgb[2]} {pct:.1f}", expect_reply=False)
+
+    def _mirror_state(self) -> None:
+        st = self.client.status_json()
+        if not st:
+            return
+        rgb = st.get("rgb") or [255, 145, 45]
+        lvl = float(st.get("level") or 0.0)
+        frame = {
+            "ts": time.time(),
+            "backend": "organism",
+            "mode": self._subapp_name or st.get("mode") or self.active_mode,
+            "awake": bool(st.get("awake", False)),
+            "work": st.get("work") or self.last_work.get("work_state", "idle"),
+            "front_app": self.last_work.get("front_app", ""),
+            "voice_state": st.get("voice_state", "idle"),
+            "voice_rms": st.get("voice_rms", 0.0),
+            "lively": st.get("lively", 1.35),
+            "active_pokes": st.get("active_pokes", 0),
+            "imprint": st.get("imprint", 0.0),
+            "sky": self.last_sky,
+            "weather": self.last_weather,
+            "rgb": rgb,
+            "hex": f"#{int(rgb[0]):02x}{int(rgb[1]):02x}{int(rgb[2]):02x}",
+            "brightness": round(lvl / 100.0, 3),
+        }
+        self.last_status = frame
+        self.virtual.push(frame)
+
+    def _start_http(self) -> None:
+        daemon = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _json(self, code: int, payload: Any) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/status":
+                    self._json(200, {"ok": True, "backend": "organism", "frame": daemon.last_status})
+                elif path == "/sky":
+                    self._json(200, {"ok": True, "sky": daemon.last_sky, "weather": daemon.last_weather})
+                else:
+                    self._json(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/api/mode":
+                    if "power" in body:
+                        pw = str(body["power"]).lower()
+                        if pw == "off":
+                            daemon._stop_subapp()
+                        r = daemon.client.send(f"person power {pw}")
+                        self._json(200, {"ok": r == "ok", "power": pw, "reply": r})
+                        return
+                    mode = str(body.get("mode") or "living")
+                    disp = int(body.get("display") or 1)
+                    rel = bool(body.get("release", False))
+                    self._json(200, daemon.set_mode(mode, display=disp, release=rel))
+                elif path == "/api/poke":
+                    kind = str(body.get("kind") or "info")
+                    rgb = body.get("rgb")
+                    cmd = f"poke {kind}"
+                    if isinstance(rgb, list) and len(rgb) == 3:
+                        cmd += f" {rgb[0]} {rgb[1]} {rgb[2]}"
+                    r = daemon.client.send(cmd)
+                    self._json(200, {"ok": r == "ok", "kind": kind, "reply": r})
+                elif path == "/api/voice":
+                    st = str(body.get("voice_state") or "idle")
+                    rms = body.get("rms")
+                    daemon.client.send_voice(st, float(rms) if rms is not None else None)
+                    self._json(200, {"ok": True})
+                elif path == "/api/set":
+                    replies: list[str] = []
+                    if "lively" in body:
+                        replies.append(daemon.client.send(f"lively {float(body['lively']):.2f}"))
+                    if "palette" in body:
+                        pal = str(body["palette"]).lower()
+                        if pal == "circadian":
+                            daemon.set_mode("living", release=True)
+                        elif pal in {"campfire", "aurora", "ocean", "focus", "blackhole", "conway"}:
+                            daemon.set_mode(pal)
+                        else:
+                            replies.append(daemon.client.send("release"))
+                    if "kelvin" in body:
+                        k = int(body["kelvin"])
+                        br = float(body.get("brightness", 0.6))
+                        r, g, b = kelvin_to_rgb(k)
+                        replies.append(daemon.client.send(f"person look {r} {g} {b} {br * 100.0:.1f}"))
+                    elif "brightness" in body and "kelvin" not in body:
+                        br = float(body["brightness"])
+                        pct = br * 100.0 if br <= 1.0 else br
+                        replies.append(daemon.client.send(f"person brightness {pct:.1f}"))
+                    if body.get("mode") == "auto":
+                        replies.append(daemon.client.send("release"))
+                    self._json(200, {"ok": True, "replies": replies, "frame": daemon.last_status})
+                else:
+                    self._json(404, {"error": "not found"})
+
+        class ReusableTCPServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        srv = ReusableTCPServer(("127.0.0.1", self.port), Handler)
+        print(f"[lamp-bridge] control API on http://127.0.0.1:{self.port}/status (backend=organism -> 127.0.0.1:8791)", file=sys.stderr, flush=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def run(self) -> None:
+        self._start_http()
+
+        def handle_sig(signum: int, _frame: Any) -> None:
+            self.stop_event.set()
+
+        signal.signal(signal.SIGINT, handle_sig)
+        signal.signal(signal.SIGTERM, handle_sig)
+
+        tick = 0
+        try:
+            while not self.stop_event.is_set():
+                if tick % 15 == 0:
+                    self._poll_world_and_sky()
+                if tick % 3 == 0:
+                    self._poll_cos_and_work()
+                self._poll_signal_bus()
+                self._mirror_state()
+                tick += 1
+                self.stop_event.wait(1.0)
+        finally:
+            self._stop_subapp()
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {"mode": args.name, "display": args.display, "release": args.release}
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{args.port}/api/mode",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=2.0) as resp:
+        print(resp.read().decode("utf-8"))
+    return 0
+
+
+def cmd_poke(args: argparse.Namespace) -> int:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{args.port}/api/poke",
+        data=json.dumps({"kind": args.kind}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=2.0) as resp:
+        print(resp.read().decode("utf-8"))
+    return 0
+
+
+def cmd_sky(args: argparse.Namespace) -> int:
+    sky = compute_sky_snapshot(lat=args.lat, lon=args.lon)
+    print(json.dumps(sky, indent=2))
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if args.backend == "organism":
+        daemon = OrganismBridgeDaemon(
+            cos_url=args.cos_url,
+            port=args.port,
+            lat=args.lat,
+            lon=args.lon,
+        )
+        daemon.run()
+        return 0
+    adapter = make_adapter(args.backend, args.host)
+    daemon = EntityLampDaemon(
+        adapter=adapter,
+        palette=args.palette,
+        cos_url=args.cos_url,
+        port=args.port,
+    )
+    daemon.run()
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="entity-lamp", description="Entity Living-Organism Ambient Lamp Bridge")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pd = sub.add_parser("discover", help="Discover local HomeKit/Matter/WLED/Hue/WiZ lamps via mDNS")
+    pd.set_defaults(func=cmd_discover)
+
+    ps = sub.add_parser("status", help="Show current ambient lamp color & state")
+    ps.set_defaults(func=cmd_status)
+
+    psky = sub.add_parser("sky", help="Print today's astronomical sun & moon lamp curve")
+    psky.add_argument("--lat", type=float, default=DEFAULT_LAT)
+    psky.add_argument("--lon", type=float, default=DEFAULT_LON)
+    psky.set_defaults(func=cmd_sky)
+
+    pmode = sub.add_parser("mode", help="Switch living lamp mode (living|blackhole|conway|campfire|aurora|ocean|focus|screen|music)")
+    pmode.add_argument("name", choices=["living", "blackhole", "conway", "campfire", "aurora", "ocean", "focus", "screen", "music"])
+    pmode.add_argument("--display", type=int, default=1)
+    pmode.add_argument("--release", action="store_true")
+    pmode.add_argument("--port", type=int, default=DEFAULT_LAMP_PORT)
+    pmode.set_defaults(func=cmd_mode)
+
+    ppoke = sub.add_parser("poke", help="Send a countable habituated event poke")
+    ppoke.add_argument("kind", choices=["good", "info", "warn", "bad", "mail", "imsg", "calendar", "health"])
+    ppoke.add_argument("--port", type=int, default=DEFAULT_LAMP_PORT)
+    ppoke.set_defaults(func=cmd_poke)
+
+    pset = sub.add_parser("set", help="Set manual Kelvin/brightness or natural palette on running daemon")
+    pset.add_argument("--kelvin", type=int, default=None)
+    pset.add_argument("--brightness", type=float, default=None)
+    pset.add_argument("--palette", choices=["circadian", *PALETTES.keys()], default=None)
+    pset.add_argument("--mode", choices=["auto", "manual"], default=None)
+    pset.add_argument("--port", type=int, default=DEFAULT_LAMP_PORT)
+    pset.set_defaults(func=cmd_set)
+
+    pr = sub.add_parser("run", help="Run the live Living-Organism Ambient Lamp daemon")
+    pr.add_argument("--backend", default="organism", choices=["organism", "lampbus", "virtual", "wled", "wiz", "govee", "hue", "homekit"])
+    pr.add_argument("--host", default="", help="Lamp IP/hostname for direct network adapters")
+    pr.add_argument("--palette", default="circadian", choices=["circadian", *PALETTES.keys()])
+    pr.add_argument("--lat", type=float, default=DEFAULT_LAT)
+    pr.add_argument("--lon", type=float, default=DEFAULT_LON)
+    pr.add_argument("--cos-url", default=DEFAULT_COS_URL)
+    pr.add_argument("--port", type=int, default=DEFAULT_LAMP_PORT)
+    pr.set_defaults(func=cmd_run)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

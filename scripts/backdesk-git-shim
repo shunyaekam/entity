@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""
+Transparent Backdesk-Delegated Git Proxy (~/.local/bin/git).
+
+When git runs on a repo residing on the Backdesk NFS mount (/System/Volumes/Data/Backdesk/...),
+delegates tree-walking/index-heavy git commands directly to Backdesk over a persistent
+SSH ControlMaster socket (~35ms instead of 7-12s over Wi-Fi/WAN NFS) against the exact
+same ext4 working tree and .gitvault — with zero local store and automatic fallback to
+/usr/bin/git for local paths, network/credential ops, or offline mode.
+"""
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import sys
+
+REAL_GIT = "/usr/bin/git"
+MAC_PREFIX = "/System/Volumes/Data/Backdesk"
+REMOTE_PREFIX = "/home/user01/Mac-Live"
+
+# Commands that talk to Mac Keychain/SSH agent, spawn local editors, or need local TTY semantics
+LOCAL_ONLY_SUBCMDS = {
+    "push", "pull", "fetch", "clone", "ls-remote", "credential",
+    "credential-osxkeychain", "credential-cache", "credential-store",
+    "difftool", "mergetool", "gui", "citool", "gitk", "instaweb",
+    "send-email", "svn", "p4", "daemon", "upload-pack", "receive-pack",
+    "http-backend", "worktree",
+}
+
+LOCAL_ENV_BLOCKERS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+)
+
+
+def fallback() -> "NoReturn":
+    os.execv(REAL_GIT, [REAL_GIT, *sys.argv[1:]])
+
+
+def map_path(p: str) -> str | None:
+    try:
+        rp = os.path.realpath(p)
+    except OSError:
+        return None
+    if rp == MAC_PREFIX:
+        return REMOTE_PREFIX
+    if rp.startswith(MAC_PREFIX + "/"):
+        return REMOTE_PREFIX + rp[len(MAC_PREFIX):]
+    return None
+
+
+def main() -> None:
+    if os.environ.get("ENTITY_GIT_LOCAL") == "1":
+        fallback()
+
+    args = sys.argv[1:]
+    if not args:
+        fallback()
+
+    # If caller set custom GIT_DIR / GIT_INDEX_FILE pointing outside Backdesk, stay local
+    for k in LOCAL_ENV_BLOCKERS:
+        v = os.environ.get(k)
+        if v:
+            if not map_path(v):
+                fallback()
+
+    # Parse leading global options to locate -C <dir> and the git subcommand
+    target_cwd = os.getcwd()
+    translated_args: list[str] = []
+    subcmd: str | None = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if subcmd is None:
+            if a == "-C" and i + 1 < len(args):
+                c_arg = args[i + 1]
+                # Resolve relative to current target_cwd
+                cand = c_arg if os.path.isabs(c_arg) else os.path.join(target_cwd, c_arg)
+                target_cwd = cand
+                i += 2
+                continue
+            if a.startswith("-C") and len(a) > 2:
+                c_arg = a[2:]
+                cand = c_arg if os.path.isabs(c_arg) else os.path.join(target_cwd, c_arg)
+                target_cwd = cand
+                i += 1
+                continue
+            if a in ("-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix") and i + 1 < len(args):
+                if a in ("--git-dir", "--work-tree"):
+                    mp = map_path(args[i + 1])
+                    if not mp:
+                        fallback()
+                    translated_args.extend([a, mp])
+                else:
+                    translated_args.extend([a, args[i + 1]])
+                i += 2
+                continue
+            if a.startswith("--git-dir=") or a.startswith("--work-tree="):
+                flag, val = a.split("=", 1)
+                mp = map_path(val)
+                if not mp:
+                    fallback()
+                translated_args.append(f"{flag}={mp}")
+                i += 1
+                continue
+            if a.startswith("-"):
+                translated_args.append(a)
+                i += 1
+                continue
+            subcmd = a
+            translated_args.append(a)
+            i += 1
+            continue
+        else:
+            # Check for local-only path arguments (e.g. -F /tmp/msg.txt or /Users/... outside Backdesk)
+            if a.startswith(("/tmp/", "/var/", "/private/", "/Users/")):
+                mp = map_path(a)
+                if mp:
+                    translated_args.append(mp)
+                else:
+                    fallback()
+            elif "=" in a and a.split("=", 1)[1].startswith(("/tmp/", "/var/", "/private/", "/Users/")):
+                k, v = a.split("=", 1)
+                mp = map_path(v)
+                if mp:
+                    translated_args.append(f"{k}={mp}")
+                else:
+                    fallback()
+            else:
+                translated_args.append(a)
+            i += 1
+
+    if not subcmd or subcmd in LOCAL_ONLY_SUBCMDS:
+        fallback()
+
+    # Interactive commit without -m / -C / --no-edit needs local editor
+    if subcmd == "commit" and not any(
+        x in translated_args for x in ("-m", "--message", "-F", "--file", "--no-edit", "--amend")
+    ) and not any(x.startswith(("-m", "--message=", "--file=")) for x in translated_args):
+        fallback()
+
+    remote_cwd = map_path(target_cwd)
+    if not remote_cwd:
+        fallback()
+
+    # Build remote git command
+    env_prefix = ""
+    for k in LOCAL_ENV_BLOCKERS:
+        v = os.environ.get(k)
+        if v:
+            mv = map_path(v)
+            if mv:
+                env_prefix += f"{k}={shlex.quote(mv)} "
+    for k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+              "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE",
+              "GIT_OPTIONAL_LOCKS", "GIT_PAGER"):
+        v = os.environ.get(k)
+        if v is not None:
+            env_prefix += f"{k}={shlex.quote(v)} "
+
+    remote_cmd = (
+        f"cd {shlex.quote(remote_cwd)} && "
+        f"{env_prefix}/usr/bin/git " + " ".join(shlex.quote(x) for x in translated_args)
+    )
+
+    ssh_cmd = [
+        "/usr/bin/ssh",
+        "-oBatchMode=yes",
+        "-oConnectTimeout=2",
+        "-oControlMaster=auto",
+        "-oControlPath=~/.ssh/cm-%r@%h:%p",
+        "-oControlPersist=1h",
+        "-oLogLevel=ERROR",
+        "backdesk",
+        remote_cmd,
+    ]
+    # Allocate TTY only if stdout is a TTY and stdin is a TTY (preserves color/pager cleanly when interactive)
+    if sys.stdout.isatty() and sys.stdin.isatty():
+        ssh_cmd.insert(1, "-t")
+
+    res = subprocess.run(ssh_cmd)
+    # Exit 255 from ssh means transport failure (offline / unreachable) -> seamlessly fall back to local NFS git!
+    if res.returncode == 255:
+        fallback()
+    raise SystemExit(res.returncode)
+
+
+if __name__ == "__main__":
+    main()

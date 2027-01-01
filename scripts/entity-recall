@@ -8,10 +8,11 @@ Bitter-Lesson symbolic recall (SQLite FTS5 + read-only SQL) over:
     Google Chat, Google Keep, Apple Notes exports, ~/.entity/Conversations
   - Backdesk ~/.entity/sessions/search.sqlite: live CLI/T3/Antigravity/Codex/Claude/Hermes/Cursor chats
   - Live Mac adapters: 3,333 Apple Notes (decoded NoteStore.sqlite), X Bookmarks (birdclaw.sqlite),
+    Instagram Bookmarks (instagram-bookmarks.sqlite), Google Live (google-live.sqlite),
     live 24h iMessage delta (or full chat.db with --source imsg)
 
 Usage:
-  entity-recall "<query>" [--source pdf|mail|chat|note|x|file|imsg|office] [--since YYYY-MM-DD]
+  entity-recall "<query>" [--source pdf|mail|chat|note|x|ig|file|imsg|office|media|activity] [--since YYYY-MM-DD]
                           [--until YYYY-MM-DD] [--exclude-shared] [-n 15] [--json]
   entity-recall --sql "SELECT source, count(*) FROM items WHERE superseded_at IS NULL GROUP BY 1"
   entity-recall --open <uri> [--max-chars 24000]
@@ -59,6 +60,8 @@ SSH_CMD = [
 MAC_NOTES_DB = HOME / "Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"
 MAC_IMSG_DB = HOME / "Library/Messages/chat.db"
 MAC_BIRDCLAW_DB = HOME / ".birdclaw/birdclaw.sqlite"
+MAC_IG_DB = HOME / ".entity/instagram-bookmarks.sqlite"
+MAC_GOOGLE_DB = HOME / ".entity/google-live.sqlite"
 MAC_CACHE_DB = HOME / ".entity/mac-live-recall.sqlite"
 VEC_DB = (HOME / ".entity/recall.sqlite") if IS_BACKDESK else (HOME / ".entity/recall_vec.sqlite")
 VEC_BIN = HOME / ".entity/recall.i8"
@@ -420,6 +423,125 @@ def query_mac_birdclaw(query: str, since_ts: int | None, until_ts: int | None, l
             })
             if len(hits) >= limit:
                 break
+        return hits
+    except Exception:
+        return []
+
+
+def query_mac_google(query: str, source: str, since_ts: int | None, until_ts: int | None, limit: int) -> list[dict]:
+    """Query live local Google sync DB (~/.entity/google-live.sqlite): Gmail, Gemini, My Activity, YouTube."""
+    if IS_BACKDESK or not MAC_GOOGLE_DB.is_file() or not os.access(MAC_GOOGLE_DB, os.R_OK):
+        return []
+    if source and source not in ("mail", "chat", "activity"):
+        return []
+    try:
+        con = sqlite3.connect(f"file:{MAC_GOOGLE_DB}?mode=ro", uri=True, timeout=1.5)
+        hits = []
+        for op in ("AND", "OR"):
+            fts_q = build_fts_query(query, op)
+            if not fts_q:
+                break
+            clauses = ["items_fts MATCH ?", "i.superseded_at IS NULL"]
+            params: list = [fts_q]
+            if source:
+                clauses.append("i.source = ?")
+                params.append(source)
+            if since_ts is not None:
+                clauses.append("i.event_ts >= ?")
+                params.append(since_ts)
+            if until_ts is not None:
+                clauses.append("i.event_ts < ?")
+                params.append(until_ts)
+            params.append(limit)
+            try:
+                rows = con.execute(
+                    f"""
+                    SELECT i.uri, i.source, i.subsource, i.title, i.author, i.event_ts,
+                           snippet(items_fts, 1, '[', ']', '...', 22),
+                           bm25(items_fts, 4.0, 1.0, 1.5, 0.5)
+                    FROM items_fts f
+                    JOIN items i ON f.rowid = i.id
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY bm25(items_fts, 4.0, 1.0, 1.5, 0.5)
+                    LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
+            except Exception:
+                rows = []
+            for rank, (uri, src, sub, title, author, ev_ts, snip, score) in enumerate(rows, start=1):
+                hits.append({
+                    "uri": uri,
+                    "source": src,
+                    "subsource": sub,
+                    "title": title,
+                    "snippet": re.sub(r"\s+", " ", snip or "").strip(),
+                    "author": author,
+                    "event_ts": ev_ts,
+                    "shared": 0,
+                    "rank": rank + (0 if op == "AND" else 20),
+                    "origin": "mac:google",
+                })
+            if hits or len(query.split()) < 3:
+                break
+        con.close()
+        return hits
+    except Exception:
+        return []
+
+
+def query_mac_ig(query: str, since_ts: int | None, until_ts: int | None, limit: int) -> list[dict]:
+    """Query live local Instagram Bookmarks DB (~/.entity/instagram-bookmarks.sqlite)."""
+    if IS_BACKDESK or not MAC_IG_DB.is_file() or not os.access(MAC_IG_DB, os.R_OK):
+        return []
+    try:
+        con = sqlite3.connect(f"file:{MAC_IG_DB}?mode=ro", uri=True, timeout=1.5)
+        hits = []
+        for op in ("AND", "OR"):
+            fts_q = build_fts_query(query, op)
+            if not fts_q:
+                break
+            clauses = ["items_fts MATCH ?", "i.superseded_at IS NULL"]
+            params: list = [fts_q]
+            if since_ts is not None:
+                clauses.append("i.event_ts >= ?")
+                params.append(since_ts)
+            if until_ts is not None:
+                clauses.append("i.event_ts < ?")
+                params.append(until_ts)
+            params.append(limit)
+            try:
+                rows = con.execute(
+                    f"""
+                    SELECT i.uri, i.source, i.subsource, i.title, i.author, i.event_ts,
+                           snippet(items_fts, 1, '[', ']', '...', 22),
+                           bm25(items_fts, 4.0, 1.0, 1.5, 0.5)
+                    FROM items_fts f
+                    JOIN items i ON f.rowid = i.id
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY bm25(items_fts, 4.0, 1.0, 1.5, 0.5)
+                    LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
+            except Exception:
+                rows = []
+            for rank, (uri, src, sub, title, author, ev_ts, snip, score) in enumerate(rows, start=1):
+                hits.append({
+                    "uri": uri,
+                    "source": src,
+                    "subsource": sub,
+                    "title": title,
+                    "snippet": re.sub(r"\s+", " ", snip or "").strip(),
+                    "author": author,
+                    "event_ts": ev_ts,
+                    "shared": 0,
+                    "rank": rank + (0 if op == "AND" else 20),
+                    "origin": "mac:ig",
+                })
+            if hits or len(query.split()) < 3:
+                break
+        con.close()
         return hits
     except Exception:
         return []
@@ -971,6 +1093,7 @@ _VEC_SECRET_TOK_RE = re.compile(r"^(?:sk-|pcsk_|pk_|ghp_|gho_|xox[bpas]-|AIza|AK
 _SEM_THRESHOLDS: dict[str, tuple[float, float]] = {
     "note": (0.56, 0.12),
     "x": (0.56, 0.12),
+    "ig": (0.56, 0.12),
     "media": (0.46, 0.11),
     "pdf": (0.45, 0.08),
 }
@@ -1085,7 +1208,7 @@ def query_semantic_manifold(
     limit: int,
 ) -> tuple[list[dict], float]:
     """Query Gemini Embedding 2 associative manifold with modality-aware floors, median margins, and junk-note filtering."""
-    if source not in ("", "media", "note", "x", "pdf"):
+    if source not in ("", "media", "note", "x", "ig", "pdf"):
         return [], 0.0
     if not VEC_BIN.is_file() or not VEC_DB.is_file():
         return [], 0.0
@@ -1196,7 +1319,7 @@ def cmd_search(args) -> int:
     since_ts = parse_date_epoch(args.since, end_of_day=False)
     until_ts = parse_date_epoch(args.until, end_of_day=True)
     limit = args.limit
-    use_semantic = (not args.no_semantic) and (source in ("", "media", "note", "x", "pdf"))
+    use_semantic = (not args.no_semantic) and (source in ("", "media", "note", "x", "ig", "pdf"))
 
     def run_remote():
         if args.local_only:
@@ -1221,11 +1344,13 @@ def cmd_search(args) -> int:
 
     def run_mac_local():
         if IS_BACKDESK:
-            return [], [], []
+            return [], [], [], [], []
         notes_hits = query_mac_notes(query, since_ts, until_ts, limit) if source in ("", "note") else []
         x_hits = query_mac_birdclaw(query, since_ts, until_ts, limit) if source in ("", "x") else []
+        ig_hits = query_mac_ig(query, since_ts, until_ts, limit) if source in ("", "ig") else []
         imsg_hits = query_mac_imsg(query, since_ts, until_ts, limit, full_history=(source == "imsg")) if source in ("", "imsg") else []
-        return notes_hits, x_hits, imsg_hits
+        google_hits = query_mac_google(query, source, since_ts, until_ts, limit) if source in ("", "mail", "chat", "activity") else []
+        return notes_hits, x_hits, ig_hits, imsg_hits, google_hits
 
     def run_sem():
         if not use_semantic:
@@ -1240,13 +1365,13 @@ def cmd_search(args) -> int:
         f_mac = ex.submit(run_mac_local)
         f_sem = ex.submit(run_sem)
         rem_hits = f_rem.result()
-        notes_hits, x_hits, imsg_hits = f_mac.result()
+        notes_hits, x_hits, ig_hits, imsg_hits, google_hits = f_mac.result()
         sem_hits, simd_ms = f_sem.result()
 
     # Split remote hits by origin for clean RRF fusion across recall.sqlite, sessions, Mac live & semantic manifold
     rem_recall = [h for h in rem_hits if h.get("origin") == "backdesk:recall"]
     rem_sessions = [h for h in rem_hits if h.get("origin") == "backdesk:sessions"]
-    fused = fuse_rrf([rem_recall, rem_sessions, notes_hits, x_hits, imsg_hits, sem_hits], limit=limit)
+    fused = fuse_rrf([rem_recall, rem_sessions, notes_hits, x_hits, ig_hits, imsg_hits, google_hits, sem_hits], limit=limit)
     elapsed_ms = int((time.time() - t0) * 1000)
 
     if args.json:
@@ -1386,6 +1511,56 @@ def cmd_open(args) -> int:
         print(f"Media URI: {uri}\nPull locally with: entity-files pull '{path}'")
         return 0
 
+    if not IS_BACKDESK and uri.startswith("ig://") and MAC_IG_DB.is_file():
+        con = sqlite3.connect(f"file:{MAC_IG_DB}?mode=ro", uri=True)
+        row = con.execute(
+            "SELECT uri, source, subsource, title, author, path, event_ts, body, meta_json FROM items WHERE uri = ?",
+            (uri,),
+        ).fetchone()
+        con.close()
+        if row:
+            u, src, sub, title, author, path, ev_ts, body, meta_s = row
+            print(f"# {title}")
+            print(f"URI: {u}")
+            print(f"Source: {src} ({sub})  |  Author: {author or '—'}  |  Date: {fmt_date(ev_ts)}  |  Path: {path or '—'}")
+            try:
+                m = json.loads(meta_s or "{}")
+                extra = [f"{k}={m[k]}" for k in ("url", "kind", "location", "audio") if m.get(k)]
+                if extra:
+                    print("Meta: " + " | ".join(extra))
+            except Exception:
+                pass
+            print("-" * 72)
+            print((body or "")[:max_c])
+            return 0
+
+    if not IS_BACKDESK and MAC_GOOGLE_DB.is_file() and (
+        uri.startswith("chat://gemini-live/")
+        or uri.startswith("activity://google/")
+        or "/msg/" in uri and uri.startswith("mail://")
+    ):
+        con = sqlite3.connect(f"file:{MAC_GOOGLE_DB}?mode=ro", uri=True)
+        row = con.execute(
+            "SELECT uri, source, subsource, title, author, path, event_ts, body, meta_json FROM items WHERE uri = ?",
+            (uri,),
+        ).fetchone()
+        con.close()
+        if row:
+            u, src, sub, title, author, path, ev_ts, body, meta_s = row
+            print(f"# {title}")
+            print(f"URI: {u}")
+            print(f"Source: {src} ({sub})  |  Author: {author or '—'}  |  Date: {fmt_date(ev_ts)}  |  Path: {path or '—'}")
+            try:
+                m = json.loads(meta_s or "{}")
+                extra = [f"{k}={m[k]}" for k in ("to", "labels", "conv_url", "url", "view_url") if m.get(k)]
+                if extra:
+                    print("Meta: " + " | ".join(extra))
+            except Exception:
+                pass
+            print("-" * 72)
+            print((body or "")[:max_c])
+            return 0
+
     out = run_backdesk_py(REMOTE_OPEN_PY, [uri, str(max_c)], timeout=20)
     sys.stdout.write(out)
     return 0
@@ -1473,6 +1648,8 @@ def cmd_stats(args) -> int:
     st = json.loads(run_backdesk_py(REMOTE_STATS_PY, [], timeout=20))
     mac_notes_cnt = 0
     mac_x_cnt = 0
+    mac_ig_cnt = 0
+    mac_google_cnt = 0
     vec_cnt = 0
     vec_mb = 0.0
     if VEC_DB.is_file() and VEC_BIN.is_file():
@@ -1492,9 +1669,25 @@ def cmd_stats(args) -> int:
                 c.close()
             except Exception:
                 pass
+        if MAC_IG_DB.is_file():
+            try:
+                c = sqlite3.connect(f"file:{MAC_IG_DB}?mode=ro", uri=True)
+                mac_ig_cnt = c.execute("SELECT count(*) FROM items").fetchone()[0]
+                c.close()
+            except Exception:
+                pass
+        if MAC_GOOGLE_DB.is_file():
+            try:
+                c = sqlite3.connect(f"file:{MAC_GOOGLE_DB}?mode=ro", uri=True)
+                mac_google_cnt = c.execute("SELECT count(*) FROM items").fetchone()[0]
+                c.close()
+            except Exception:
+                pass
     if args.json:
         st["mac_live_notes"] = mac_notes_cnt
         st["mac_live_x"] = mac_x_cnt
+        st["mac_live_ig"] = mac_ig_cnt
+        st["mac_live_google"] = mac_google_cnt
         st["vec_count"] = vec_cnt
         st["vec_mb"] = vec_mb
         print(json.dumps(st, indent=2))
@@ -1504,7 +1697,7 @@ def cmd_stats(args) -> int:
     print(f"- **Backdesk Live Sessions:** `{st['sessions']:,}` sessions (`{st['session_steps']:,}` FTS steps)")
     print(f"- **Associative Manifold (`768d int8`):** `{vec_cnt:,}` vectors ({vec_mb} MB) · model `{EMBED_MODEL}`")
     if not IS_BACKDESK:
-        print(f"- **Mac Live Adapters:** `{mac_notes_cnt:,}` Apple Notes · `{mac_x_cnt:,}` X Bookmarks (birdclaw) · live iMessage `chat.db`")
+        print(f"- **Mac Live Adapters:** `{mac_notes_cnt:,}` Apple Notes · `{mac_x_cnt:,}` X Bookmarks (birdclaw) · `{mac_ig_cnt:,}` Instagram Bookmarks · `{mac_google_cnt:,}` Google Live (Gmail/Gemini/Activity) · live iMessage `chat.db`")
     print(f"- **Backdesk Load Avg:** `{st['loadavg'][0]:.2f}, {st['loadavg'][1]:.2f}, {st['loadavg'][2]:.2f}`")
     print("\n| Source | Active Items | Shared |")
     print("|---|---:|---:|")
@@ -1534,14 +1727,14 @@ def main() -> None:
         description="Unified Bitter-Lesson symbolic recall across Backdesk (877 GB) + live Mac sources.",
     )
     ap.add_argument("query", nargs="*", help="Natural-language or keyword search query")
-    ap.add_argument("--source", choices=["pdf", "mail", "chat", "note", "x", "file", "imsg", "office", "media"], default=None, help="Restrict to one source")
+    ap.add_argument("--source", choices=["pdf", "mail", "chat", "note", "x", "ig", "file", "imsg", "office", "media", "activity"], default=None, help="Restrict to one source")
     ap.add_argument("--since", default=None, help="Filter event date >= YYYY-MM-DD")
     ap.add_argument("--until", default=None, help="Filter event date <= YYYY-MM-DD")
     ap.add_argument("--exclude-shared", action="store_true", help="Exclude _Shared-Account-Unfiltered ChatGPT items")
     ap.add_argument("--no-semantic", action="store_true", help="Pure symbolic FTS5 only (skip Gemini Embedding 2 manifold)")
     ap.add_argument("-n", "--limit", type=int, default=15, help="Max hits (default: 15)")
     ap.add_argument("--sql", default=None, help="Run read-only SELECT SQL directly on recall.sqlite (+ attached sessions)")
-    ap.add_argument("--open", default=None, help="Open/print content for a provenance URI (pdf://, mail://, chat://, note://, file://, media://, x://, imsg://)")
+    ap.add_argument("--open", default=None, help="Open/print content for a provenance URI (pdf://, mail://, chat://, note://, file://, media://, x://, ig://, imsg://)")
     ap.add_argument("--max-chars", type=int, default=24000, help="Max characters for --open")
     ap.add_argument("--sync-mac", action="store_true", help="Sync live Mac Apple Notes + X Bookmarks to Backdesk recall.sqlite")
     ap.add_argument("--sync-vec", action="store_true", help="Pull compact 768d int8 associative manifold from Backdesk to Mac")

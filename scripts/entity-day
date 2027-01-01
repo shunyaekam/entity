@@ -454,37 +454,97 @@ def collect_git(start_ts: float, end_ts: float) -> list[dict]:
 
 
 def collect_bookmarks(start_ts: float, end_ts: float) -> list[dict]:
+    out = []
     db = Path.home() / ".birdclaw/birdclaw.sqlite"
+    if db.is_file() and os.access(db, os.R_OK):
+        iso_s = datetime.datetime.fromtimestamp(start_ts, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        iso_e = datetime.datetime.fromtimestamp(end_ts, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+            rows = con.execute(
+                """
+                SELECT COALESCE(tc.collected_at, t.created_at) AS ts_iso,
+                       COALESCE(p.handle, 'unknown'),
+                       t.text
+                FROM tweet_collections tc
+                JOIN tweets t ON tc.tweet_id = t.id
+                LEFT JOIN profiles p ON t.author_profile_id = p.id
+                WHERE tc.kind = 'bookmarks'
+                  AND COALESCE(tc.collected_at, t.created_at) >= ?1
+                  AND COALESCE(tc.collected_at, t.created_at) < ?2
+                ORDER BY ts_iso ASC
+                """,
+                (iso_s, iso_e),
+            ).fetchall()
+            con.close()
+            for ts_iso, handle, text in rows:
+                if not ts_iso:
+                    continue
+                dt = datetime.datetime.fromisoformat(ts_iso.replace("Z", "+00:00"))
+                h = handle if handle.startswith("@") else f"@{handle}"
+                snippet = re.sub(r"\s+", " ", html.unescape(text or "")).strip()[:90]
+                out.append({"ts": dt.timestamp(), "src": "x:bookmark", "text": f"{h}: {snippet}"})
+        except Exception:
+            pass
+
+    ig_db = Path.home() / ".entity/instagram-bookmarks.sqlite"
+    if ig_db.is_file() and os.access(ig_db, os.R_OK):
+        try:
+            con = sqlite3.connect(f"file:{ig_db}?mode=ro", uri=True, timeout=1.5)
+            rows = con.execute(
+                """
+                SELECT saved_seen_at, title
+                FROM items
+                WHERE superseded_at IS NULL
+                  AND is_backfill_seed = 0
+                  AND saved_seen_at >= ?1 AND saved_seen_at < ?2
+                ORDER BY saved_seen_at ASC
+                """,
+                (int(start_ts), int(end_ts)),
+            ).fetchall()
+            con.close()
+            for seen_ts, title in rows:
+                snippet = re.sub(r"\s+", " ", title or "").strip()[:95]
+                out.append({"ts": float(seen_ts), "src": "ig:bookmark", "text": snippet})
+        except Exception:
+            pass
+
+    return out
+
+
+def collect_google(start_ts: float, end_ts: float, raw: bool) -> list[dict]:
+    db = Path.home() / ".entity/google-live.sqlite"
     if not db.is_file() or not os.access(db, os.R_OK):
         return []
-    iso_s = datetime.datetime.fromtimestamp(start_ts, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
-    iso_e = datetime.datetime.fromtimestamp(end_ts, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
     out = []
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
         rows = con.execute(
             """
-            SELECT COALESCE(tc.collected_at, t.created_at) AS ts_iso,
-                   COALESCE(p.handle, 'unknown'),
-                   t.text
-            FROM tweet_collections tc
-            JOIN tweets t ON tc.tweet_id = t.id
-            LEFT JOIN profiles p ON t.author_profile_id = p.id
-            WHERE tc.kind = 'bookmarks'
-              AND COALESCE(tc.collected_at, t.created_at) >= ?1
-              AND COALESCE(tc.collected_at, t.created_at) < ?2
-            ORDER BY ts_iso ASC
+            SELECT event_ts, source, subsource, title, author
+            FROM items
+            WHERE superseded_at IS NULL
+              AND event_ts >= ?1 AND event_ts < ?2
+            ORDER BY event_ts ASC
             """,
-            (iso_s, iso_e),
+            (int(start_ts), int(end_ts)),
         ).fetchall()
         con.close()
-        for ts_iso, handle, text in rows:
-            if not ts_iso:
+        for ev_ts, src, sub, title, author in rows:
+            if not raw and sub == "gemini_live:auto":
                 continue
-            dt = datetime.datetime.fromisoformat(ts_iso.replace("Z", "+00:00"))
-            h = handle if handle.startswith("@") else f"@{handle}"
-            snippet = re.sub(r"\s+", " ", html.unescape(text or "")).strip()[:90]
-            out.append({"ts": dt.timestamp(), "src": "x:bookmark", "text": f"{h}: {snippet}"})
+            if not raw and sub in ("google:discover", "google:ads"):
+                continue
+            t = re.sub(r"\s+", " ", (title or "")).strip()[:95]
+            if src == "chat":
+                tag = "gemini" if sub == "gemini_live" else "gemini:auto"
+                out.append({"ts": float(ev_ts), "src": tag, "text": t})
+            elif src == "mail":
+                who = (author or "").split("<")[0].strip()[:28]
+                out.append({"ts": float(ev_ts), "src": "gmail", "text": f"{who}: {t}" if who else t})
+            else:
+                prod = sub.split(":", 1)[1] if ":" in sub else sub
+                out.append({"ts": float(ev_ts), "src": f"g:{prod}", "text": t})
     except Exception:
         pass
     return out
@@ -494,7 +554,7 @@ def main():
     p = argparse.ArgumentParser(prog="entity-day", description="Zero-daemon chronological timeline over live Mac databases.")
     p.add_argument("date", nargs="?", default="today", help="today, yesterday, or YYYY-MM-DD")
     p.add_argument("window", nargs="?", default=None, help="Optional time window HH:MM-HH:MM")
-    p.add_argument("--sources", default="apps,chrome,t3,imsg,notes,cal,git,bookmarks", help="Comma-separated sources")
+    p.add_argument("--sources", default="apps,chrome,t3,imsg,notes,cal,git,bookmarks,google", help="Comma-separated sources")
     p.add_argument("--raw", action="store_true", help="Do not coalesce short app flickers or repeat Chrome visits")
     p.add_argument("--limit", "-n", type=int, default=100, help="Max events to print (default: 100)")
     p.add_argument("--json", action="store_true", help="Output JSON")
@@ -521,6 +581,8 @@ def main():
         events.extend(collect_git(start_ts, end_ts))
     if "bookmarks" in wanted:
         events.extend(collect_bookmarks(start_ts, end_ts))
+    if "google" in wanted:
+        events.extend(collect_google(start_ts, end_ts, args.raw))
 
     events.sort(key=lambda e: e["ts"])
 

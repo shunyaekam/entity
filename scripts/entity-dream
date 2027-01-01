@@ -404,6 +404,7 @@ def _collect_recall_48h(limit: int = 24) -> str:
             WHERE superseded_at IS NULL
               AND event_ts >= ?
               AND source IN ('note', 'chat', 'pdf', 'mail', 'imsg', 'x')
+              AND subsource != 'gemini_live:auto'
             ORDER BY event_ts DESC
             LIMIT 14
         """

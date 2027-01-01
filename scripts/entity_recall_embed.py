@@ -222,7 +222,7 @@ def collect_notes_and_x(existing_uris: set[str], existing_hashes: dict[str, str]
         WHERE superseded_at IS NULL
           AND (
               (source = 'note' AND subsource != 'apple_notes_export')
-              OR source = 'x'
+              OR source IN ('x', 'ig')
           )
         ORDER BY COALESCE(event_ts, valid_from) DESC
         """

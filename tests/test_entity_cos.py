@@ -1,0 +1,558 @@
+import importlib.machinery
+import importlib.util
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+COS_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "entity-cos"
+loader = importlib.machinery.SourceFileLoader("entity_cos", str(COS_SCRIPT))
+spec = importlib.util.spec_from_loader("entity_cos", loader)
+entity_cos = importlib.util.module_from_spec(spec)
+loader.exec_module(entity_cos)
+
+
+class TestEntityCos(unittest.TestCase):
+    def test_clean_for_speech_strips_markdown_and_urls(self):
+        raw = "**TOORUS** finished [PR #23](https://github.com/org/repo/pull/23) with `pytest` green!\n- All 48 tests passed.\n```py\nprint(1)\n```"
+        out = entity_cos.clean_for_speech(raw)
+        self.assertNotIn("**", out)
+        self.assertNotIn("https://", out)
+        self.assertNotIn("```", out)
+        self.assertIn("TOORUS finished PR 23 with pytest green!", out)
+        self.assertIn("All 48 tests passed.", out)
+
+    def test_streaming_sentence_extraction(self):
+        full = "TOORUS just finished its run. All forty eight tests passed. Want me to open a PR"
+        sents, cursor = entity_cos.extract_complete_sentences(full, 0)
+        self.assertEqual(sents, ["TOORUS just finished its run.", "All forty eight tests passed."])
+        self.assertEqual(full[cursor:], "Want me to open a PR")
+
+        full2 = full + " now?"
+        sents2, cursor2 = entity_cos.extract_complete_sentences(full2, cursor)
+        self.assertEqual(sents2, [])
+        self.assertEqual(full2[cursor2:].strip(), "Want me to open a PR now?")
+
+    def test_no_reply_detection(self):
+        self.assertTrue(entity_cos.is_no_reply("NO_REPLY"))
+        self.assertTrue(entity_cos.is_no_reply("  no_reply. "))
+        self.assertFalse(entity_cos.is_no_reply("TOORUS finished its build."))
+
+    def test_echo_filter(self):
+        self.assertTrue(entity_cos.is_likely_echo("Entity online.", "Entity online.", 1.2))
+        self.assertFalse(entity_cos.is_likely_echo("Check what TOORUS is doing.", "Entity online.", 1.2))
+        self.assertFalse(entity_cos.is_likely_echo("Entity online.", "Entity online.", 10.0))
+
+    def test_ambient_filler_filter(self):
+        self.assertTrue(entity_cos.is_ambient_filler("Yeah.", 20.0, False))
+        self.assertTrue(entity_cos.is_ambient_filler("Mm.", 2.0, False))
+        self.assertFalse(entity_cos.is_ambient_filler("Yeah.", 3.0, True))
+        self.assertFalse(entity_cos.is_ambient_filler("Hello?", 20.0, False))
+        self.assertFalse(entity_cos.is_ambient_filler("Stop", 20.0, False))
+
+    def test_wake_word_detection(self):
+        self.assertEqual(entity_cos.detect_wake_word("Hey Entity, what's running?"), (True, "what's running"))
+        self.assertEqual(entity_cos.detect_wake_word("Jarvis"), (True, ""))
+        self.assertEqual(entity_cos.detect_wake_word("We saw it charger."), (False, "We saw it charger."))
+
+    def test_incomplete_clause_detection(self):
+        self.assertTrue(entity_cos.is_incomplete_clause("Um I"))
+        self.assertTrue(entity_cos.is_incomplete_clause("according to command center, so"))
+        self.assertTrue(entity_cos.is_incomplete_clause("Also tell it"))
+        self.assertTrue(entity_cos.is_incomplete_clause("Listen to me."))
+        self.assertFalse(entity_cos.is_incomplete_clause("What is running right now?"))
+        self.assertFalse(entity_cos.is_incomplete_clause("Tell Command Center to fix barge-in."))
+
+    def test_board_filters_subagents_and_detects_transitions(self):
+        with tempfile.TemporaryDirectory() as td:
+            t3_db = Path(td) / "statev2.sqlite"
+            board_db = Path(td) / "board.sqlite"
+            con = sqlite3.connect(t3_db)
+            con.executescript(
+                """
+                CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT);
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT,
+                    updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_runs (
+                    run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT,
+                    requested_at TEXT, completed_at TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_runtime_requests (
+                    runtime_request_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_messages (
+                    message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT,
+                    streaming INTEGER, created_at TEXT, updated_at TEXT, payload_json TEXT
+                );
+                INSERT INTO projection_projects VALUES ('p1', 'Physics-Workbench');
+                INSERT INTO orchestration_v2_projection_threads VALUES
+                    ('t1', 'p1', 'TOORUS Main', '2026-12-29T10:00:00Z', NULL, NULL, '{}'),
+                    ('thread:subagent:abc', 'p1', 'Noisy Subagent', '2026-12-29T10:01:00Z', NULL, NULL, '{}'),
+                    ('t2', 'p1', 'Old Settled', '2026-12-29T09:00:00Z', NULL, NULL, '{"settledAt":"2026-12-29T09:05:00Z"}');
+                INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't1', 1, 'running', '2026-12-29T10:00:00Z', NULL);
+                """
+            )
+            con.commit()
+            con.close()
+
+            board = entity_cos.T3Board(t3_db=t3_db, board_db=board_db)
+            snap = board.snapshot()
+            self.assertEqual(len(snap), 1)
+            self.assertEqual(snap[0]["thread_id"], "t1")
+            self.assertEqual(snap[0]["status"], "running")
+
+            # Seed silently -> 0 deltas
+            self.assertEqual(board.diff_and_update(seed_only=True), [])
+
+            # Transition running -> completed
+            con = sqlite3.connect(t3_db)
+            con.execute("UPDATE orchestration_v2_projection_runs SET status='completed' WHERE run_id='r1'")
+            con.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES ('m1','t1','r1','assistant',0,'2026-12-29T10:02:00Z','2026-12-29T10:02:00Z',?)",
+                (json.dumps({"text": "All **tests** passed on IBM Heron."}),),
+            )
+            con.commit()
+            con.close()
+
+            deltas = board.diff_and_update(seed_only=False)
+            self.assertEqual(len(deltas), 1)
+            self.assertEqual(deltas[0]["kind"], "run_completed")
+            self.assertIn("All tests passed on IBM Heron.", deltas[0]["snippet"])
+
+            # Repeated poll -> deduped (0 deltas)
+            self.assertEqual(board.diff_and_update(seed_only=False), [])
+
+    def test_proactive_gate_wide_open_and_calibration(self):
+        import datetime
+
+        with tempfile.TemporaryDirectory() as td:
+            gate_path = Path(td) / "proactive_gate.json"
+            gate = entity_cos.ProactiveGate(path=gate_path)
+            self.assertTrue(gate_path.exists())
+
+            ev_low = {"source": "mail", "kind": "mail_unread", "priority": 0.45}
+            ev_high = {"source": "calendar", "kind": "calendar_imminent", "priority": 0.92}
+
+            # Wide-open initial state allows 0.45
+            ok, reason = gate.should_barge_in(ev_low, now_mono=100.0, last_barge_mono=0.0)
+            self.assertTrue(ok, reason)
+
+            # Cooldown blocks normal priority, allows urgent >= 0.85
+            ok_cd, reason_cd = gate.should_barge_in(ev_low, now_mono=105.0, last_barge_mono=100.0)
+            self.assertFalse(ok_cd)
+            self.assertEqual(reason_cd, "cooldown")
+            ok_urg, _ = gate.should_barge_in(ev_high, now_mono=105.0, last_barge_mono=100.0)
+            self.assertTrue(ok_urg)
+
+            # Dismissing mail 3 times raises threshold above 0.45 (0.20 -> 0.32 -> 0.44 -> 0.56)
+            for _ in range(3):
+                gate.record_feedback("mail", "dismiss", reason="too noisy")
+            ok_after, reason_after = gate.should_barge_in(ev_low, now_mono=200.0, last_barge_mono=100.0)
+            self.assertFalse(ok_after)
+            self.assertTrue(reason_after.startswith("below_threshold"))
+
+            # Reload from disk preserves calibrated threshold & history
+            gate2 = entity_cos.ProactiveGate(path=gate_path)
+            self.assertEqual(gate2.snapshot()["sources"]["mail"]["dismissed"], 3)
+            self.assertAlmostEqual(gate2.snapshot()["sources"]["mail"]["threshold"], 0.56)
+
+            # Quiet hours block normal priority, allow critical >= 0.90
+            gate2.record_feedback("mail", "welcome", quiet_hours={"start": 23, "end": 7})
+            late = datetime.datetime(2026, 12, 30, 2, 0)
+            ok_q, reason_q = gate2.should_barge_in(ev_low, now_dt=late, now_mono=300.0, last_barge_mono=100.0)
+            self.assertFalse(ok_q)
+            self.assertEqual(reason_q, "quiet_hours")
+            ok_qc, _ = gate2.should_barge_in(ev_high, now_dt=late, now_mono=300.0, last_barge_mono=100.0)
+            self.assertTrue(ok_qc)
+
+            # Mute / enable source
+            gate2.record_feedback("imsg", "mute_source")
+            ok_m, reason_m = gate2.should_barge_in({"source": "imsg", "priority": 0.99}, now_mono=400.0)
+            self.assertFalse(ok_m)
+            self.assertEqual(reason_m, "source_disabled:imsg")
+
+    def test_detect_proactive_feedback_phrases(self):
+        self.assertEqual(entity_cos.detect_proactive_feedback("Mute mail", None, 999.0), ("mail", "mute_source"))
+        self.assertEqual(entity_cos.detect_proactive_feedback("enable imessage", None, 999.0), ("imsg", "enable_source"))
+        self.assertEqual(entity_cos.detect_proactive_feedback("Not now", "calendar", 10.0), ("calendar", "dismiss"))
+        self.assertEqual(entity_cos.detect_proactive_feedback("Good catch!", "health", 15.0), ("health", "welcome"))
+        self.assertIsNone(entity_cos.detect_proactive_feedback("Not now", "calendar", 120.0))
+
+    def test_app_stream_watcher_deterministic_parsers(self):
+        import datetime
+
+        with tempfile.TemporaryDirectory() as td:
+            t3_db = Path(td) / "statev2.sqlite"
+            board_db = Path(td) / "board.sqlite"
+            hlog = Path(td) / "health-log.log"
+            dplan = Path(td) / "daily-plan.md"
+            hlog.write_text("2026-12-29 08:00|T-inj-left||fact|Initial line\n", encoding="utf-8")
+            dplan.write_text("# Daily plan\n- 08:30 Take T4 50 ug with water\n- 20:00 Evening ankle check\n", encoding="utf-8")
+
+            board = entity_cos.T3Board(t3_db=t3_db, board_db=board_db)
+            watcher = entity_cos.AppStreamWatcher(board=board, health_log_path=hlog, daily_plan_path=dplan)
+
+            # 1. Calendar parser
+            now_dt = datetime.datetime(2026, 12, 30, 10, 0)
+            cal_out = "- Standup\n    10:10 - 10:30\n- Later Call\n    14:00 - 14:30\n"
+            evs = watcher.parse_icalbuddy_imminent(cal_out, now_dt)
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["source"], "calendar")
+            self.assertEqual(evs[0]["title"], "Standup")
+            self.assertEqual(watcher.parse_icalbuddy_imminent(cal_out, now_dt), [])
+
+            # 2. Gmail parser (seed then new urgent thread)
+            seed_payload = {"threads": [{"id": "th_old", "messages": [{"subject": "Old", "sender": "a@b.com", "snippet": "hi"}]}]}
+            self.assertEqual(watcher.parse_gmail_threads(seed_payload, seed_only=True), [])
+            new_payload = {
+                "threads": [
+                    {"id": "th_old", "messages": [{"subject": "Old", "sender": "a@b.com", "snippet": "hi"}]},
+                    {"id": "th_new", "messages": [{"subject": "Urgent: Offer Letter", "sender": "hr@co.com", "snippet": "Please sign", "labelIds": ["IMPORTANT"]}]},
+                ]
+            }
+            mail_evs = watcher.parse_gmail_threads(new_payload, seed_only=False)
+            self.assertEqual(len(mail_evs), 1)
+            self.assertEqual(mail_evs[0]["kind"], "mail_urgent")
+            self.assertGreaterEqual(mail_evs[0]["priority"], 0.70)
+
+            # 3. iMessage parser (seed then new DM)
+            self.assertEqual(
+                watcher.parse_imsg_chats([{"id": 1, "display_name": "Mom", "last_message_at": "2026-12-30T09:00:00Z", "unread_count": 0, "is_group": False}], seed_only=True),
+                [],
+            )
+            imsg_evs = watcher.parse_imsg_chats(
+                [{"id": 1, "display_name": "Mom", "last_message_at": "2026-12-30T10:01:00Z", "unread_count": 1, "is_group": False}],
+                seed_only=False,
+            )
+            self.assertEqual(len(imsg_evs), 1)
+            self.assertEqual(imsg_evs[0]["kind"], "imsg_dm")
+            self.assertEqual(imsg_evs[0]["priority"], 0.75)
+
+            # 4. Health log + daily plan milestones
+            self.assertEqual(watcher._poll_health(seed_only=True), [])
+            with open(hlog, "a", encoding="utf-8") as f:
+                f.write("2026-12-30 08:28|T-inj-left||fact|Navicular test GREEN 0/10\n")
+            h_evs = watcher._poll_health(seed_only=False, now_dt=datetime.datetime(2026, 12, 30, 8, 28))
+            kinds = {e["kind"] for e in h_evs}
+            self.assertIn("health_log_update", kinds)
+            self.assertIn("health_milestone", kinds)
+
+    def test_signal_bus_publish_dedupe_consume_and_jsonl(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "board.sqlite"
+            jsonl_path = Path(td) / "signals.jsonl"
+            bus = entity_cos.SignalBus(db_path=db_path, jsonl_path=jsonl_path)
+
+            s1 = bus.publish({"source": "deals", "kind": "price_drop", "title": "EPYC 9354P $890", "summary": "Down 18% on eBay", "priority": 0.72, "dedupe_key": "deal:epyc9354p:890"})
+            self.assertIsNotNone(s1)
+            self.assertEqual(s1["source"], "deals")
+            # Duplicate dedupe_key is rejected
+            self.assertIsNone(bus.publish({"source": "deals", "kind": "price_drop", "title": "EPYC 9354P $890", "dedupe_key": "deal:epyc9354p:890"}))
+
+            s2 = bus.publish({"source": "google_sync", "kind": "sync_done", "title": "Drive synced", "priority": 0.35})
+            self.assertIsNotNone(s2)
+
+            # JSONL mirror has 2 lines
+            lines = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2)
+
+            # consume_pending returns both once, then empty
+            pending = bus.consume_pending(limit=10)
+            self.assertEqual(len(pending), 2)
+            self.assertEqual(pending[0]["source"], "deals")
+            self.assertEqual(bus.consume_pending(limit=10), [])
+
+            # recent() still sees both for cross-silo synthesis
+            recent = bus.recent(since_s=3600.0, limit=10)
+            self.assertEqual(len(recent), 2)
+
+    def test_cross_silo_synthesis_context_builder(self):
+        class _FakeProc:
+            def __init__(self, stdout: str):
+                self.returncode = 0
+                self.stdout = stdout
+
+        def fake_run(cmd, **_kwargs):
+            if cmd[0] == "entity-day":
+                return _FakeProc("09:00 Chrome: EPYC server motherboard\n09:30 T3: entity-cos work")
+            if cmd[0] == "entity-recall":
+                return _FakeProc("Note: Backdesk DDR5 ECC RAM budget is $900")
+            return _FakeProc("")
+
+        with tempfile.TemporaryDirectory() as td:
+            model_md = Path(td) / "MODEL.md"
+            model_md.write_text("# Living Model\nUpgrading backdesk EPYC + RAM.", encoding="utf-8")
+            sigs = [
+                {"source": "deals", "kind": "price_drop", "title": "EPYC 9354P $890", "summary": "Matches backdesk build"},
+                {"source": "t3", "kind": "run_completed", "title": "Entity CoS", "summary": "SignalBus tests green"},
+            ]
+            kw = entity_cos.extract_synthesis_keywords(sigs)
+            self.assertIn("epyc", kw)
+            ctx = entity_cos.build_cross_silo_synthesis_context(sigs, model_md_path=model_md, run_cmd=fake_run)
+            self.assertIn("RECENT UNIFIED SIGNALS:", ctx)
+            self.assertIn("LIVING MODEL (EXCERPT):", ctx)
+            self.assertIn("TODAY TIMELINE (entity-day):", ctx)
+            self.assertIn("ASSOCIATIVE RECALL", ctx)
+            self.assertIn("DDR5 ECC RAM", ctx)
+
+    def test_phone_call_active_state_and_turn_dedup(self):
+        import threading
+        d = entity_cos.EntityCosDaemon.__new__(entity_cos.EntityCosDaemon)
+        d._phone_calls_lock = threading.Lock()
+        d._active_phone_calls = {}
+        d._seen_phone_turns = {}
+        hushed = []
+        d.hush = lambda: hushed.append(True)
+
+        self.assertFalse(d.is_phone_call_active)
+        self.assertTrue(d.set_phone_call_active(True, call_id="call-123", ttl_s=60.0))
+        self.assertTrue(d.is_phone_call_active)
+        self.assertEqual(len(hushed), 1)
+
+        # Heartbeat refresh does not re-hush
+        self.assertTrue(d.set_phone_call_active(True, call_id="call-123", ttl_s=60.0))
+        self.assertEqual(len(hushed), 1)
+
+        # Ending call restores room mic
+        self.assertFalse(d.set_phone_call_active(False, call_id="call-123"))
+        self.assertFalse(d.is_phone_call_active)
+
+        # Turn deduplication
+        self.assertTrue(d.claim_phone_turn("turn-abc"))
+        self.assertFalse(d.claim_phone_turn("turn-abc"))
+        self.assertTrue(d.claim_phone_turn("turn-def"))
+
+    def test_sip_bridge_no_retry_on_timeout(self):
+        import importlib.machinery
+        import importlib.util
+        import urllib.error
+        from unittest import mock
+
+        sip_path = Path(__file__).resolve().parents[1] / "scripts" / "entity-sip-bridge"
+        loader = importlib.machinery.SourceFileLoader("entity_sip_bridge", str(sip_path))
+        spec = importlib.util.spec_from_loader("entity_sip_bridge", loader)
+        sip = importlib.util.module_from_spec(spec)
+        loader.exec_module(sip)
+
+        pcm = b"\x00\x00" * 1600
+        calls = []
+
+        def fake_urlopen_timeout(req, timeout=None):
+            calls.append((req.full_url, req.get_header("X-entity-turn-id"), timeout))
+            raise TimeoutError("timed out")
+
+        with mock.patch.object(sip, "BOOK_ENDPOINTS", ["http://10.77.0.2:7879", "http://100.73.184.31:7879"]):
+            with mock.patch.object(sip.urllib.request, "urlopen", side_effect=fake_urlopen_timeout):
+                res = sip.call_book_phone_turn(pcm, call_id="c1", turn_id="t1")
+        # Must NOT retry second endpoint on timeout, and must return ("", b"") instead of None (so no CPU fallback)
+        self.assertEqual(res, ("", b""))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "http://10.77.0.2:7879/api/phone-turn")
+        self.assertGreaterEqual(calls[0][2], 60.0)
+
+        # ConnectionRefusedError SHOULD fail over to the second endpoint
+        calls2 = []
+
+        class _FakeResp:
+            headers = {"X-Entity-Reply": "ok"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b"RIFF" + b"\x00" * 44
+
+        def fake_urlopen_failover(req, timeout=None):
+            calls2.append(req.full_url)
+            if len(calls2) == 1:
+                raise urllib.error.URLError(ConnectionRefusedError("refused"))
+            return _FakeResp()
+
+        with mock.patch.object(sip, "BOOK_ENDPOINTS", ["http://10.77.0.2:7879", "http://100.73.184.31:7879"]):
+            with mock.patch.object(sip.urllib.request, "urlopen", side_effect=fake_urlopen_failover):
+                res2 = sip.call_book_phone_turn(pcm, call_id="c1", turn_id="t2")
+        self.assertEqual(len(calls2), 2)
+        self.assertEqual(res2[0], "ok")
+
+    def test_incomplete_clause_detects_mid_thought_pauses(self):
+        # Mid-sentence thinking pauses that previously cut off prematurely
+        for frag in [
+            "Well, I think",
+            "Well, I think.",
+            "And",
+            "And.",
+            "I want to",
+            "We should",
+            "Um, so",
+            "Actually, wait.",
+            "The thing is",
+            "because I think",
+        ]:
+            self.assertTrue(entity_cos.is_incomplete_clause(frag), f"expected incomplete: {frag!r}")
+
+        # Complete turns must NOT be held
+        for done in [
+            "What's up?",
+            "Pull up the map.",
+            "Yes, do that.",
+            "Be careful of that.",
+            "Send it to the Carbon thread.",
+        ]:
+            self.assertFalse(entity_cos.is_incomplete_clause(done), f"expected complete: {done!r}")
+
+    def test_worker_loop_coalesces_well_i_think_pause(self):
+        import threading
+        import time
+
+        daemon = entity_cos.EntityCosDaemon.__new__(entity_cos.EntityCosDaemon)
+        daemon.stop_event = threading.Event()
+        daemon.turn_queue = entity_cos.queue.Queue()
+        daemon.last_proactive_event = None
+        daemon.last_proactive_mono = 0.0
+        daemon.last_model_mtime = float("inf")
+        daemon.pending_proactive_lock = threading.Lock()
+        daemon.pending_proactive = []
+        dispatched = []
+        daemon._board_delta_block = lambda: ""
+        daemon._fresh_memory_block = lambda: ""
+        daemon._run_cos_turn = lambda prompt, is_proactive=False, user_utterance="": dispatched.append(user_utterance)
+
+        t = threading.Thread(target=daemon._worker_loop, daemon=True)
+        t.start()
+        try:
+            daemon.turn_queue.put({"kind": "user", "text": "Well, I think", "barge_in": True, "heard": ""})
+            time.sleep(0.4)
+            daemon.turn_queue.put({"kind": "user", "text": "Be careful of that.", "barge_in": False, "heard": ""})
+            deadline = time.monotonic() + 3.0
+            while not dispatched and time.monotonic() < deadline:
+                time.sleep(0.05)
+        finally:
+            daemon.stop_event.set()
+            t.join(timeout=2.0)
+
+        self.assertEqual(len(dispatched), 1)
+        self.assertIn("Well, I think Be careful of that.", dispatched[0])
+
+    def test_read_voiceprint_summary_v1_and_v2_multi_centroid(self):
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "vp_v1.json"
+            p1.write_text(json.dumps({
+                "version": 1,
+                "model": "campplus-192",
+                "owner": "aryan",
+                "threshold": 0.52,
+                "centroid": [0.1] * 192,
+                "clips": [{"id": "1", "label": "memo.m4a-1", "embedding": [0.1] * 192}],
+            }), encoding="utf-8")
+            s1 = entity_cos.read_voiceprint_summary(p1)
+            self.assertTrue(s1["enrolled"])
+            self.assertEqual(s1["clips"], 1)
+            self.assertEqual(s1["centroids"], 1)
+            self.assertEqual(s1["domains"], [])
+
+            p2 = Path(td) / "vp_v2.json"
+            p2.write_text(json.dumps({
+                "version": 2,
+                "model": "campplus-192",
+                "owner": "aryan",
+                "threshold": 0.52,
+                "centroid": [0.1] * 192,
+                "centroids": [[0.1] * 192, [0.2] * 192, [0.3] * 192],
+                "centroidDomains": ["phone", "room-mic", "voice-memo"],
+                "clips": [{"id": "1"}, {"id": "2"}, {"id": "3"}],
+            }), encoding="utf-8")
+            s2 = entity_cos.read_voiceprint_summary(p2)
+            self.assertTrue(s2["enrolled"])
+            self.assertEqual(s2["clips"], 3)
+            self.assertEqual(s2["centroids"], 3)
+            self.assertEqual(s2["domains"], ["phone", "room-mic", "voice-memo"])
+
+    def test_cmd_enroll_passes_room_mic_domain_and_aec3(self):
+        from unittest import mock
+        recorded_cmds = []
+
+        class _Res:
+            returncode = 0
+
+        def fake_run(cmd, *a, **kw):
+            recorded_cmds.append(cmd)
+            return _Res()
+
+        args = entity_cos.argparse.Namespace(
+            seconds=25.0,
+            domain=None,
+            aec_mode="aec3",
+            no_sys_aec=False,
+            wav=None,
+            verify=None,
+            replace=False,
+            replace_domain=True,
+            threshold=None,
+            voiceprint="/tmp/vp.json",
+            port=7879,
+        )
+        with mock.patch.object(entity_cos, "find_face_bin", return_value="/usr/local/bin/entity-face"), \
+             mock.patch.object(entity_cos.subprocess, "run", side_effect=fake_run):
+            rc = entity_cos.cmd_enroll(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(recorded_cmds), 1)
+        cmd = recorded_cmds[0]
+        self.assertIn("--aec-mode", cmd)
+        self.assertIn("aec3", cmd)
+        self.assertIn("--replace-domain", cmd)
+        self.assertIn("--enroll-domain", cmd)
+        self.assertIn("room-mic", cmd)
+        self.assertIn("--enroll-mic", cmd)
+        self.assertIn("25.0", cmd)
+
+    def test_bitter_lesson_turn_log_and_living_context(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tl = entity_cos.CosTurnLog(
+                db_path=tmp / "turns.sqlite",
+                jsonl_path=tmp / "turns.jsonl",
+                memory_md_path=tmp / "memory.md",
+            )
+            # NO_REPLY must be ignored
+            self.assertIsNone(tl.record_turn("background noise", "NO_REPLY", channel="room"))
+
+            long_u = "Can we pass raw recent conversation turns across Chief-of-Staff thread rotations without chopping any words or deadlines?"
+            long_e = "Done. Every turn is stored verbatim in SQLite with FTS5 and handed off cleanly across rotations."
+            t1 = tl.record_turn(long_u, long_e, thread_id="t-1", channel="room")
+            t2 = tl.record_turn("Check the phone call audio path too.", "Phone and text channels are both wired into the same immutable log.", thread_id="t-1", channel="phone")
+            self.assertEqual(t1, 1)
+            self.assertEqual(t2, 2)
+
+            # Verify JSONL mirror & derived memory.md contain full verbatim text (no [:120] chop)
+            jsonl_lines = (tmp / "turns.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(jsonl_lines), 2)
+            self.assertEqual(json.loads(jsonl_lines[0])["user"], long_u)
+            self.assertIn(long_u, (tmp / "memory.md").read_text(encoding="utf-8"))
+
+            # Verify FTS5 search & read-only SQL
+            hits = tl.search_fts("rotations")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["id"], 1)
+            sql_rows = tl.query_sql("SELECT channel, COUNT(*) AS n FROM cos_turns GROUP BY channel ORDER BY channel")
+            self.assertEqual(sql_rows, [{"channel": "phone", "n": 1}, {"channel": "room", "n": 1}])
+
+            # Verify load_living_context injects WHOLE MODEL.md (>1200 chars) + verbatim turns
+            model_file = tmp / "MODEL.md"
+            model_file.write_text(("A" * 1300) + "\n## 2. Hard Deadlines\n- 2027-01-05 Ship Entity CoS\n", encoding="utf-8")
+            with mock.patch.object(entity_cos, "MODEL_MD_PATH", model_file):
+                ctx = entity_cos.load_living_context(turn_log=tl)
+            self.assertIn("2027-01-05 Ship Entity CoS", ctx)
+            self.assertIn("RECENT VERBATIM CONVERSATION", ctx)
+            self.assertIn(long_u, ctx)
+            self.assertIn("Phone and text channels are both wired", ctx)
+
+
+if __name__ == "__main__":
+    unittest.main()

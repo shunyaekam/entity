@@ -1,0 +1,17 @@
+[Unit]
+Description=Blocked experimental Zoom web playback (do not use for production)
+ConditionPathExists=/etc/zoom-meditation/enable-blocked-web-test
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=meditation
+Group=meditation
+WorkingDirectory=/opt/zoom-meditation
+Environment=HOME=/opt/zoom-meditation
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/zoom-meditation/browsers
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1280x720x24" /opt/zoom-meditation/.venv/bin/python /opt/zoom-meditation/meditation.py --config /etc/zoom-meditation/config.json
+TimeoutStartSec=2h
+NoNewPrivileges=true
+PrivateTmp=true

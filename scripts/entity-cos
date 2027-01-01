@@ -1,0 +1,3554 @@
+#!/usr/bin/env python3
+"""
+entity-cos — Quiet Chief-of-Staff & Deterministic T3 Board Daemon for Entity.
+
+Closes the CEO -> Chief of Staff -> Department Agents loop locally on `book`:
+  1. Deterministic T3 Board (0 tokens at rest): reads T3's local statev2.sqlite (read-only)
+     every 2s, filters out subagent/archived/settled noise, tracks active top-level threads
+     & pending approvals in ~/.entity/cos/board.sqlite + journal.jsonl.
+  2. Proactive Delta Watcher: wakes the Chief of Staff ONLY on real transitions
+     (running -> completed/failed, or new pending user_input/approval request) with
+     deterministic dedupe and hard NO_REPLY suppression.
+  3. Native Room-Speaker Voice Face: supervises `entity-face` (CoreAudio VoiceProcessingIO
+     hardware AEC + Silero VAD + Smart Turn v3.2 + Parakeet TDT v3 ANE + Gradium Phonon-31M
+     80ms streaming TTS + state-aware AppleTalker), streaming Chief-of-Staff replies
+     sentence-by-sentence directly from T3's live message projection ($0 API cost).
+  4. Lightweight HTTP Control & Status API (127.0.0.1:7879): board state, mute/unmute,
+     hush, direct room announcements, and live mobile/desktop call console.
+
+Usage:
+  entity-cos run [--voice en_us_Easton] [--tts phonon|kokoro] [--no-mic] [--no-proactive] [--port 7879]
+  entity-cos board [--json]
+  entity-cos say "text to speak on room speaker"
+  entity-cos setup-thread [--provider antigravity] [--model gemini-4-neon] [--thought medium]
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import http.server
+import json
+import os
+import queue
+import re
+import signal
+import socket
+import socketserver
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+ENTITY_DIR = HOME / ".entity"
+COS_DIR = ENTITY_DIR / "cos"
+SECRETS_DIR = ENTITY_DIR / "secrets"
+COS_TOKEN_PATH = SECRETS_DIR / "cos_token"
+CONFIG_PATH = COS_DIR / "config.json"
+VOICEPRINT_PATH = COS_DIR / "voiceprint.json"
+BOARD_DB_PATH = COS_DIR / "board.sqlite"
+TURNS_DB_PATH = COS_DIR / "turns.sqlite"
+TURNS_JSONL_PATH = COS_DIR / "turns.jsonl"
+JOURNAL_PATH = COS_DIR / "journal.jsonl"
+SIGNALS_JSONL_PATH = COS_DIR / "signals.jsonl"
+MEMORY_PATH = COS_DIR / "memory.md"
+MODEL_MAX_CHARS = 12000
+RECENT_TURNS_HANDOFF_LIMIT = 12
+RECENT_TURNS_HANDOFF_MAX_CHARS = 8000
+PROACTIVE_GATE_PATH = COS_DIR / "proactive_gate.json"
+T3_DB_PATH = HOME / ".t3/userdata/statev2.sqlite"
+MODEL_MD_PATH = HOME / "Cloud/Documents/_state/MODEL.md"
+STATE_MD_PATH = HOME / "Cloud/Documents/_state/STATE.md"
+HEALTH_LOG_PATH = HOME / "Documents/05_Personal/Health/data/ledger/health-log.log"
+DAILY_PLAN_PATH = HOME / "Documents/05_Personal/Health/plan/daily-plan.md"
+ENTITY_REPO = HOME / "Documents/entity"
+
+DEFAULT_FACE_BIN = HOME / ".cache/entity-face-swift/build/release/entity-face"
+DEFAULT_T3_BIN = HOME / ".t3/runtime/versions/0.1.16/t3"
+DEFAULT_PORT = 7879
+MAX_THREAD_TURNS = 80
+IDLE_ROTATE_SECONDS = 3600.0  # Rotate only after 60 min idle so active working sessions keep continuity
+IDLE_ROTATE_MIN_TURNS = 20
+SYNTHESIS_INTERVAL_S = 1800.0  # 30-minute slow cross-silo synthesis heartbeat (0 tokens if <2 active sources)
+
+HARDWARE_GROUND_TRUTH = """FLEET GROUND TRUTH (NEVER CONTRADICT):
+- Voice: 100% local on `book` (M4 Pro) + T3 subscriptions ($0 external API). Never suggest paid voice APIs.
+- Audio (`entity-face`): Mac mic + CoreAudio system tap -> WebRTC AEC3 -> Silero VAD -> Smart Turn v3.2 -> Phonon-2.5 STT + CAM++ speaker verify -> `entity-cos` -> T3 (`gemini-4-neon-medium`) -> Phonon-31M TTS -> AUX speaker (~128 ms barge-in).
+- `backdesk` (Linux): vault/recall/dream, Immich, Nextcloud, linked T3, Asterisk + `entity-sip-bridge` (iPhone CallKit over Tailscale `100.80.164.85`, dial `100`)."""
+
+COS_SYSTEM_BOOTSTRAP = """You are Entity, Aryan's Chief of Staff over his room speaker and phone, above all T3 threads on book and backdesk.
+
+SPOKEN RULES (CRISP, NATURAL CHIEF-OF-STAFF VOICE):
+- BLUF first: lead with the answer, status, or recommendation right away.
+- 1–3 natural spoken sentences: concise for routine checks, fuller when explaining, connecting dots, or proposing next steps. Warm, direct, active voice—never robotic, clipped, or padded with filler ("Sure", "Here's an update").
+- Plain speech only: NO markdown, bullets, tables, code, backticks, URLs, or file paths. Round numbers.
+- Answer directly from hot context (Living Model, recent verbatim conversation, T3 board) without unnecessary tool calls.
+- For deep thread/note/email/past-voice details, call `t3_thread_read`, `entity-recall`, `entity-day`, or `entity-cos history --search "..."`, then summarize naturally in speech.
+- For thread commands, run `t3_thread_send` / `t3_thread_launch` / `t3_thread_interrupt` / `t3_thread_organize` and confirm in one short sentence.
+- HARD GATE: Never send external messages/emails, spend money, publish, or delete original files without explicit spoken confirmation.
+- `[PROACTIVE_EVENT]` / `[AMBIENT_HEARTBEAT]`: reply `NO_REPLY` unless worth interrupting; else 1 crisp sentence.
+- `[VOICE]`: answer concisely; reply `NO_REPLY` only for side conversations not addressed to you.
+- `[INTERRUPTED; Aryan heard: ...]`: continue from what he heard without repeating.
+
+Reply with: Ready."""
+
+# --------------------------------------------------------------------------- text cleaning for speech
+
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_URL_RE = re.compile(r"https?://\S+")
+_MD_HEADING_RE = re.compile(r"^\s*#+\s*", re.MULTILINE)
+_PR_NUM_RE = re.compile(r"#(\d+)")
+_MD_STYLE_RE = re.compile(r"[*_~>]+")
+_BULLET_RE = re.compile(r"^\s*[-•*]\s+", re.MULTILINE)
+_MULTI_WS_RE = re.compile(r"\s+")
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[A-Z0-9\"'“‘(])")
+
+
+def clean_for_speech(text: str) -> str:
+    """Convert model text into clean, natural spoken prose (no markdown, code, or raw URLs)."""
+    if not text:
+        return ""
+    s = _CODE_BLOCK_RE.sub(" ", text)
+    s = _MD_LINK_RE.sub(r"\1", s)
+    s = _URL_RE.sub("", s)
+    s = _INLINE_CODE_RE.sub(r"\1", s)
+    s = _MD_HEADING_RE.sub("", s)
+    s = _PR_NUM_RE.sub(r"\1", s)
+    s = _BULLET_RE.sub("", s)
+    s = _MD_STYLE_RE.sub("", s)
+    s = s.replace("|", ", ").replace("—", ", ").replace("–", ", ")
+    s = _MULTI_WS_RE.sub(" ", s).strip()
+    return s
+
+
+def extract_complete_sentences(text: str, already_emitted: int) -> tuple[list[str], int]:
+    """Extract newly completed sentences from streaming text while leaving trailing partial sentence buffered."""
+    cleaned = clean_for_speech(text)
+    if len(cleaned) <= already_emitted:
+        return [], already_emitted
+    tail = cleaned[already_emitted:]
+    # Find last sentence-ending boundary followed by whitespace
+    parts = _SENT_SPLIT_RE.split(tail)
+    if len(parts) <= 1:
+        # Also flush if a single clause gets very long (>140 chars) at a comma/semicolon
+        if len(tail) > 140:
+            m = re.search(r"[,;:]\s+", tail[60:140])
+            if m:
+                cut = 60 + m.end()
+                chunk = tail[:cut].strip()
+                if chunk:
+                    return [chunk], already_emitted + cut
+        return [], already_emitted
+    complete = [p.strip() for p in parts[:-1] if p.strip()]
+    # Advance cursor to start of the incomplete trailing fragment
+    rem = parts[-1]
+    new_pos = len(cleaned) - len(rem)
+    return complete, new_pos
+
+
+def is_no_reply(text: str) -> bool:
+    t = re.sub(r"[^A-Za-z0-9_]", "", (text or "").strip()).upper()
+    return t in {"NO_REPLY", "NOREPLY", "SILENT", "NONE"}
+
+
+_AMBIENT_FILLERS = {
+    "mm", "mhm", "uh", "um", "hm", "hmm", "ah", "oh", "eh",
+    "yeah", "yep", "nah", "okay", "ok", "actually", "right",
+}
+
+
+_WAKE_RE = re.compile(
+    r"\b(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:entity|entities|entitie|edity|eddie|antity|entidy|jarvis|chief\s+of\s+staff|hey\s+chief)\b",
+    re.IGNORECASE,
+)
+
+_SLEEP_PHRASES = {
+    "go to sleep",
+    "stand by",
+    "standby",
+    "sleep",
+    "thats all",
+    "that is all",
+    "dismissed",
+    "mute",
+    "mute yourself",
+}
+
+
+def detect_wake_word(heard: str) -> tuple[bool, str]:
+    """Return (matched, stripped_utterance) when Aryan addresses Entity / Jarvis by name."""
+    if not heard:
+        return False, ""
+    m = _WAKE_RE.search(heard)
+    if not m:
+        return False, heard.strip()
+    # Strip leading wake phrase while preserving the actual command if present
+    rem = (heard[: m.start()] + " " + heard[m.end() :]).strip(" ,.!?-–—")
+    rem = _MULTI_WS_RE.sub(" ", rem).strip()
+    return True, rem
+
+
+_DANGLING_END_WORDS = {
+    "um", "uh", "so", "and", "but", "or", "like", "because", "that",
+    "to", "for", "with", "about", "if", "when", "whether", "also",
+    "actually", "wait", "listen", "the", "a", "an", "my", "your", "our",
+    "i", "we", "you", "it", "well", "basically", "honestly", "maybe",
+    "probably", "just", "then", "now", "think", "want", "need", "should",
+    "could", "would", "might",
+}
+
+_DANGLING_END_PHRASES = (
+    "tell it",
+    "tell him",
+    "tell her",
+    "tell command center",
+    "also tell",
+    "listen to me",
+    "hold on",
+    "one second",
+    "wait a second",
+    "i mean",
+    "you know",
+    "i think",
+    "well i think",
+    "i want",
+    "i want to",
+    "i need",
+    "i need to",
+    "we should",
+    "we need",
+    "you should",
+    "the thing is",
+    "for example",
+    "what if",
+    "going to",
+    "trying to",
+    "have to",
+    "kind of",
+    "sort of",
+)
+
+
+def is_incomplete_clause(heard: str) -> bool:
+    """Detect dangling mid-thought pauses ('Well, I think', 'Um I', '...so', 'And.') so we hold & merge."""
+    if not heard:
+        return False
+    raw = heard.strip()
+    if raw.endswith("?"):
+        return False
+    words = re.findall(r"[a-z0-9']+", raw.lower())
+    if not words:
+        return False
+    joined = " ".join(words)
+    if any(joined.endswith(p) for p in _DANGLING_END_PHRASES):
+        return True
+    if len(words) <= 2 and words[0] in {"um", "uh", "wait", "listen", "also", "so", "and", "but", "well"}:
+        return True
+    if words[-1] in _DANGLING_END_WORDS and not raw.endswith("."):
+        return True
+    if words[-1] in {"um", "uh", "so", "and", "but", "because", "listen", "wait", "well", "think", "want", "need", "should"}:
+        return True
+    return False
+
+
+def is_ambient_filler(heard: str, elapsed_since_reply: float, last_entity_asked_q: bool) -> bool:
+    """Ignore stray 1-word room backchannels when Entity wasn't just asking a question."""
+    words = re.findall(r"[a-z0-9]+", (heard or "").lower())
+    if not words:
+        return True
+    if len(words) == 1 and len(words[0]) <= 1:
+        return True
+    if len(words) == 1 and words[0] in _AMBIENT_FILLERS:
+        if last_entity_asked_q and elapsed_since_reply < 12.0:
+            return False
+        return True
+    return False
+
+
+def is_likely_echo(heard: str, last_spoken: str, elapsed_s: float) -> bool:
+    """Secondary text-level echo guard on top of hardware VoiceProcessingIO AEC."""
+    if elapsed_s > 6.0 or not last_spoken or not heard:
+        return False
+    h_words = [w for w in re.findall(r"[a-z0-9]+", heard.lower()) if len(w) > 1]
+    s_words = set(re.findall(r"[a-z0-9]+", last_spoken.lower()))
+    if not h_words or not s_words:
+        return False
+    overlap = sum(1 for w in h_words if w in s_words) / len(h_words)
+    return overlap >= 0.80 and len(h_words) <= 12
+
+
+# --------------------------------------------------------------------------- paths & config
+
+def find_t3_bin() -> str:
+    env = os.environ.get("ENTITY_T3_BIN")
+    if env and Path(env).exists():
+        return env
+    if DEFAULT_T3_BIN.exists():
+        return str(DEFAULT_T3_BIN)
+    # Find newest installed version
+    versions = sorted((HOME / ".t3/runtime/versions").glob("*/t3"))
+    if versions:
+        return str(versions[-1])
+    return "t3"
+
+
+def find_face_bin() -> str:
+    env = os.environ.get("ENTITY_FACE_BIN")
+    if env and Path(env).exists():
+        return env
+    if DEFAULT_FACE_BIN.exists():
+        return str(DEFAULT_FACE_BIN)
+    return ""
+
+
+def load_or_create_cos_token() -> str:
+    SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    if COS_TOKEN_PATH.exists():
+        tok = COS_TOKEN_PATH.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    import secrets as _secrets
+    tok = _secrets.token_urlsafe(24)
+    COS_TOKEN_PATH.write_text(tok + "\n", encoding="utf-8")
+    os.chmod(COS_TOKEN_PATH, 0o600)
+    return tok
+
+
+def load_config() -> dict[str, Any]:
+    COS_DIR.mkdir(parents=True, exist_ok=True)
+    if CONFIG_PATH.exists():
+        try:
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    COS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
+
+
+def read_voiceprint_summary(path: Path = VOICEPRINT_PATH) -> dict[str, Any]:
+    if not path.exists():
+        return {"enrolled": False, "clips": 0, "centroids": 0, "domains": [], "path": str(path)}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        clips = data.get("clips") or []
+        centroids = data.get("centroids") or ([data["centroid"]] if data.get("centroid") else [])
+        domains = data.get("centroidDomains") or []
+        return {
+            "enrolled": bool(centroids),
+            "owner": data.get("owner", "aryan"),
+            "model": data.get("model", "campplus-192"),
+            "clips": len(clips),
+            "centroids": len(centroids),
+            "domains": domains,
+            "threshold": data.get("threshold", 0.52),
+            "path": str(path),
+        }
+    except Exception:
+        return {"enrolled": False, "clips": 0, "centroids": 0, "domains": [], "path": str(path)}
+
+
+def phone_speaker_threshold(base_threshold: float) -> float:
+    """Telephony 8 kHz audio upsampled to 16 kHz has lower cosine similarity than wideband mic."""
+    env_val = os.environ.get("ENTITY_PHONE_SPEAKER_THRESHOLD", "").strip()
+    if env_val:
+        try:
+            return max(0.15, min(0.85, float(env_val)))
+        except ValueError:
+            pass
+    return 0.20
+
+
+def verify_wav_speaker(
+    face_bin: str,
+    wav_path: str,
+    voiceprint_path: str,
+    threshold: float,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Run CAM++ speaker verification on a 16 kHz WAV via `entity-face --verify-wav`."""
+    vp = Path(voiceprint_path)
+    if not vp.exists():
+        return {"enrolled": False, "accepted": True, "score": 1.0, "threshold": threshold}
+    try:
+        r = subprocess.run(
+            [
+                face_bin,
+                "--voiceprint",
+                str(vp),
+                "--speaker-threshold",
+                f"{threshold:.2f}",
+                "--verify-wav",
+                wav_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        out = (r.stdout or "") + "\n" + (r.stderr or "")
+        # Expected line: [ACCEPT 22.1 ms] score=0.612 (centroid=0.600 best=0.624 thresh=0.48) -> /tmp/...
+        m = re.search(
+            r"\[(ACCEPT|REJECT)\s+[\d.]+\s*ms\]\s+score=([-\d.]+)\s*\(centroid=([-\d.]+)\s+best=([-\d.]+)\s+thresh=([-\d.]+)\)",
+            out,
+        )
+        if m:
+            accepted = m.group(1) == "ACCEPT"
+            return {
+                "enrolled": True,
+                "accepted": accepted,
+                "score": float(m.group(2)),
+                "centroid": float(m.group(3)),
+                "best": float(m.group(4)),
+                "threshold": float(m.group(5)),
+            }
+        # If output couldn't be parsed, fail open so we don't break calls on transient CoreML errors
+        return {"enrolled": True, "accepted": True, "score": 1.0, "threshold": threshold, "parse_error": True}
+    except Exception as e:
+        return {"enrolled": True, "accepted": True, "score": 1.0, "threshold": threshold, "error": str(e)}
+
+
+class CosTurnLog:
+    """Bitter-Lesson immutable append-only SQLite + FTS5 log of verbatim CoS conversation turns.
+
+    Zero in-memory transcript cache (<1 MB overhead); all queries hit disk WAL directly.
+    Also mirrors each verbatim turn to `turns.jsonl` for Backdesk vault indexing and
+    maintains `memory.md` as a clean derived view for legacy readers.
+    """
+
+    def __init__(
+        self,
+        db_path: Path = TURNS_DB_PATH,
+        jsonl_path: Path = TURNS_JSONL_PATH,
+        memory_md_path: Path = MEMORY_PATH,
+    ):
+        self.db_path = db_path
+        self.jsonl_path = jsonl_path
+        self.memory_md_path = memory_md_path
+        self._lock = threading.Lock()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self, readonly: bool = False) -> sqlite3.Connection:
+        if readonly:
+            con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=3.0)
+            con.execute("PRAGMA query_only = ON")
+            return con
+        con = sqlite3.connect(self.db_path, timeout=5.0)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        return con
+
+    def _init_db(self) -> None:
+        with self._lock:
+            with self._connect() as con:
+                con.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS cos_turns (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts REAL NOT NULL,
+                        iso_ts TEXT NOT NULL,
+                        thread_id TEXT NOT NULL DEFAULT '',
+                        channel TEXT NOT NULL DEFAULT 'room',
+                        user_raw TEXT NOT NULL,
+                        assistant_raw TEXT NOT NULL
+                    )
+                    """
+                )
+                con.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS cos_turns_fts USING fts5(
+                        user_raw,
+                        assistant_raw,
+                        content='cos_turns',
+                        content_rowid='id'
+                    )
+                    """
+                )
+                con.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS cos_turns_ai AFTER INSERT ON cos_turns BEGIN
+                        INSERT INTO cos_turns_fts(rowid, user_raw, assistant_raw)
+                        VALUES (new.id, new.user_raw, new.assistant_raw);
+                    END
+                    """
+                )
+                con.execute("CREATE INDEX IF NOT EXISTS idx_cos_turns_ts ON cos_turns(ts)")
+
+    def record_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        *,
+        thread_id: str = "",
+        channel: str = "room",
+    ) -> int | None:
+        """Atomically append one verbatim turn to SQLite + JSONL + derived memory.md."""
+        u = (user_text or "").strip()
+        e = (assistant_text or "").strip()
+        if not u or not e or is_no_reply(e):
+            return None
+        now = time.time()
+        iso_ts = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        local_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        with self._lock:
+            with self._connect() as con:
+                cur = con.execute(
+                    """
+                    INSERT INTO cos_turns (ts, iso_ts, thread_id, channel, user_raw, assistant_raw)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (now, iso_ts, thread_id or "", channel or "room", u, e),
+                )
+                turn_id = int(cur.lastrowid or 0)
+            try:
+                self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+                rec = {
+                    "id": turn_id,
+                    "ts": now,
+                    "iso_ts": iso_ts,
+                    "thread_id": thread_id or "",
+                    "channel": channel or "room",
+                    "user": u,
+                    "assistant": e,
+                }
+                with open(self.jsonl_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+            try:
+                # Keep memory.md as a clean, atomic derived view (whole lines, no mid-word slicing)
+                recent = self._fetch_recent_unlocked(limit=12)
+                lines = [
+                    f"- [{datetime.datetime.fromtimestamp(r['ts']).strftime('%Y-%m-%d %H:%M')} | {r['channel']}] "
+                    f"Aryan: {r['user_raw']} -> Entity: {r['assistant_raw']}\n"
+                    for r in recent
+                ]
+                tmp = self.memory_md_path.with_suffix(".tmp")
+                tmp.write_text("".join(lines), encoding="utf-8")
+                tmp.replace(self.memory_md_path)
+            except Exception:
+                pass
+            return turn_id
+
+    def _fetch_recent_unlocked(self, limit: int = RECENT_TURNS_HANDOFF_LIMIT) -> list[dict[str, Any]]:
+        if not self.db_path.exists():
+            return []
+        with self._connect(readonly=True) as con:
+            rows = con.execute(
+                """
+                SELECT id, ts, iso_ts, thread_id, channel, user_raw, assistant_raw
+                FROM cos_turns
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        rows.reverse()
+        return [
+            {
+                "id": r[0],
+                "ts": r[1],
+                "iso_ts": r[2],
+                "thread_id": r[3],
+                "channel": r[4],
+                "user_raw": r[5],
+                "assistant_raw": r[6],
+            }
+            for r in rows
+        ]
+
+    def recent_turns(self, limit: int = RECENT_TURNS_HANDOFF_LIMIT) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._fetch_recent_unlocked(limit=limit)
+
+    def search_fts(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        q = (query or "").strip()
+        if not q or not self.db_path.exists():
+            return []
+        with self._connect(readonly=True) as con:
+            rows = con.execute(
+                """
+                SELECT t.id, t.ts, t.iso_ts, t.thread_id, t.channel, t.user_raw, t.assistant_raw
+                FROM cos_turns_fts f
+                JOIN cos_turns t ON f.rowid = t.id
+                WHERE cos_turns_fts MATCH ?
+                ORDER BY bm25(cos_turns_fts)
+                LIMIT ?
+                """,
+                (q, max(1, int(limit))),
+            ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "ts": r[1],
+                "iso_ts": r[2],
+                "thread_id": r[3],
+                "channel": r[4],
+                "user_raw": r[5],
+                "assistant_raw": r[6],
+            }
+            for r in rows
+        ]
+
+    def query_sql(self, sql: str) -> list[dict[str, Any]]:
+        stmt = (sql or "").strip()
+        if not stmt or not self.db_path.exists():
+            return []
+        with self._connect(readonly=True) as con:
+            con.row_factory = sqlite3.Row
+            rows = con.execute(stmt).fetchall()
+            return [dict(r) for r in rows]
+
+    def format_recent_handoff(
+        self,
+        max_turns: int = RECENT_TURNS_HANDOFF_LIMIT,
+        max_chars: int = RECENT_TURNS_HANDOFF_MAX_CHARS,
+    ) -> str:
+        """Render recent verbatim turns (oldest -> newest) without mid-sentence slicing."""
+        turns = self.recent_turns(limit=max_turns)
+        if not turns:
+            return ""
+        blocks: list[str] = []
+        total = 0
+        # Keep the newest turns first when enforcing max_chars, then restore chronological order
+        for r in reversed(turns):
+            local_ts = datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M")
+            blk = (
+                f"[#{r['id']} {local_ts} | {r['channel']}]\n"
+                f"Aryan: {r['user_raw']}\n"
+                f"Entity: {r['assistant_raw']}"
+            )
+            if blocks and total + len(blk) + 2 > max_chars:
+                break
+            blocks.append(blk)
+            total += len(blk) + 2
+        blocks.reverse()
+        return "\n\n".join(blocks)
+
+
+def _truncate_clean_markdown(txt: str, max_chars: int = MODEL_MAX_CHARS) -> str:
+    """Return full text if within budget; otherwise cut cleanly at a line boundary (never mid-word/date)."""
+    if len(txt) <= max_chars:
+        return txt
+    cut = txt.rfind("\n", 0, max_chars)
+    if cut <= 0:
+        cut = max_chars
+    return txt[:cut].rstrip() + "\n...(truncated cleanly at line boundary)"
+
+
+def load_living_context(turn_log: CosTurnLog | None = None) -> str:
+    """Read whole Living Model (MODEL.md) + raw recent verbatim turns for zero-loss thread rotation."""
+    parts = [HARDWARE_GROUND_TRUTH]
+    if MODEL_MD_PATH.exists():
+        try:
+            txt = MODEL_MD_PATH.read_text(encoding="utf-8").strip()
+            if txt:
+                parts.append("LIVING MODEL:\n" + _truncate_clean_markdown(txt, MODEL_MAX_CHARS))
+        except Exception:
+            pass
+    handoff = ""
+    try:
+        tl = turn_log or CosTurnLog()
+        handoff = tl.format_recent_handoff()
+    except Exception:
+        handoff = ""
+    if handoff:
+        parts.append(
+            "RECENT VERBATIM CONVERSATION (carried across thread rotation; full history via `entity-cos history`):\n"
+            + handoff
+        )
+    elif MEMORY_PATH.exists():
+        try:
+            mem = MEMORY_PATH.read_text(encoding="utf-8").strip()
+            if mem:
+                parts.append("RECENT MEMORY:\n" + _truncate_clean_markdown(mem, RECENT_TURNS_HANDOFF_MAX_CHARS))
+        except Exception:
+            pass
+    return "\n\n".join(parts)
+
+
+def append_voice_memory(
+    user_text: str,
+    entity_text: str,
+    *,
+    thread_id: str = "",
+    channel: str = "room",
+    turn_log: CosTurnLog | None = None,
+) -> int | None:
+    """Persist verbatim conversation turn atomically to SQLite + JSONL + derived memory.md."""
+    try:
+        tl = turn_log or CosTurnLog()
+        return tl.record_turn(user_text, entity_text, thread_id=thread_id, channel=channel)
+    except Exception:
+        return None
+
+
+def append_journal(event_type: str, data: dict[str, Any]) -> None:
+    COS_DIR.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
+        "type": event_type,
+        **data,
+    }
+    with open(JOURNAL_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+# --------------------------------------------------------------------------- deterministic T3 board
+
+class T3Board:
+    """Zero-token deterministic view of live T3 threads + deduped state transitions."""
+
+    def __init__(self, t3_db: Path = T3_DB_PATH, board_db: Path = BOARD_DB_PATH, exclude_thread_id: str | None = None):
+        self.t3_db = t3_db
+        self.board_db = board_db
+        self.exclude_thread_id = exclude_thread_id
+        self.board_db.parent.mkdir(parents=True, exist_ok=True)
+        self._init_board_db()
+
+    def _init_board_db(self) -> None:
+        with sqlite3.connect(self.board_db) as con:
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS thread_state (
+                    thread_id TEXT PRIMARY KEY,
+                    project TEXT,
+                    title TEXT,
+                    status TEXT,
+                    latest_run_id TEXT,
+                    pending_reqs INTEGER DEFAULT 0,
+                    updated_at TEXT,
+                    last_notified_key TEXT
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dedupe_events (
+                    event_key TEXT PRIMARY KEY,
+                    created_at REAL
+                )
+                """
+            )
+
+    def _open_t3_ro(self) -> sqlite3.Connection:
+        return sqlite3.connect(f"file:{self.t3_db}?mode=ro", uri=True, timeout=2.0)
+
+    def snapshot(self, limit: int = 25) -> list[dict[str, Any]]:
+        if not self.t3_db.exists():
+            return []
+        try:
+            con = self._open_t3_ro()
+        except sqlite3.Error:
+            return []
+        try:
+            rows = con.execute(
+                """
+                SELECT
+                    t.thread_id,
+                    COALESCE(p.title, 'No project') AS project,
+                    t.title,
+                    t.updated_at,
+                    (SELECT r.run_id FROM orchestration_v2_projection_runs r
+                     WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1) AS latest_run_id,
+                    (SELECT r.status FROM orchestration_v2_projection_runs r
+                     WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1) AS run_status,
+                    (SELECT count(*) FROM orchestration_v2_projection_runtime_requests rq
+                     WHERE rq.thread_id = t.thread_id AND rq.status = 'pending') AS pending_reqs,
+                    json_extract(t.payload_json, '$.pinnedAt') AS pinned_at
+                FROM orchestration_v2_projection_threads t
+                LEFT JOIN projection_projects p ON p.project_id = t.project_id
+                WHERE t.deleted_at IS NULL
+                  AND t.archived_at IS NULL
+                  AND t.thread_id NOT LIKE 'thread:subagent:%'
+                  AND t.title NOT LIKE 'Entity · Chief of Staff%'
+                  AND json_extract(t.payload_json, '$.settledAt') IS NULL
+                  AND json_extract(t.payload_json, '$.parentThreadId') IS NULL
+                ORDER BY t.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+        finally:
+            con.close()
+
+        out = []
+        for tid, proj, title, updated_at, run_id, run_status, pending_reqs, pinned_at in rows:
+            if self.exclude_thread_id and tid == self.exclude_thread_id:
+                continue
+            out.append(
+                {
+                    "thread_id": tid,
+                    "project": proj,
+                    "title": title,
+                    "status": run_status or "idle",
+                    "latest_run_id": run_id or "",
+                    "pending_reqs": int(pending_reqs or 0),
+                    "pinned": bool(pinned_at),
+                    "updated_at": updated_at or "",
+                }
+            )
+        return out
+
+    def latest_assistant_message(self, thread_id: str, after_run_id: str | None = None) -> dict[str, Any] | None:
+        if not self.t3_db.exists():
+            return None
+        try:
+            con = self._open_t3_ro()
+        except sqlite3.Error:
+            return None
+        try:
+            if after_run_id:
+                row = con.execute(
+                    """
+                    SELECT message_id, run_id, streaming, json_extract(payload_json, '$.text'), updated_at
+                    FROM orchestration_v2_projection_messages
+                    WHERE thread_id = ? AND role = 'assistant' AND run_id = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (thread_id, after_run_id),
+                ).fetchone()
+            else:
+                row = con.execute(
+                    """
+                    SELECT message_id, run_id, streaming, json_extract(payload_json, '$.text'), updated_at
+                    FROM orchestration_v2_projection_messages
+                    WHERE thread_id = ? AND role = 'assistant'
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (thread_id,),
+                ).fetchone()
+            if not row:
+                return None
+            return {
+                "message_id": row[0],
+                "run_id": row[1],
+                "streaming": bool(row[2]),
+                "text": row[3] or "",
+                "updated_at": row[4] or "",
+            }
+        except sqlite3.Error:
+            return None
+        finally:
+            con.close()
+
+    def latest_run(self, thread_id: str) -> dict[str, Any] | None:
+        if not self.t3_db.exists():
+            return None
+        try:
+            con = self._open_t3_ro()
+        except sqlite3.Error:
+            return None
+        try:
+            row = con.execute(
+                """
+                SELECT run_id, ordinal, status, requested_at, completed_at
+                FROM orchestration_v2_projection_runs
+                WHERE thread_id = ?
+                ORDER BY ordinal DESC LIMIT 1
+                """,
+                (thread_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "run_id": row[0],
+                "ordinal": int(row[1]),
+                "status": row[2],
+                "requested_at": row[3],
+                "completed_at": row[4],
+            }
+        except sqlite3.Error:
+            return None
+        finally:
+            con.close()
+
+    def diff_and_update(self, seed_only: bool = False) -> list[dict[str, Any]]:
+        """Compare live T3 snapshot against persisted board; return deduped salient transitions."""
+        items = self.snapshot(limit=30)
+        deltas: list[dict[str, Any]] = []
+        now_ts = time.time()
+
+        with sqlite3.connect(self.board_db) as con:
+            prev = {
+                r[0]: {
+                    "status": r[1],
+                    "latest_run_id": r[2],
+                    "pending_reqs": int(r[3] or 0),
+                }
+                for r in con.execute("SELECT thread_id, status, latest_run_id, pending_reqs FROM thread_state")
+            }
+
+            for it in items:
+                tid = it["thread_id"]
+                old = prev.get(tid)
+                cur_status = it["status"]
+                cur_run = it["latest_run_id"]
+                cur_reqs = it["pending_reqs"]
+
+                if not seed_only and old is not None:
+                    old_status = old["status"]
+                    old_reqs = old["pending_reqs"]
+                    event_kind = None
+                    if cur_reqs > old_reqs:
+                        event_kind = "waiting_for_input"
+                    elif old_status in {"running", "starting", "queued", "preparing"} and cur_status in {"completed", "failed"}:
+                        event_kind = f"run_{cur_status}"
+
+                    if event_kind:
+                        key = hashlib.sha256(f"{tid}:{cur_run}:{event_kind}:{cur_reqs}".encode()).hexdigest()[:16]
+                        seen = con.execute("SELECT 1 FROM dedupe_events WHERE event_key = ?", (key,)).fetchone()
+                        if not seen:
+                            con.execute("INSERT INTO dedupe_events(event_key, created_at) VALUES (?, ?)", (key, now_ts))
+                            snippet = ""
+                            msg = self.latest_assistant_message(tid)
+                            if msg and msg["text"]:
+                                snippet = clean_for_speech(msg["text"])[:450]
+                            deltas.append(
+                                {
+                                    "kind": event_kind,
+                                    "dedupe_key": key,
+                                    "thread_id": tid,
+                                    "project": it["project"],
+                                    "title": it["title"],
+                                    "status": cur_status,
+                                    "pending_reqs": cur_reqs,
+                                    "snippet": snippet,
+                                }
+                            )
+
+                con.execute(
+                    """
+                    INSERT INTO thread_state(thread_id, project, title, status, latest_run_id, pending_reqs, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(thread_id) DO UPDATE SET
+                        project=excluded.project,
+                        title=excluded.title,
+                        status=excluded.status,
+                        latest_run_id=excluded.latest_run_id,
+                        pending_reqs=excluded.pending_reqs,
+                        updated_at=excluded.updated_at
+                    """,
+                    (tid, it["project"], it["title"], cur_status, cur_run, cur_reqs, it["updated_at"]),
+                )
+        return deltas
+
+    def compact_state_summary(self, max_threads: int = 15, include_excerpts: bool = False) -> str:
+        """Compact 1-line-per-thread live T3 board (0 tokens, <2 ms SQLite)."""
+        items = self.snapshot(limit=max_threads)
+        lines = []
+        running = [x for x in items if x["status"] in {"running", "starting", "queued"}]
+        waiting = [x for x in items if x["pending_reqs"] > 0]
+        others = [x for x in items if x not in running and x not in waiting]
+
+        def fmt(x: dict[str, Any], show_status: bool = False) -> str:
+            base = f"[{x['project']}] {x['title']}"
+            if show_status:
+                base += f" ({x['status']})"
+            if include_excerpts:
+                msg = self.latest_assistant_message(x["thread_id"])
+                if msg and msg["text"]:
+                    snip = clean_for_speech(msg["text"])[:60]
+                    if snip:
+                        base += f": {snip}"
+            return base
+
+        if waiting:
+            lines.append("NEEDS INPUT:\n" + "\n".join("  - " + fmt(x) for x in waiting))
+        if running:
+            lines.append("RUNNING:\n" + "\n".join("  - " + fmt(x) for x in running))
+        if others:
+            lines.append("RECENT:\n" + "\n".join("  - " + fmt(x, show_status=True) for x in others))
+        body = "\n".join(lines)
+        return _truncate_clean_markdown(body, 2400) if body else "No active threads."
+
+    def record_dedupe_key(self, event_key: str) -> bool:
+        """Persist event_key in board.sqlite; return True if newly seen, False if already seen."""
+        now_ts = time.time()
+        with sqlite3.connect(self.board_db) as con:
+            seen = con.execute("SELECT 1 FROM dedupe_events WHERE event_key = ?", (event_key,)).fetchone()
+            if seen:
+                return False
+            con.execute("INSERT INTO dedupe_events(event_key, created_at) VALUES (?, ?)", (event_key, now_ts))
+        return True
+
+
+# --------------------------------------------------------------------------- wide-open barge-in gate & feedback loop
+
+PROACTIVE_SOURCES = ("t3", "calendar", "mail", "imsg", "health", "synthesis")
+
+_DISMISS_PHRASES = (
+    "not now",
+    "don't interrupt",
+    "dont interrupt",
+    "stop interrupting",
+    "dismiss",
+    "too noisy",
+    "quiet down",
+)
+_WELCOME_PHRASES = (
+    "good catch",
+    "thanks for telling me",
+    "keep those",
+    "helpful",
+    "good heads up",
+)
+_SOURCE_ALIASES = {
+    "mail": "mail",
+    "email": "mail",
+    "emails": "mail",
+    "gmail": "mail",
+    "imessage": "imsg",
+    "imessages": "imsg",
+    "messages": "imsg",
+    "texts": "imsg",
+    "calendar": "calendar",
+    "events": "calendar",
+    "health": "health",
+    "habits": "health",
+    "t3": "t3",
+    "threads": "t3",
+    "synthesis": "synthesis",
+    "heartbeat": "synthesis",
+}
+
+
+class ProactiveGate:
+    """Wide-open initial barge-in gate with second-order cybernetic feedback calibration."""
+
+    def __init__(self, path: Path = PROACTIVE_GATE_PATH):
+        self.path = path
+        self._lock = threading.Lock()
+        self.state = self._load_or_init()
+
+    @staticmethod
+    def _default_state() -> dict[str, Any]:
+        return {
+            "version": 1,
+            "global_threshold": 0.20,  # Wide-open initial recall; calibrate down via feedback
+            "min_gap_s": 20.0,
+            "quiet_hours": None,  # Optional {"start": 23, "end": 7}
+            "sources": {
+                src: {"enabled": True, "threshold": 0.20, "welcomed": 0, "dismissed": 0}
+                for src in PROACTIVE_SOURCES
+            },
+            "history": [],
+        }
+
+    def _load_or_init(self) -> dict[str, Any]:
+        base = self._default_state()
+        if self.path.exists():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    base["global_threshold"] = float(raw.get("global_threshold", base["global_threshold"]))
+                    base["min_gap_s"] = float(raw.get("min_gap_s", base["min_gap_s"]))
+                    base["quiet_hours"] = raw.get("quiet_hours")
+                    raw_sources = raw.get("sources") or {}
+                    for src in PROACTIVE_SOURCES:
+                        if isinstance(raw_sources.get(src), dict):
+                            base["sources"][src].update(raw_sources[src])
+                    if isinstance(raw.get("history"), list):
+                        base["history"] = raw["history"][-50:]
+                    return base
+            except Exception:
+                pass
+        self._save_unlocked(base)
+        return base
+
+    def _save_unlocked(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.path)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return json.loads(json.dumps(self.state))
+
+    @staticmethod
+    def _in_quiet_hours(quiet_hours: dict[str, Any] | None, now_dt: datetime.datetime) -> bool:
+        if not quiet_hours or "start" not in quiet_hours or "end" not in quiet_hours:
+            return False
+        start = int(quiet_hours["start"]) % 24
+        end = int(quiet_hours["end"]) % 24
+        hr = now_dt.hour
+        if start == end:
+            return False
+        if start < end:
+            return start <= hr < end
+        return hr >= start or hr < end
+
+    def should_barge_in(
+        self,
+        event: dict[str, Any],
+        now_dt: datetime.datetime | None = None,
+        now_mono: float | None = None,
+        last_barge_mono: float = 0.0,
+    ) -> tuple[bool, str]:
+        now_dt = now_dt or datetime.datetime.now()
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        source = str(event.get("source") or "t3")
+        priority = float(event.get("priority", 0.5))
+
+        with self._lock:
+            src_cfg = self.state["sources"].setdefault(
+                source,
+                {"enabled": True, "threshold": self.state["global_threshold"], "welcomed": 0, "dismissed": 0},
+            )
+            if not src_cfg.get("enabled", True):
+                return False, f"source_disabled:{source}"
+            if self._in_quiet_hours(self.state.get("quiet_hours"), now_dt) and priority < 0.90:
+                return False, "quiet_hours"
+            min_gap = float(self.state.get("min_gap_s", 20.0))
+            if last_barge_mono > 0 and (now_mono - last_barge_mono) < min_gap and priority < 0.85:
+                return False, "cooldown"
+            eff_threshold = max(float(self.state.get("global_threshold", 0.20)), float(src_cfg.get("threshold", 0.20)))
+            if priority < eff_threshold:
+                return False, f"below_threshold:{priority:.2f}<{eff_threshold:.2f}"
+            return True, "allow"
+
+    def record_feedback(
+        self,
+        source: str,
+        feedback: str,
+        kind: str = "",
+        reason: str = "",
+        quiet_hours: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if quiet_hours is not None:
+                self.state["quiet_hours"] = quiet_hours or None
+            src_cfg = self.state["sources"].setdefault(
+                source,
+                {"enabled": True, "threshold": self.state["global_threshold"], "welcomed": 0, "dismissed": 0},
+            )
+            old_th = float(src_cfg.get("threshold", 0.20))
+            new_th = old_th
+            if feedback == "dismiss":
+                src_cfg["dismissed"] = int(src_cfg.get("dismissed", 0)) + 1
+                new_th = round(min(0.95, old_th + 0.12), 2)
+                src_cfg["threshold"] = new_th
+            elif feedback == "welcome":
+                src_cfg["welcomed"] = int(src_cfg.get("welcomed", 0)) + 1
+                new_th = round(max(0.05, old_th - 0.06), 2)
+                src_cfg["threshold"] = new_th
+            elif feedback == "mute_source":
+                src_cfg["enabled"] = False
+            elif feedback == "enable_source":
+                src_cfg["enabled"] = True
+
+            rec = {
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                "source": source,
+                "kind": kind,
+                "feedback": feedback,
+                "reason": reason[:120],
+                "old_threshold": old_th,
+                "new_threshold": new_th,
+            }
+            self.state["history"] = (self.state.get("history") or [])[-49:] + [rec]
+            self._save_unlocked(self.state)
+            append_journal("proactive.feedback", rec)
+            return rec
+
+
+def detect_proactive_feedback(utterance: str, last_source: str | None, elapsed_s: float) -> tuple[str, str] | None:
+    """Detect spoken calibration feedback ('mute mail', 'not now', 'good catch') -> (source, feedback)."""
+    low = re.sub(r"[^a-z0-9\s']", "", (utterance or "").lower()).strip()
+    if not low:
+        return None
+    # Explicit per-source mute/unmute works anytime
+    m_mute = re.match(r"^(?:mute|silence|disable)\s+([a-z0-9]+)$", low)
+    if m_mute and m_mute.group(1) in _SOURCE_ALIASES:
+        return _SOURCE_ALIASES[m_mute.group(1)], "mute_source"
+    m_en = re.match(r"^(?:unmute|enable)\s+([a-z0-9]+)$", low)
+    if m_en and m_en.group(1) in _SOURCE_ALIASES:
+        return _SOURCE_ALIASES[m_en.group(1)], "enable_source"
+    # Contextual feedback within 45s of a proactive interruption
+    if last_source and elapsed_s <= 45.0:
+        if any(p in low for p in _DISMISS_PHRASES):
+            return last_source, "dismiss"
+        if any(p in low for p in _WELCOME_PHRASES):
+            return last_source, "welcome"
+    return None
+
+
+# --------------------------------------------------------------------------- deterministic app-stream watchers
+
+class AppStreamWatcher:
+    """Zero-token deterministic local watchers across T3, Calendar, Mail, iMessage, and Health."""
+
+    def __init__(
+        self,
+        board: T3Board,
+        health_log_path: Path = HEALTH_LOG_PATH,
+        daily_plan_path: Path = DAILY_PLAN_PATH,
+        cal_interval_s: float = 60.0,
+        mail_interval_s: float = 90.0,
+        imsg_interval_s: float = 30.0,
+        health_interval_s: float = 60.0,
+    ):
+        self.board = board
+        self.health_log_path = health_log_path
+        self.daily_plan_path = daily_plan_path
+        self.intervals = {
+            "calendar": cal_interval_s,
+            "mail": mail_interval_s,
+            "imsg": imsg_interval_s,
+            "health": health_interval_s,
+        }
+        self._last_poll: dict[str, float] = {k: 0.0 for k in self.intervals}
+        self._seen_mail_ids: set[str] = set()
+        self._imsg_state: dict[str, tuple[str, int]] = {}
+        self._health_log_lines: int = 0
+        self._seeded = False
+
+    def seed(self) -> None:
+        """Seed all watchers silently on startup so pre-existing items don't spam."""
+        self.board.diff_and_update(seed_only=True)
+        self._poll_mail(seed_only=True)
+        self._poll_imsg(seed_only=True)
+        self._poll_health(seed_only=True)
+        now = time.monotonic()
+        for k in self._last_poll:
+            self._last_poll[k] = now
+        self._seeded = True
+
+    def poll_all(self, now_mono: float | None = None, now_dt: datetime.datetime | None = None) -> list[dict[str, Any]]:
+        """Run due deterministic watchers and return newly seen ProactiveEvent dicts (0 LLM calls)."""
+        if not self._seeded:
+            self.seed()
+            return []
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        now_dt = now_dt or datetime.datetime.now()
+        events: list[dict[str, Any]] = []
+
+        # 1. T3 thread transitions (every tick, ~2s)
+        events.extend(self._poll_t3())
+
+        # 2. Calendar approaching events
+        if now_mono - self._last_poll["calendar"] >= self.intervals["calendar"]:
+            self._last_poll["calendar"] = now_mono
+            events.extend(self._poll_calendar(now_dt))
+
+        # 3. Unread / urgent emails
+        if now_mono - self._last_poll["mail"] >= self.intervals["mail"]:
+            self._last_poll["mail"] = now_mono
+            events.extend(self._poll_mail(seed_only=False))
+
+        # 4. New iMessages
+        if now_mono - self._last_poll["imsg"] >= self.intervals["imsg"]:
+            self._last_poll["imsg"] = now_mono
+            events.extend(self._poll_imsg(seed_only=False))
+
+        # 5. Health log & daily-plan milestones
+        if now_mono - self._last_poll["health"] >= self.intervals["health"]:
+            self._last_poll["health"] = now_mono
+            events.extend(self._poll_health(seed_only=False, now_dt=now_dt))
+
+        return events
+
+    def _poll_t3(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for d in self.board.diff_and_update(seed_only=False):
+            kind = d["kind"]
+            prio = 0.80 if kind == "waiting_for_input" else (0.65 if kind == "run_failed" else 0.50)
+            out.append(
+                {
+                    "source": "t3",
+                    "kind": kind,
+                    "dedupe_key": f"t3:{d['dedupe_key']}",
+                    "title": f"{d['title']} ({d['project']})",
+                    "summary": d.get("snippet") or f"status={d['status']}, pending_reqs={d['pending_reqs']}",
+                    "priority": prio,
+                    "meta": d,
+                }
+            )
+        return out
+
+    def _poll_calendar(self, now_dt: datetime.datetime) -> list[dict[str, Any]]:
+        try:
+            cal = subprocess.run(
+                ["icalBuddy", "-n", "-nc", "-b", "- ", "-tf", "%H:%M", "eventsToday"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+        except Exception:
+            return []
+        if cal.returncode != 0 or not cal.stdout.strip():
+            return []
+        return self.parse_icalbuddy_imminent(cal.stdout, now_dt)
+
+    def parse_icalbuddy_imminent(self, stdout: str, now_dt: datetime.datetime) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        cur_title = ""
+        for raw_ln in stdout.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if ln.startswith("- "):
+                cur_title = ln[2:].strip()
+            m = re.search(r"\b(\d{1,2}):(\d{2})\b", ln)
+            if m and cur_title:
+                ev_dt = now_dt.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+                mins = (ev_dt - now_dt).total_seconds() / 60.0
+                if 0.0 <= mins <= 15.0:
+                    key = "cal15:" + hashlib.sha256(f"{now_dt.strftime('%Y-%m-%d')}:{cur_title}:{m.group(1)}:{m.group(2)}".encode()).hexdigest()[:14]
+                    if self.board.record_dedupe_key(key):
+                        out.append(
+                            {
+                                "source": "calendar",
+                                "kind": "calendar_imminent",
+                                "dedupe_key": key,
+                                "title": cur_title,
+                                "summary": f"Starts at {m.group(1)}:{m.group(2)} (in {int(mins)}m)",
+                                "priority": 0.85,
+                                "meta": {"start": f"{m.group(1)}:{m.group(2)}", "mins_until": int(mins)},
+                            }
+                        )
+                    cur_title = ""
+        return out
+
+    def _poll_mail(self, seed_only: bool = False) -> list[dict[str, Any]]:
+        try:
+            res = subprocess.run(
+                [
+                    "gwscli",
+                    "gmail",
+                    "search_threads",
+                    "--query",
+                    "in:inbox is:unread newer_than:1d",
+                    "--pageSize",
+                    "5",
+                    "--view",
+                    "THREAD_VIEW_SUMMARY",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+        except Exception:
+            return []
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        try:
+            payload = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return []
+        return self.parse_gmail_threads(payload, seed_only=seed_only)
+
+    def parse_gmail_threads(self, payload: dict[str, Any], seed_only: bool = False) -> list[dict[str, Any]]:
+        threads = payload.get("threads") or []
+        out: list[dict[str, Any]] = []
+        for th in threads:
+            tid = str(th.get("id") or "")
+            if not tid:
+                continue
+            if tid in self._seen_mail_ids:
+                continue
+            self._seen_mail_ids.add(tid)
+            if seed_only:
+                continue
+            msgs = th.get("messages") or []
+            latest = msgs[-1] if msgs else {}
+            subject = str(latest.get("subject") or th.get("subject") or "(no subject)").strip()
+            sender = str(latest.get("sender") or th.get("sender") or "unknown").strip()
+            snippet = clean_for_speech(str(latest.get("snippet") or th.get("snippet") or ""))[:180]
+            labels = set(latest.get("labelIds") or th.get("labelIds") or [])
+            urgent = ("IMPORTANT" in labels) or bool(re.search(r"\b(urgent|asap|action required|interview|offer|deadline|invoice|payment)\b", subject, re.I))
+            key = "mail:" + hashlib.sha256(tid.encode()).hexdigest()[:14]
+            if self.board.record_dedupe_key(key):
+                out.append(
+                    {
+                        "source": "mail",
+                        "kind": "mail_urgent" if urgent else "mail_unread",
+                        "dedupe_key": key,
+                        "title": subject[:90],
+                        "summary": f"From {sender}: {snippet}",
+                        "priority": 0.72 if urgent else 0.45,
+                        "meta": {"thread_id": tid, "sender": sender, "urgent": urgent},
+                    }
+                )
+        return out
+
+    def _poll_imsg(self, seed_only: bool = False) -> list[dict[str, Any]]:
+        try:
+            res = subprocess.run(
+                ["imsg", "chats", "--limit", "8", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception:
+            return []
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        chats: list[dict[str, Any]] = []
+        for ln in res.stdout.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+                if isinstance(obj, dict):
+                    chats.append(obj)
+            except json.JSONDecodeError:
+                continue
+        return self.parse_imsg_chats(chats, seed_only=seed_only)
+
+    def parse_imsg_chats(self, chats: list[dict[str, Any]], seed_only: bool = False) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for ch in chats:
+            cid = str(ch.get("id") or ch.get("guid") or "")
+            if not cid:
+                continue
+            last_at = str(ch.get("last_message_at") or "")
+            unread = int(ch.get("unread_count") or 0)
+            prev = self._imsg_state.get(cid)
+            self._imsg_state[cid] = (last_at, unread)
+            if seed_only or prev is None:
+                continue
+            prev_at, prev_unread = prev
+            if unread > 0 and (last_at != prev_at or unread > prev_unread):
+                is_group = bool(ch.get("is_group"))
+                name = str(ch.get("display_name") or ch.get("name") or ch.get("identifier") or "iMessage").strip()
+                key = "imsg:" + hashlib.sha256(f"{cid}:{last_at}:{unread}".encode()).hexdigest()[:14]
+                if self.board.record_dedupe_key(key):
+                    out.append(
+                        {
+                            "source": "imsg",
+                            "kind": "imsg_group" if is_group else "imsg_dm",
+                            "dedupe_key": key,
+                            "title": name[:70],
+                            "summary": f"{unread} unread message{'s' if unread != 1 else ''} in {'group ' if is_group else ''}{name}",
+                            "priority": 0.45 if is_group else 0.75,
+                            "meta": {"chat_id": cid, "unread_count": unread, "is_group": is_group},
+                        }
+                    )
+        return out
+
+    def _poll_health(self, seed_only: bool = False, now_dt: datetime.datetime | None = None) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        now_dt = now_dt or datetime.datetime.now()
+
+        # 1. Health ledger new entries
+        if self.health_log_path.exists():
+            try:
+                lines = [ln.strip() for ln in self.health_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            except Exception:
+                lines = []
+            if seed_only:
+                self._health_log_lines = len(lines)
+            elif len(lines) > self._health_log_lines:
+                new_lines = lines[self._health_log_lines :]
+                self._health_log_lines = len(lines)
+                for ln in new_lines[-3:]:
+                    parts = ln.split("|")
+                    tag = parts[1].strip() if len(parts) > 1 else "health"
+                    note = parts[-1].strip() if parts else ln
+                    key = "hlog:" + hashlib.sha256(ln.encode()).hexdigest()[:14]
+                    if self.board.record_dedupe_key(key):
+                        out.append(
+                            {
+                                "source": "health",
+                                "kind": "health_log_update",
+                                "dedupe_key": key,
+                                "title": f"Health log ({tag})",
+                                "summary": clean_for_speech(note)[:180],
+                                "priority": 0.55,
+                                "meta": {"tag": tag},
+                            }
+                        )
+
+        # 2. Daily-plan scheduled time milestones (matches HH:MM lines in daily-plan.md)
+        if not seed_only and self.daily_plan_path.exists():
+            try:
+                plan_txt = self.daily_plan_path.read_text(encoding="utf-8")
+                out.extend(self.parse_daily_plan_milestones(plan_txt, now_dt))
+            except Exception:
+                pass
+        return out
+
+    def parse_daily_plan_milestones(self, plan_txt: str, now_dt: datetime.datetime) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for raw_ln in plan_txt.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            m = re.search(r"\b(\d{1,2}):(\d{2})\b", ln)
+            if not m:
+                continue
+            hr, mn = int(m.group(1)), int(m.group(2))
+            if not (0 <= hr <= 23 and 0 <= mn <= 59):
+                continue
+            ev_dt = now_dt.replace(hour=hr, minute=mn, second=0, microsecond=0)
+            diff_m = (ev_dt - now_dt).total_seconds() / 60.0
+            if -2.0 <= diff_m <= 5.0:
+                clean_ln = clean_for_speech(ln)[:140]
+                key = "hplan:" + hashlib.sha256(f"{now_dt.strftime('%Y-%m-%d')}:{hr:02d}:{mn:02d}:{clean_ln[:40]}".encode()).hexdigest()[:14]
+                if self.board.record_dedupe_key(key):
+                    out.append(
+                        {
+                            "source": "health",
+                            "kind": "health_milestone",
+                            "dedupe_key": key,
+                            "title": f"Daily plan ({hr:02d}:{mn:02d})",
+                            "summary": clean_ln,
+                            "priority": 0.65,
+                            "meta": {"time": f"{hr:02d}:{mn:02d}"},
+                        }
+                    )
+        return out
+
+
+# --------------------------------------------------------------------------- unified signal bus & cross-silo synthesis
+
+class SignalBus:
+    """Single unified local event/signal bus backed by board.sqlite + signals.jsonl."""
+
+    def __init__(self, db_path: Path = BOARD_DB_PATH, jsonl_path: Path = SIGNALS_JSONL_PATH):
+        self.db_path = db_path
+        self.jsonl_path = jsonl_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _init_db(self) -> None:
+        with sqlite3.connect(self.db_path) as con:
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    dedupe_key TEXT UNIQUE,
+                    source TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT DEFAULT '',
+                    priority REAL DEFAULT 0.5,
+                    meta_json TEXT DEFAULT '{}',
+                    consumed INTEGER DEFAULT 0
+                )
+                """
+            )
+            con.execute("CREATE INDEX IF NOT EXISTS idx_signals_consumed_ts ON signals(consumed, ts)")
+
+    @staticmethod
+    def normalize(event: dict[str, Any]) -> dict[str, Any]:
+        source = str(event.get("source") or "external").strip().lower() or "external"
+        kind = str(event.get("kind") or "event").strip() or "event"
+        title = str(event.get("title") or kind).strip()[:140]
+        summary = clean_for_speech(str(event.get("summary") or event.get("snippet") or ""))[:320]
+        try:
+            priority = max(0.0, min(1.0, float(event.get("priority", 0.5))))
+        except (TypeError, ValueError):
+            priority = 0.5
+        meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+        dedupe_key = str(event.get("dedupe_key") or "").strip()
+        if not dedupe_key:
+            hour_bucket = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H")
+            raw_k = f"{source}:{kind}:{title}:{summary[:80]}:{hour_bucket}"
+            dedupe_key = f"{source}:" + hashlib.sha256(raw_k.encode()).hexdigest()[:16]
+        return {
+            "ts": float(event.get("ts") or time.time()),
+            "dedupe_key": dedupe_key,
+            "source": source,
+            "kind": kind,
+            "title": title,
+            "summary": summary,
+            "priority": priority,
+            "meta": meta,
+        }
+
+    def publish(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        """Publish a normalized signal to the unified bus. Returns stored signal or None if deduped."""
+        norm = self.normalize(event)
+        with self._lock:
+            with sqlite3.connect(self.db_path) as con:
+                try:
+                    cur = con.execute(
+                        """
+                        INSERT INTO signals(ts, dedupe_key, source, kind, title, summary, priority, meta_json, consumed)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        (
+                            norm["ts"],
+                            norm["dedupe_key"],
+                            norm["source"],
+                            norm["kind"],
+                            norm["title"],
+                            norm["summary"],
+                            norm["priority"],
+                            json.dumps(norm["meta"], ensure_ascii=False),
+                        ),
+                    )
+                    norm["id"] = int(cur.lastrowid)
+                except sqlite3.IntegrityError:
+                    return None
+            try:
+                self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.jsonl_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(norm, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+        return norm
+
+    def consume_pending(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Atomically fetch unconsumed signals in chronological order and mark them consumed."""
+        with self._lock:
+            with sqlite3.connect(self.db_path) as con:
+                rows = con.execute(
+                    """
+                    SELECT id, ts, dedupe_key, source, kind, title, summary, priority, meta_json
+                    FROM signals
+                    WHERE consumed = 0
+                    ORDER BY ts ASC, id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                if not rows:
+                    return []
+                ids = [r[0] for r in rows]
+                con.execute(
+                    f"UPDATE signals SET consumed = 1 WHERE id IN ({','.join('?' for _ in ids)})",
+                    ids,
+                )
+        return [self._row_to_dict(r) for r in rows]
+
+    def recent(self, since_s: float = 3600.0, limit: int = 30) -> list[dict[str, Any]]:
+        """Return recent signals across all sources (newest first)."""
+        cutoff = time.time() - since_s
+        with self._lock:
+            with sqlite3.connect(self.db_path) as con:
+                rows = con.execute(
+                    """
+                    SELECT id, ts, dedupe_key, source, kind, title, summary, priority, meta_json
+                    FROM signals
+                    WHERE ts >= ?
+                    ORDER BY ts DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (cutoff, limit),
+                ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_dict(r: tuple[Any, ...]) -> dict[str, Any]:
+        try:
+            meta = json.loads(r[8]) if r[8] else {}
+        except Exception:
+            meta = {}
+        return {
+            "id": int(r[0]),
+            "ts": float(r[1]),
+            "dedupe_key": r[2],
+            "source": r[3],
+            "kind": r[4],
+            "title": r[5],
+            "summary": r[6],
+            "priority": float(r[7]),
+            "meta": meta,
+        }
+
+
+_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "have", "your", "into",
+    "status", "pending", "unread", "message", "messages", "thread", "event", "update",
+}
+
+
+def extract_synthesis_keywords(signals: list[dict[str, Any]], max_words: int = 5) -> str:
+    """Extract top salient keywords from recent signals for associative entity-recall lookup."""
+    counts: dict[str, int] = {}
+    for s in signals:
+        txt = f"{s.get('title', '')} {s.get('summary', '')}"
+        for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{3,}", txt):
+            lw = w.lower()
+            if lw in _STOPWORDS or lw.isdigit():
+                continue
+            counts[lw] = counts.get(lw, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return " ".join(w for w, _ in ranked[:max_words])
+
+
+def build_cross_silo_synthesis_context(
+    signals: list[dict[str, Any]],
+    model_md_path: Path = MODEL_MD_PATH,
+    run_cmd: Any = subprocess.run,
+) -> str:
+    """Assemble a compact, zero-LLM cross-silo synthesis brief from SignalBus + MODEL.md + entity-day + entity-recall."""
+    blocks: list[str] = []
+
+    sig_lines = [
+        f"- [{s['source']}/{s['kind']}] {s['title']}: {s.get('summary', '')[:120]}"
+        for s in signals[:12]
+    ]
+    blocks.append("RECENT UNIFIED SIGNALS:\n" + "\n".join(sig_lines))
+
+    if model_md_path.exists():
+        try:
+            mtxt = model_md_path.read_text(encoding="utf-8").strip()
+            if mtxt:
+                blocks.append("LIVING MODEL (EXCERPT):\n" + mtxt[:600])
+        except Exception:
+            pass
+
+    # Live today timeline via entity-day (graceful fallback if unavailable)
+    try:
+        r_day = run_cmd(["entity-day", "today"], capture_output=True, text=True, timeout=4)
+        if r_day.returncode == 0 and (r_day.stdout or "").strip():
+            day_lines = [ln for ln in r_day.stdout.strip().splitlines() if ln.strip()][-10:]
+            if day_lines:
+                blocks.append("TODAY TIMELINE (entity-day):\n" + "\n".join(day_lines)[:500])
+    except Exception:
+        pass
+
+    # Associative recall across notes, bookmarks, mail, chats via entity-recall
+    kw = extract_synthesis_keywords(signals, max_words=5)
+    if kw:
+        try:
+            r_rec = run_cmd(["entity-recall", kw, "-n", "4"], capture_output=True, text=True, timeout=5)
+            if r_rec.returncode == 0 and (r_rec.stdout or "").strip():
+                blocks.append(f"ASSOCIATIVE RECALL ({kw}):\n" + r_rec.stdout.strip()[:600])
+        except Exception:
+            pass
+
+    return "\n\n".join(blocks)
+
+class ChiefOfStaffClient:
+    """Drives a dedicated fast T3 thread via CLI + streams replies live from statev2.sqlite."""
+
+    def __init__(self, board: T3Board, thread_id: str, t3_bin: str | None = None):
+        self.board = board
+        self.thread_id = thread_id
+        self.t3_bin = t3_bin or find_t3_bin()
+
+    @classmethod
+    def ensure_thread(
+        cls,
+        board: T3Board,
+        provider: str = "antigravity",
+        model: str = "gemini-4-neon",
+        thought: str = "medium",
+        force_new: bool = False,
+        archive_thread_id: str | None = None,
+    ) -> "ChiefOfStaffClient":
+        cfg = load_config()
+        prev_tid = archive_thread_id or (cfg.get("cos_thread_id") if force_new else None)
+        tid = None if force_new else cfg.get("cos_thread_id")
+        t3_bin = find_t3_bin()
+
+        # Verify existing thread still exists in statev2.sqlite
+        if tid and board.t3_db.exists():
+            try:
+                con = board._open_t3_ro()
+                row = con.execute(
+                    "SELECT thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ? AND deleted_at IS NULL",
+                    (tid,),
+                ).fetchone()
+                con.close()
+                if not row:
+                    tid = None
+            except sqlite3.Error:
+                pass
+
+        if not tid:
+            living = load_living_context()
+            board_boot = board.compact_state_summary(max_threads=15, include_excerpts=False)
+            bootstrap = (
+                f"{COS_SYSTEM_BOOTSTRAP}\n\n"
+                f"{living}\n\n"
+                f"INITIAL LIVE T3 BOARD:\n{board_boot}"
+            )
+            if prev_tid:
+                bootstrap += (
+                    f"\n\nHOUSEKEEPING: First call `t3_thread_organize` with "
+                    f'`threadId="{prev_tid}"` and `action="archive"` to archive the previous rotated Chief-of-Staff thread '
+                    f"(do not mention it), then reply with: Ready."
+                )
+            cmd = [
+                t3_bin,
+                "thread",
+                "start",
+                "--title",
+                "Entity · Chief of Staff (Voice)",
+                "--provider",
+                provider,
+                "--model",
+                model,
+                "--option",
+                f"thought_level={thought}",
+                "--json",
+                str(ENTITY_REPO),
+                bootstrap,
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if res.returncode != 0:
+                raise RuntimeError(f"t3 thread start failed: {res.stderr.strip() or res.stdout.strip()}")
+            data = json.loads(res.stdout)
+            tid = data.get("threadId") or data.get("id")
+            if not tid:
+                raise RuntimeError(f"unexpected t3 thread start output: {res.stdout[:300]}")
+            cfg["cos_thread_id"] = tid
+            cfg["provider"] = provider
+            cfg["model"] = model
+            cfg["thought_level"] = thought
+            cfg["turn_count"] = 0
+            cfg["last_turn_ts"] = time.time()
+            save_config(cfg)
+            append_journal(
+                "cos_thread_created",
+                {"thread_id": tid, "provider": provider, "model": model, "thought": thought, "archived_previous": prev_tid},
+            )
+        return cls(board=board, thread_id=tid, t3_bin=t3_bin)
+
+    def send_and_stream(
+        self,
+        message: str,
+        on_sentence: Any,
+        cancel_event: threading.Event,
+        timeout_s: float = 90.0,
+    ) -> str:
+        """Dispatch message to Chief-of-Staff thread and stream sentences live via statev2.sqlite."""
+        # If a previous run on this thread is still active, wait briefly so ordinals never collide.
+        t_wait = time.monotonic()
+        while time.monotonic() - t_wait < 6.0 and not cancel_event.is_set():
+            cur = self.board.latest_run(self.thread_id)
+            if not cur or cur["status"] not in {"running", "starting", "queued", "preparing"}:
+                break
+            time.sleep(0.1)
+        if cancel_event.is_set():
+            return ""
+
+        before_run = self.board.latest_run(self.thread_id)
+        before_ord = before_run["ordinal"] if before_run else 0
+
+        res = subprocess.run(
+            [self.t3_bin, "thread", "send", self.thread_id, "-"],
+            input=message,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"t3 thread send failed: {res.stderr.strip() or res.stdout.strip()}")
+
+        t0 = time.monotonic()
+        target_run_id: str | None = None
+        emitted_cursor = 0
+        latest_text = ""
+
+        # Phase 1: wait for new run ordinal to appear
+        while time.monotonic() - t0 < timeout_s and not cancel_event.is_set():
+            run = self.board.latest_run(self.thread_id)
+            if run and run["ordinal"] > before_ord:
+                target_run_id = run["run_id"]
+                break
+            time.sleep(0.08)
+
+        if not target_run_id or cancel_event.is_set():
+            return ""
+
+        # Phase 2: stream sentences live as T3 writes streaming deltas into statev2.sqlite
+        while time.monotonic() - t0 < timeout_s and not cancel_event.is_set():
+            msg = self.board.latest_assistant_message(self.thread_id, after_run_id=target_run_id)
+            run = self.board.latest_run(self.thread_id)
+            if msg and msg["text"]:
+                latest_text = msg["text"]
+                if not is_no_reply(latest_text):
+                    sents, emitted_cursor = extract_complete_sentences(latest_text, emitted_cursor)
+                    for s in sents:
+                        if cancel_event.is_set():
+                            return latest_text
+                        on_sentence(s)
+
+            run_done = run and run["run_id"] == target_run_id and run["status"] in {"completed", "failed", "interrupted", "cancelled"}
+            msg_done = msg is not None and not msg["streaming"]
+            if run_done and (msg_done or time.monotonic() - t0 > 3.0):
+                # Flush any final trailing sentence
+                if msg and msg["text"]:
+                    latest_text = msg["text"]
+                if not is_no_reply(latest_text) and not cancel_event.is_set():
+                    cleaned = clean_for_speech(latest_text)
+                    rem = cleaned[emitted_cursor:].strip()
+                    if rem:
+                        on_sentence(rem)
+                break
+            time.sleep(0.08)
+
+        return latest_text
+
+
+# --------------------------------------------------------------------------- Live Room Daemon
+
+class EntityCosDaemon:
+    """Supervises native Swift entity-face + T3Board watcher + streaming Chief of Staff + HTTP API."""
+
+    def __init__(
+        self,
+        cos: ChiefOfStaffClient,
+        board: T3Board,
+        face_bin: str,
+        stt_model: str = "phonon25",
+        tts_engine: str = "phonon",
+        voice: str = "en_us_Easton",
+        no_mic: bool = False,
+        aec_mode: str = "aec3",
+        sys_aec: bool = True,
+        output_device: str = "aux",
+        speaker_verify: bool = True,
+        voiceprint_path: str = str(VOICEPRINT_PATH),
+        speaker_threshold: float = 0.52,
+        proactive: bool = True,
+        wake_word: bool = False,
+        active_window_s: float = 120.0,
+        port: int = DEFAULT_PORT,
+        bind_host: str = "0.0.0.0",
+    ):
+        self.cos = cos
+        self.board = board
+        self.face_bin = face_bin
+        self.stt_model = stt_model
+        self.tts_engine = tts_engine
+        self.voice = voice
+        self.no_mic = no_mic
+        self.aec_mode = aec_mode
+        self.sys_aec = sys_aec
+        self.output_device = output_device
+        self.speaker_verify = speaker_verify
+        self.voiceprint_path = voiceprint_path
+        self.speaker_threshold = speaker_threshold
+        self.proactive = proactive
+        self.wake_word = wake_word
+        self.active_window_s = active_window_s
+        self.port = port
+        self.bind_host = bind_host
+        self.api_token = load_or_create_cos_token()
+
+        self.face_proc: subprocess.Popen[str] | None = None
+        self.face_write_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.muted = False
+        self.awake_until = 0.0
+        self.busy_speaking_until = 0.0
+        self.last_spoken_text = ""
+        self.last_spoken_at = 0.0
+        self.last_user_at = 0.0
+        self.last_state_sent = ""
+        self.last_board_to_cos = ""
+        self.last_model_mtime = MODEL_MD_PATH.stat().st_mtime if MODEL_MD_PATH.exists() else 0.0
+        self.pending_proactive: list[dict[str, Any]] = []
+        self.pending_proactive_lock = threading.Lock()
+        self.last_barged_heard = ""
+        cfg_init = load_config()
+        self.turn_count = int(cfg_init.get("turn_count") or 0)
+        self.last_turn_ts = float(cfg_init.get("last_turn_ts") or 0.0)
+        self.turn_lock = threading.Lock()
+        self.cos_speaking = False
+        self.voice_state = "idle"
+        self.seen_heartbeat_keys: set[str] = set()
+        self.signal_bus = SignalBus(db_path=self.board.board_db)
+        self.proactive_gate = ProactiveGate()
+        self.app_watcher = AppStreamWatcher(board=self.board)
+        self.last_proactive_event: dict[str, Any] | None = None
+        self.last_proactive_mono: float = 0.0
+        self.last_speaker_score: float | None = None
+        self.rejected_count = 0
+        self.last_rejected: dict[str, Any] | None = None
+
+        self.turn_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.active_cancel = threading.Event()
+        self.recent_transcript: list[dict[str, Any]] = []
+        self._phone_calls_lock = threading.Lock()
+        self._active_phone_calls: dict[str, float] = {}
+        self._seen_phone_turns: dict[str, float] = {}
+        self._face_rpc_lock = threading.Lock()
+        self._face_rpc_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+
+    @property
+    def is_phone_call_active(self) -> bool:
+        now = time.monotonic()
+        with self._phone_calls_lock:
+            expired = [cid for cid, exp in self._active_phone_calls.items() if exp <= now]
+            for cid in expired:
+                self._active_phone_calls.pop(cid, None)
+            return bool(self._active_phone_calls)
+
+    def set_phone_call_active(self, active: bool, call_id: str = "default", ttl_s: float = 120.0) -> bool:
+        raw_cid = (call_id or "").strip()
+        cid = raw_cid or "default"
+        now = time.monotonic()
+        became_active = False
+        became_inactive = False
+        with self._phone_calls_lock:
+            expired = [k for k, exp in self._active_phone_calls.items() if exp <= now]
+            for k in expired:
+                self._active_phone_calls.pop(k, None)
+            was_active = bool(self._active_phone_calls)
+            if active:
+                if cid not in ("default", "unknown"):
+                    self._active_phone_calls.pop("unknown", None)
+                    self._active_phone_calls.pop("default", None)
+                self._active_phone_calls[cid] = now + max(10.0, float(ttl_s))
+                became_active = not was_active
+            else:
+                if not raw_cid or cid in ("*", "all", "manual-clear"):
+                    self._active_phone_calls.clear()
+                else:
+                    self._active_phone_calls.pop(cid, None)
+                    self._active_phone_calls.pop("default", None)
+                    self._active_phone_calls.pop("unknown", None)
+                became_inactive = was_active and not self._active_phone_calls
+            is_now = bool(self._active_phone_calls)
+        if became_active:
+            print(f"[cos] SIP phone call active (call_id={cid[:12]}) — suppressing local room mic", file=sys.stderr, flush=True)
+            try:
+                self.hush()
+            except Exception:
+                pass
+        elif became_inactive:
+            print(f"[cos] SIP phone call ended (call_id={cid[:12]}) — restoring local room mic", file=sys.stderr, flush=True)
+        return is_now
+
+    def claim_phone_turn(self, turn_id: str, ttl_s: float = 180.0) -> bool:
+        """Return True if this turn_id has not been processed recently; False if duplicate."""
+        tid = (turn_id or "").strip()
+        if not tid:
+            return True
+        now = time.monotonic()
+        with self._phone_calls_lock:
+            expired = [k for k, ts in self._seen_phone_turns.items() if now - ts > ttl_s]
+            for k in expired:
+                self._seen_phone_turns.pop(k, None)
+            if tid in self._seen_phone_turns:
+                return False
+            self._seen_phone_turns[tid] = now
+            return True
+
+    @property
+    def is_awake(self) -> bool:
+        return (not self.wake_word) or (time.monotonic() < self.awake_until)
+
+    def wake_now(self, seconds: float | None = None) -> None:
+        base = max(time.monotonic(), self.busy_speaking_until)
+        self.awake_until = base + (seconds if seconds is not None else self.active_window_s)
+
+    def send_face(self, obj: dict[str, Any]) -> None:
+        if not self.face_proc or not self.face_proc.stdin:
+            return
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        with self.face_write_lock:
+            try:
+                self.face_proc.stdin.write(line)
+                self.face_proc.stdin.flush()
+            except Exception as e:
+                print(f"[cos] face write err: {e}", file=sys.stderr, flush=True)
+
+    def speak(self, text: str) -> None:
+        clean = clean_for_speech(text)
+        if not clean:
+            return
+        if self.is_phone_call_active:
+            print(f"[cos] suppressed room TTS during active phone call: {clean[:60]!r}", file=sys.stderr, flush=True)
+            return
+        self.last_spoken_text = (self.last_spoken_text + " " + clean).strip()[-400:]
+        self.last_spoken_at = time.monotonic()
+        self.busy_speaking_until = time.monotonic() + max(1.5, len(clean) / 14.0)
+        self.send_face({"say": clean})
+        self._record("entity", clean)
+
+    def _notify_lamp_voice(self, state: str, rms: float | None = None) -> None:
+        """Fire-and-forget UDP voice state update to living-lamp (:8793) for sub-ms light response."""
+        try:
+            msg = f"voice {state}" + (f" {rms:.3f}" if rms is not None else "") + "\n"
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.sendto(msg.encode("utf-8"), ("127.0.0.1", 8793))
+        except Exception:
+            pass
+
+    def _try_lamp_voice_shortcut(self, text: str) -> str | None:
+        """Handle explicit lamp mode/power voice commands locally in <40 ms without an LLM turn."""
+        low = re.sub(r"[^a-z0-9\s-]", " ", text.lower())
+        low = re.sub(r"\s+", " ", low).strip()
+        if not any(w in low for w in ("lamp", "light", "lights", "black hole", "blackhole", "conway")):
+            return None
+        # Only intercept clear, short lamp directives so richer discussions still reach Chief of Staff.
+        if len(low.split()) > 12:
+            return None
+        payload: dict[str, Any] | None = None
+        reply_msg = ""
+        if re.search(r"\b(turn off|switch off|shut off)\b.*\b(lamp|light)\b|\b(lamp|light) off\b", low):
+            payload, reply_msg = {"power": "off"}, "Lamp off."
+        elif re.search(r"\b(turn on|switch on|wake)\b.*\b(lamp|light)\b|\b(lamp|light) on\b", low):
+            payload, reply_msg = {"power": "on"}, "Lamp on."
+        elif re.search(r"\b(black ?hole|sky mode|m87)\b", low):
+            payload, reply_msg = {"mode": "blackhole"}, "Black hole sky fire mode on."
+        elif re.search(r"\b(conway|game of life)\b", low):
+            payload, reply_msg = {"mode": "conway"}, "Conway Game of Life mode on."
+        elif re.search(r"\b(screen ?sync|screen ?match|tv mode|match (my )?(screen|projector)|sync .*(screen|projector))\b", low):
+            disp = 2 if any(k in low for k in ("second", "2", "projector", "external")) else 1
+            payload, reply_msg = {"mode": "screen", "display": disp}, f"Screen sync on display {disp}."
+        elif re.search(r"\b(music mode|sync .*music|music reactive)\b", low):
+            payload, reply_msg = {"mode": "music"}, "Music reactive mode on."
+        elif re.search(r"\b(campfire)\b", low) and ("lamp" in low or "light" in low):
+            payload, reply_msg = {"mode": "campfire"}, "Campfire mode on."
+        elif re.search(r"\b(aurora)\b", low) and ("lamp" in low or "light" in low):
+            payload, reply_msg = {"mode": "aurora"}, "Aurora mode on."
+        elif re.search(r"\b(ocean)\b", low) and ("lamp" in low or "light" in low):
+            payload, reply_msg = {"mode": "ocean"}, "Ocean mode on."
+        elif re.search(r"\b(focus mode)\b", low) and ("lamp" in low or "light" in low):
+            payload, reply_msg = {"mode": "focus"}, "Focus lighting on."
+        elif re.search(r"\b(living mode|living lamp|organism mode|release the lamp|release lamp|let the lamp wander|auto mode)\b", low):
+            payload, reply_msg = {"mode": "living", "release": True}, "Back to living organism mode."
+        if not payload:
+            return None
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:7881/api/mode",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=1.5):
+                pass
+            return reply_msg
+        except Exception as e:
+            print(f"[cos] lamp shortcut err: {e}", file=sys.stderr, flush=True)
+            return None
+
+    def hush(self) -> None:
+        self.active_cancel.set()
+        self.send_face({"hush": True})
+        self._notify_lamp_voice("idle")
+
+    def _record(self, who: str, text: str) -> None:
+        rec = {
+            "ts": datetime.datetime.now().strftime("%H:%M:%S"),
+            "who": who,
+            "text": text,
+        }
+        self.recent_transcript.append(rec)
+        if len(self.recent_transcript) > 60:
+            self.recent_transcript = self.recent_transcript[-60:]
+        append_journal(f"voice.{who}", {"text": text})
+
+    def _push_live_state_to_face(self) -> None:
+        summary = self.board.compact_state_summary()
+        if summary != self.last_state_sent:
+            self.last_state_sent = summary
+            self.send_face({"state": summary})
+
+    def _start_face(self) -> None:
+        if not self.face_bin or not Path(self.face_bin).exists():
+            raise RuntimeError(f"entity-face binary not found at {self.face_bin}")
+        cmd = [
+            self.face_bin,
+            "--node",
+            "book",
+            "--stt",
+            self.stt_model,
+            "--tts",
+            self.tts_engine,
+            "--voice",
+            self.voice,
+            "--aec-mode",
+            self.aec_mode,
+            "--output-device",
+            self.output_device,
+            "--voiceprint",
+            self.voiceprint_path,
+            "--speaker-threshold",
+            f"{self.speaker_threshold:.2f}",
+            "--turn-check-ms",
+            "500",
+            "--smart-threshold",
+            "0.78",
+            "--end-ms",
+            "950",
+            "--barge-on",
+            "0.52",
+            "--barge-blocks",
+            "2",
+            "--barge-rms",
+            "0.004",
+            "--ack-after",
+            "0",
+            "--no-talker",
+            "--keepalive-s",
+            "180",
+        ]
+        if not self.sys_aec:
+            cmd.append("--no-sys-aec")
+        if not self.speaker_verify:
+            cmd.append("--no-speaker-verify")
+        if self.no_mic:
+            cmd.append("--no-mic")
+        print(f"[cos] starting face: {' '.join(cmd)}", file=sys.stderr, flush=True)
+        self.face_proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        threading.Thread(target=self._read_face_stderr, daemon=True).start()
+        threading.Thread(target=self._read_face_stdout, daemon=True).start()
+
+    def _face_rpc(self, payload: dict[str, Any], timeout_s: float = 12.0) -> dict[str, Any] | None:
+        """Send a synchronous RPC over the warm entity-face stdin/stdout JSON-lines pipe."""
+        if not self.face_proc or self.face_proc.poll() is not None or not self.face_proc.stdin:
+            return None
+        import uuid as _uuid
+        req_id = _uuid.uuid4().hex
+        payload = dict(payload)
+        payload["req_id"] = req_id
+        ev = threading.Event()
+        box: dict[str, Any] = {}
+        with self._face_rpc_lock:
+            self._face_rpc_pending[req_id] = (ev, box)
+        try:
+            self.send_face(payload)
+            if ev.wait(timeout=timeout_s):
+                return box.get("body")
+            return None
+        finally:
+            with self._face_rpc_lock:
+                self._face_rpc_pending.pop(req_id, None)
+
+    def face_transcribe_wav(
+        self, wav_path: str, verify: bool = False, threshold: float | None = None, timeout_s: float = 12.0
+    ) -> dict[str, Any] | None:
+        req: dict[str, Any] = {"transcribe_wav": wav_path, "verify": bool(verify)}
+        if threshold is not None:
+            req["threshold"] = float(threshold)
+        return self._face_rpc(req, timeout_s=timeout_s)
+
+    def face_synth_wav(self, text: str, out_wav: str, timeout_s: float = 12.0) -> dict[str, Any] | None:
+        return self._face_rpc({"synth_wav": text, "out_wav": out_wav}, timeout_s=timeout_s)
+
+    def _read_face_stderr(self) -> None:
+        assert self.face_proc and self.face_proc.stderr
+        for line in self.face_proc.stderr:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+
+    def _read_face_stdout(self) -> None:
+        assert self.face_proc and self.face_proc.stdout
+        for line in self.face_proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            kind = ev.get("kind")
+            body = ev.get("body") or {}
+            if kind == "face.said":
+                ack = (body.get("text") or "").strip()
+                if ack:
+                    self._record("face_ack", ack)
+            elif kind == "you.barged":
+                if self.is_phone_call_active:
+                    continue
+                # Instant full-duplex barge-in abort (Pi AbortController pattern)
+                self.active_cancel.set()
+                self.last_barged_heard = (body.get("heard") or "").strip()
+                print(f"[cos] barge-in abort (heard={self.last_barged_heard!r})", file=sys.stderr, flush=True)
+            elif kind == "you.rejected":
+                self.rejected_count += 1
+                self.last_rejected = {
+                    "ts": datetime.datetime.now().strftime("%H:%M:%S"),
+                    "score": body.get("speaker_score"),
+                    "threshold": body.get("threshold"),
+                    "text": (body.get("text") or "")[:120],
+                }
+                append_journal("voice.rejected", body)
+                print(
+                    f"[cos] speaker-verify rejected (cos={body.get('speaker_score')} < {body.get('threshold')}): {body.get('text')!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif kind in ("face.transcribed", "face.synthesized"):
+                req_id = (body.get("req_id") or "").strip()
+                if req_id:
+                    with self._face_rpc_lock:
+                        waiter = self._face_rpc_pending.get(req_id)
+                    if waiter is not None:
+                        ev, box = waiter
+                        box["body"] = body
+                        ev.set()
+            elif kind == "face.voiceprint":
+                append_journal("voice.voiceprint", body)
+            elif kind == "you.said":
+                if body.get("speaker_score") is not None:
+                    self.last_speaker_score = float(body["speaker_score"])
+                text = (body.get("text") or "").strip()
+                if not text or self.muted or self.is_phone_call_active:
+                    continue
+                elapsed = time.monotonic() - self.last_spoken_at
+                if is_likely_echo(text, self.last_spoken_text, elapsed):
+                    print(f"[cos] filtered likely echo: {text!r}", file=sys.stderr, flush=True)
+                    continue
+                if is_ambient_filler(text, elapsed, self.last_spoken_text.rstrip().endswith("?")):
+                    print(f"[cos] filtered ambient filler: {text!r}", file=sys.stderr, flush=True)
+                    continue
+
+                low_ctrl = re.sub(r"[^a-z\s]", "", text.lower()).strip()
+                if low_ctrl in {"stop", "hush", "be quiet", "shut up", "cancel"}:
+                    if self.last_proactive_event and (time.monotonic() - self.last_proactive_mono <= 45.0):
+                        self.proactive_gate.record_feedback(
+                            source=str(self.last_proactive_event.get("source") or "t3"),
+                            feedback="dismiss",
+                            kind=str(self.last_proactive_event.get("kind") or ""),
+                            reason=f"voice:{low_ctrl}",
+                        )
+                    self.hush()
+                    continue
+
+                lamp_ack = self._try_lamp_voice_shortcut(text)
+                if lamp_ack:
+                    self._record("you", text)
+                    self.speak(lamp_ack)
+                    continue
+
+                woke, stripped = detect_wake_word(text)
+                if self.wake_word and not self.is_awake:
+                    if not woke:
+                        print(f"[cos] standby ignored: {text!r}", file=sys.stderr, flush=True)
+                        continue
+                    self.wake_now()
+                    self.send_face({"chime": "wake"})
+                    if not stripped:
+                        self._record("you", text)
+                        self.speak("Yeah, I'm here.")
+                        continue
+                    text = stripped
+                elif woke:
+                    self.wake_now()
+                    if stripped:
+                        text = stripped
+                else:
+                    self.wake_now()
+
+                # Only cancel an in-flight Chief-of-Staff turn if it is ALREADY speaking (true barge-in).
+                # If it is still thinking, let it finish cleanly so a trailing "uh yeah so" never drops Aryan's request!
+                if self.cos_speaking:
+                    self.active_cancel.set()
+                self.last_user_at = time.monotonic()
+                self._record("you", text)
+                heard_before = (body.get("heard") or self.last_barged_heard or "").strip()
+                self.last_barged_heard = ""
+                self.turn_queue.put(
+                    {
+                        "kind": "user",
+                        "text": text,
+                        "barge_in": bool(body.get("barge_in")) or bool(heard_before),
+                        "heard": heard_before,
+                    }
+                )
+
+    def _watcher_loop(self) -> None:
+        # Seed all deterministic local watchers silently on startup (0 tokens at rest)
+        self.app_watcher.seed()
+        self._push_live_state_to_face()
+        while not self.stop_event.is_set():
+            try:
+                # 1. Internal deterministic watchers publish into the unified SignalBus
+                for ev in self.app_watcher.poll_all():
+                    self.signal_bus.publish(ev)
+                self._push_live_state_to_face()
+
+                # 2. Single consumer: drain ALL pending signals (internal + external POST /api/signals)
+                pending = self.signal_bus.consume_pending(limit=20)
+                if self.proactive and not self.muted and not self.is_phone_call_active and pending:
+                    for ev in pending:
+                        append_journal("stream.event", ev)
+                        allow, reason = self.proactive_gate.should_barge_in(
+                            ev, last_barge_mono=self.last_proactive_mono
+                        )
+                        if not allow:
+                            append_journal("proactive.gated", {"source": ev.get("source"), "kind": ev.get("kind"), "reason": reason})
+                            continue
+                        # Only defer proactive speech while actively talking or within 6s of Aryan speaking
+                        mid_speech = self.cos_speaking or (time.monotonic() - self.last_user_at < 6.0)
+                        if mid_speech:
+                            with self.pending_proactive_lock:
+                                self.pending_proactive.append(ev)
+                                self.pending_proactive = self.pending_proactive[-6:]
+                            print(f"[cos] buffered proactive event while speaking: {ev['source']}:{ev['title']}", file=sys.stderr, flush=True)
+                        else:
+                            self.turn_queue.put({"kind": "proactive", "event": ev})
+                # Flush any deferred proactive events once the room has been quiet >= 8s
+                if self.proactive and not self.muted and not self.is_phone_call_active and not self.cos_speaking and (time.monotonic() - self.last_user_at >= 8.0):
+                    with self.pending_proactive_lock:
+                        if self.pending_proactive:
+                            ev = self.pending_proactive.pop(0)
+                            self.turn_queue.put({"kind": "proactive", "event": ev})
+            except Exception as e:
+                print(f"[cos] watcher err: {e}", file=sys.stderr, flush=True)
+            self.stop_event.wait(2.0)
+
+    def _heartbeat_loop(self) -> None:
+        """Autonomous cross-silo synthesis heartbeat (0 tokens unless >=2 distinct sources or >=3 signals)."""
+        if self.stop_event.wait(SYNTHESIS_INTERVAL_S):
+            return
+        while not self.stop_event.is_set():
+            try:
+                if self.proactive and not self.muted and not self.is_phone_call_active:
+                    recent = self.signal_bus.recent(since_s=SYNTHESIS_INTERVAL_S, limit=15)
+                    sources = sorted({str(e.get("source") or "") for e in recent if e.get("source") and e.get("source") != "synthesis"})
+                    if len(sources) >= 2 or len(recent) >= 3:
+                        ctx = build_cross_silo_synthesis_context(recent)
+                        skey = "synth:" + hashlib.sha256(ctx.encode()).hexdigest()[:12]
+                        if skey not in self.seen_heartbeat_keys:
+                            ev = {
+                                "source": "synthesis",
+                                "kind": "cross_silo_synthesis",
+                                "dedupe_key": skey,
+                                "title": f"Cross-silo ({', '.join(sources)})",
+                                "summary": ctx[:300],
+                                "priority": 0.45,
+                            }
+                            allow, reason = self.proactive_gate.should_barge_in(
+                                ev, last_barge_mono=self.last_proactive_mono
+                            )
+                            if allow:
+                                self.seen_heartbeat_keys.add(skey)
+                                self.turn_queue.put({"kind": "heartbeat", "signals": [ctx], "event": ev})
+                            else:
+                                append_journal("proactive.gated", {"source": "synthesis", "reason": reason})
+            except Exception as e:
+                print(f"[cos] heartbeat err: {e}", file=sys.stderr, flush=True)
+            self.stop_event.wait(SYNTHESIS_INTERVAL_S)
+
+    def _worker_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                item = self.turn_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            # Coalesce rapid back-to-back user utterances + hold dangling mid-sentence pauses
+            if item["kind"] == "user":
+                combined = [item["text"]]
+                barge = item.get("barge_in", False)
+                heard = item.get("heard", "")
+                while True:
+                    # Drain any already-queued user fragments immediately
+                    drained = False
+                    while True:
+                        try:
+                            nxt = self.turn_queue.get_nowait()
+                            if nxt["kind"] == "user":
+                                combined.append(nxt["text"])
+                                drained = True
+                            else:
+                                self.turn_queue.put(nxt)
+                                break
+                        except queue.Empty:
+                            break
+                    cur_text = " ".join(combined).strip()
+                    # Hold up to 1.1s if Aryan paused mid-clause ("Well, I think...", "Um I...", "...so", "Also tell it")
+                    if is_incomplete_clause(cur_text) and len(combined) < 6:
+                        print(f"[cos] holding dangling clause for continuation: {cur_text!r}", file=sys.stderr, flush=True)
+                        try:
+                            nxt = self.turn_queue.get(timeout=1.1)
+                            if nxt["kind"] == "user":
+                                combined.append(nxt["text"])
+                                continue
+                            else:
+                                self.turn_queue.put(nxt)
+                        except queue.Empty:
+                            pass
+                    elif not drained:
+                        break
+                    break
+                utterance = " ".join(combined).strip()
+                # Skip pure filler fragments ("Uh yeah, so", "Um uh") so we don't waste T3 turns
+                u_words = re.findall(r"[a-z0-9]+", utterance.lower())
+                if not u_words or all(w in {"uh", "um", "hm", "hmm", "mm", "mhm", "yeah", "yep", "so", "and", "like", "ok", "okay", "ah", "oh"} for w in u_words):
+                    print(f"[cos] skipped pure-filler utterance: {utterance!r}", file=sys.stderr, flush=True)
+                    continue
+                # Fast local spoken controls (0ms, no LLM needed!)
+                low = re.sub(r"[^a-z\s]", "", utterance.lower()).strip()
+                if low in {"stop", "hush", "be quiet", "shut up", "cancel"}:
+                    self.hush()
+                    continue
+                if low in _SLEEP_PHRASES:
+                    if low in {"mute", "mute yourself"}:
+                        self.muted = True
+                        self.speak("Muted.")
+                    else:
+                        self.awake_until = 0.0
+                        self.speak("Standing by.")
+                    continue
+                fb = detect_proactive_feedback(
+                    utterance,
+                    last_source=str(self.last_proactive_event.get("source")) if self.last_proactive_event else None,
+                    elapsed_s=time.monotonic() - self.last_proactive_mono if self.last_proactive_mono else 999.0,
+                )
+                if fb:
+                    fb_src, fb_kind = fb
+                    self.proactive_gate.record_feedback(source=fb_src, feedback=fb_kind, reason=f"voice:{utterance[:80]}")
+                    if fb_kind == "mute_source":
+                        self.speak(f"Muted {fb_src} alerts.")
+                        continue
+                    if fb_kind == "enable_source":
+                        self.speak(f"Enabled {fb_src} alerts.")
+                        continue
+                    if fb_kind == "dismiss" and len(utterance.split()) <= 5:
+                        self.speak(f"Got it, dialing back {fb_src}.")
+                        continue
+                    if fb_kind == "welcome" and len(utterance.split()) <= 5:
+                        self.speak("Noted.")
+                        continue
+
+                prefix = "[VOICE]"
+                if barge and heard:
+                    prefix += f' [INTERRUPTED; Aryan heard: "{heard}"]'
+
+                # Pi KV-cache optimization: only inject board/model blocks when changed!
+                extra_blocks = []
+                b_blk = self._board_delta_block()
+                if b_blk:
+                    extra_blocks.append(b_blk)
+                if MODEL_MD_PATH.exists():
+                    mt = MODEL_MD_PATH.stat().st_mtime
+                    if mt > self.last_model_mtime:
+                        self.last_model_mtime = mt
+                        try:
+                            extra_blocks.append("[MODEL_UPDATE]\n" + _truncate_clean_markdown(MODEL_MD_PATH.read_text(encoding="utf-8").strip(), MODEL_MAX_CHARS))
+                        except Exception:
+                            pass
+                with self.pending_proactive_lock:
+                    if self.pending_proactive:
+                        ev_lines = [
+                            f"- [{e.get('source', 't3')}] {e.get('title', '')}: {e.get('kind', '')} — {(e.get('summary') or e.get('snippet') or '')[:120]}"
+                            for e in self.pending_proactive
+                        ]
+                        extra_blocks.append("[RECENT_BACKGROUND_EVENTS]\n" + "\n".join(ev_lines))
+                        self.pending_proactive.clear()
+
+                ctx_str = ("\n\n".join(extra_blocks) + "\n\n") if extra_blocks else ""
+                prompt = f"{prefix}\n{ctx_str}Aryan: {utterance}"
+                self._run_cos_turn(prompt, is_proactive=False, user_utterance=utterance)
+
+            elif item["kind"] == "proactive":
+                ev = item.get("event") or item.get("delta") or {}
+                # Wait briefly if user just spoke or speaker is busy
+                if self.cos_speaking or (time.monotonic() - self.last_user_at < 6.0) or not self.turn_queue.empty():
+                    with self.pending_proactive_lock:
+                        self.pending_proactive.append(ev)
+                        self.pending_proactive = self.pending_proactive[-6:]
+                    continue
+                if time.monotonic() < self.busy_speaking_until:
+                    time.sleep(1.5)
+                if not self.turn_queue.empty():
+                    continue
+                self.last_proactive_event = ev
+                self.last_proactive_mono = time.monotonic()
+                src = ev.get("source", "t3")
+                prompt = (
+                    f"[PROACTIVE_EVENT] source={src} kind={ev.get('kind', '')} priority={ev.get('priority', 0.5):.2f}\n"
+                    f"Title: {ev.get('title', '')}\n"
+                    f"Detail: {ev.get('summary') or ev.get('snippet') or '(none)'}\n"
+                    "Speak ONE short executive update if worth interrupting the room, else reply NO_REPLY."
+                )
+                self._run_cos_turn(prompt, is_proactive=True)
+
+            elif item["kind"] == "heartbeat":
+                if self.cos_speaking or (time.monotonic() - self.last_user_at < 10.0) or not self.turn_queue.empty():
+                    continue
+                if item.get("event"):
+                    self.last_proactive_event = item["event"]
+                    self.last_proactive_mono = time.monotonic()
+                sig_txt = "\n\n".join(item.get("signals") or [])
+                prompt = (
+                    f"[AMBIENT_HEARTBEAT]\n{sig_txt}\n\n"
+                    "Act as Aryan's second brain: spot any hidden connection, unblock, or concrete next-step proposal across these silos and speak ONE crisp heads-up ONLY if genuinely valuable right now; otherwise reply exactly NO_REPLY."
+                )
+                self._run_cos_turn(prompt, is_proactive=True)
+
+    def _run_cos_turn(self, prompt: str, is_proactive: bool, user_utterance: str = "") -> None:
+        cancel = threading.Event()
+        self.active_cancel = cancel
+        self.last_spoken_text = ""
+        spoken_any = False
+        done_ev = threading.Event()
+
+        def on_sentence(sent: str) -> None:
+            nonlocal spoken_any
+            if cancel.is_set():
+                return
+            spoken_any = True
+            self.cos_speaking = True
+            self.voice_state = "speaking"
+            self.speak(sent)
+            self.wake_now(45.0 if is_proactive else self.active_window_s)
+
+        self.voice_state = "thinking"
+        self._notify_lamp_voice("thinking")
+
+        # Subtle warm non-verbal chime (no robotic "One sec." spam) if a turn takes >1.1s
+        if not is_proactive:
+            def _slow_chime() -> None:
+                if not done_ev.wait(1.1) and not spoken_any and not cancel.is_set():
+                    self.send_face({"chime": "think"})
+            threading.Thread(target=_slow_chime, daemon=True).start()
+
+        self._maybe_rotate_if_idle()
+
+        try:
+            reply = self.cos.send_and_stream(prompt, on_sentence=on_sentence, cancel_event=cancel, timeout_s=90.0)
+            done_ev.set()
+            if is_proactive and is_no_reply(reply):
+                append_journal("proactive.no_reply", {"prompt_head": prompt[:120]})
+            elif not spoken_any and reply and not cancel.is_set():
+                if is_no_reply(reply):
+                    append_journal("voice.no_reply", {"proactive": is_proactive})
+                else:
+                    self.cos_speaking = True
+                    self.speak(reply)
+                    self.wake_now(45.0 if is_proactive else self.active_window_s)
+            if not is_proactive and user_utterance and reply:
+                # Synchronous atomic SQLite WAL write (<1 ms) BEFORE rotation so turn N is never lost across rotations
+                append_voice_memory(
+                    user_utterance,
+                    reply,
+                    thread_id=self.cos.thread_id if self.cos else "",
+                    channel="room",
+                )
+            self._record_cos_turn()
+        except Exception as e:
+            done_ev.set()
+            print(f"[cos] brain err: {e}", file=sys.stderr, flush=True)
+            if not is_proactive and not cancel.is_set():
+                self.speak("I hit a snag reaching T3. Try again in a second.")
+        finally:
+            self.cos_speaking = False
+            self.voice_state = "listening" if self.is_awake and not self.muted else "idle"
+            if not spoken_any:
+                self._notify_lamp_voice("idle")
+
+    def _board_delta_block(self) -> str:
+        """Return [BOARD_UPDATE] block ONLY when the compact 1-line board actually changed (0 tokens when unchanged)."""
+        board_ctx = self.board.compact_state_summary(max_threads=15, include_excerpts=False)
+        if board_ctx != self.last_board_to_cos:
+            self.last_board_to_cos = board_ctx
+            return f"[BOARD_UPDATE]\n{board_ctx}"
+        return ""
+
+    def _record_cos_turn(self) -> None:
+        """Persist turn_count + last_turn_ts across daemon restarts and rotate at MAX_THREAD_TURNS (N*=45)."""
+        should_rotate = False
+        with self.turn_lock:
+            self.turn_count += 1
+            self.last_turn_ts = time.time()
+            cfg = load_config()
+            cfg["turn_count"] = self.turn_count
+            cfg["last_turn_ts"] = self.last_turn_ts
+            save_config(cfg)
+            if self.turn_count >= MAX_THREAD_TURNS:
+                should_rotate = True
+        if should_rotate:
+            self._rotate_cos_thread_async()
+
+    def _maybe_rotate_if_idle(self) -> None:
+        """If idle >10 min (past Gemini 4 5-min implicit cache TTL) with >=5 turns, rotate before sending."""
+        with self.turn_lock:
+            if self.turn_count < IDLE_ROTATE_MIN_TURNS or self.last_turn_ts <= 0:
+                return
+            idle_s = time.time() - self.last_turn_ts
+            if idle_s < IDLE_ROTATE_SECONDS:
+                return
+        print(f"[cos] idle {int(idle_s)}s >= {int(IDLE_ROTATE_SECONDS)}s with {self.turn_count} turns; pre-rotating cold thread", file=sys.stderr, flush=True)
+        try:
+            cfg = load_config()
+            old_tid = self.cos.thread_id if self.cos else cfg.get("cos_thread_id")
+            fresh = ChiefOfStaffClient.ensure_thread(
+                self.board,
+                provider=cfg.get("provider", "antigravity"),
+                model=cfg.get("model", "gemini-4-neon"),
+                thought=cfg.get("thought_level", "medium"),
+                force_new=True,
+                archive_thread_id=old_tid,
+            )
+            with self.turn_lock:
+                self.cos = fresh
+                self.board.exclude_thread_id = fresh.thread_id
+                self.last_board_to_cos = ""
+                self.turn_count = 0
+                self.last_turn_ts = time.time()
+            print(f"[cos] idle pre-rotated Chief-of-Staff thread -> {fresh.thread_id}", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[cos] idle pre-rotation failed: {e}", file=sys.stderr, flush=True)
+
+    def _rotate_cos_thread_async(self) -> None:
+        """Rolling thread rotation: start a fresh fast thread with warm memory.md after MAX_THREAD_TURNS (45)."""
+        def _rot() -> None:
+            try:
+                cfg = load_config()
+                old_tid = self.cos.thread_id if self.cos else cfg.get("cos_thread_id")
+                fresh = ChiefOfStaffClient.ensure_thread(
+                    self.board,
+                    provider=cfg.get("provider", "antigravity"),
+                    model=cfg.get("model", "gemini-4-neon"),
+                    thought=cfg.get("thought_level", "medium"),
+                    force_new=True,
+                    archive_thread_id=old_tid,
+                )
+                with self.turn_lock:
+                    self.cos = fresh
+                    self.board.exclude_thread_id = fresh.thread_id
+                    self.last_board_to_cos = ""
+                    self.turn_count = 0
+                    self.last_turn_ts = time.time()
+                print(f"[cos] rotated Chief-of-Staff thread -> {fresh.thread_id}", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"[cos] thread rotation failed: {e}", file=sys.stderr, flush=True)
+        threading.Thread(target=_rot, daemon=True).start()
+
+    def _start_http(self) -> None:
+        daemon = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _json(self, code: int, payload: Any) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_body(self) -> dict[str, Any]:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n <= 0:
+                    return {}
+                try:
+                    return json.loads(self.rfile.read(n).decode("utf-8"))
+                except Exception:
+                    return {}
+
+            def _authorized(self) -> bool:
+                client_ip = (self.client_address[0] or "")
+                if client_ip in {"127.0.0.1", "::1"}:
+                    return True
+                auth = (self.headers.get("Authorization") or "").strip()
+                return auth == f"Bearer {daemon.api_token}"
+
+            def do_GET(self) -> None:
+                if not self._authorized():
+                    self._json(401, {"error": "unauthorized"})
+                    return
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/" or path == "/index.html":
+                    raw = CONSOLE_HTML.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif path == "/status":
+                    vp_info = read_voiceprint_summary(Path(daemon.voiceprint_path))
+                    self._json(
+                        200,
+                        {
+                            "ok": True,
+                            "cos_thread_id": daemon.cos.thread_id,
+                            "muted": daemon.muted,
+                            "phone_call_active": daemon.is_phone_call_active,
+                            "wake_word": daemon.wake_word,
+                            "awake": daemon.is_awake,
+                            "awake_remaining_s": max(0, int(daemon.awake_until - time.monotonic())) if daemon.wake_word else -1,
+                            "proactive": daemon.proactive,
+                            "aec_mode": daemon.aec_mode,
+                            "sys_aec": daemon.sys_aec,
+                            "output_device": daemon.output_device,
+                            "speaker_verify": daemon.speaker_verify,
+                            "voiceprint": vp_info,
+                            "speaker_threshold": daemon.speaker_threshold,
+                            "last_speaker_score": daemon.last_speaker_score,
+                            "rejected_count": daemon.rejected_count,
+                            "last_rejected": daemon.last_rejected,
+                            "stt": daemon.stt_model,
+                            "tts": f"{daemon.tts_engine}/{daemon.voice}",
+                            "voice_state": daemon.voice_state,
+                            "face_alive": bool(daemon.face_proc and daemon.face_proc.poll() is None),
+                            "board": daemon.board.snapshot(limit=15),
+                            "transcript": daemon.recent_transcript[-20:],
+                        },
+                    )
+                elif path == "/api/voiceprint":
+                    self._json(200, read_voiceprint_summary(Path(daemon.voiceprint_path)))
+                elif path == "/api/proactive/gate":
+                    self._json(200, daemon.proactive_gate.snapshot())
+                elif path == "/api/signals":
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    lim = max(1, min(100, int((qs.get("limit") or ["25"])[0])))
+                    since_s = float((qs.get("since_s") or ["86400"])[0])
+                    self._json(200, {"signals": daemon.signal_bus.recent(since_s=since_s, limit=lim)})
+                elif path == "/api/board":
+                    self._json(200, {"threads": daemon.board.snapshot(limit=30)})
+                else:
+                    self._json(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                if not self._authorized():
+                    self._json(401, {"error": "unauthorized"})
+                    return
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/api/phone-verify":
+                    # Fast CAM++ speaker verification check for SIP phone barge-in gating
+                    import tempfile
+                    n = int(self.headers.get("Content-Length") or 0)
+                    wav_in = self.rfile.read(n) if n > 0 else b""
+                    if len(wav_in) < 44:
+                        self._json(400, {"error": "empty wav"})
+                        return
+                    if not daemon.speaker_verify or not Path(daemon.voiceprint_path).exists():
+                        self._json(200, {"ok": True, "enrolled": False, "accepted": True, "score": 1.0})
+                        return
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                        tf.write(wav_in)
+                        in_path = tf.name
+                    try:
+                        p_thresh = phone_speaker_threshold(daemon.speaker_threshold)
+                        vres = verify_wav_speaker(daemon.face_bin, in_path, daemon.voiceprint_path, p_thresh, timeout_s=4.0)
+                        if vres.get("enrolled") and not vres.get("accepted"):
+                            print(
+                                f"[cos] phone barge-in verify REJECTED (score={vres.get('score'):.3f} < {vres.get('threshold'):.2f})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        self._json(200, {"ok": True, **vres})
+                    finally:
+                        try:
+                            os.unlink(in_path)
+                        except OSError:
+                            pass
+                    return
+                if path == "/api/phone-turn":
+                    # Full-duplex remote iPhone CallKit bridge endpoint (called by Backdesk entity-sip-bridge)
+                    import concurrent.futures
+                    import tempfile
+                    call_id = (self.headers.get("X-Entity-Call-Id") or "default").strip()
+                    turn_id = (self.headers.get("X-Entity-Turn-Id") or "").strip()
+                    daemon.set_phone_call_active(True, call_id=call_id)
+                    n = int(self.headers.get("Content-Length") or 0)
+                    wav_in = self.rfile.read(n) if n > 0 else b""
+                    if len(wav_in) < 44:
+                        self._json(400, {"error": "empty wav"})
+                        return
+                    if turn_id and not daemon.claim_phone_turn(turn_id):
+                        print(f"[cos] ignored duplicate phone-turn turn_id={turn_id[:12]}", file=sys.stderr, flush=True)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "audio/wav")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                        tf.write(wav_in)
+                        in_path = tf.name
+                    out_path = in_path + ".reply.wav"
+                    try:
+                        t_turn = time.monotonic()
+                        # Prefer warm already-loaded entity-face ANE STT (+ CAM++ verify); fallback to subprocess only if face is down.
+                        p_thresh = phone_speaker_threshold(daemon.speaker_threshold)
+                        do_verify = daemon.speaker_verify and Path(daemon.voiceprint_path).exists()
+                        warm_stt = daemon.face_transcribe_wav(in_path, verify=do_verify, threshold=p_thresh, timeout_s=12.0)
+                        stt_warm = bool(warm_stt and warm_stt.get("ok"))
+                        if stt_warm and warm_stt is not None:
+                            heard = (warm_stt.get("text") or "").strip()
+                            sv = warm_stt.get("sv") or {"enrolled": False, "accepted": True, "score": 1.0, "threshold": p_thresh}
+                        else:
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                                fut_stt = pool.submit(
+                                    subprocess.run,
+                                    [daemon.face_bin, "--stt", daemon.stt_model, "--transcribe", in_path],
+                                    capture_output=True, text=True, timeout=15,
+                                )
+                                fut_sv = (
+                                    pool.submit(verify_wav_speaker, daemon.face_bin, in_path, daemon.voiceprint_path, p_thresh, 6.0)
+                                    if do_verify
+                                    else None
+                                )
+                                tr = fut_stt.result()
+                                sv = fut_sv.result() if fut_sv is not None else {"enrolled": False, "accepted": True, "score": 1.0, "threshold": p_thresh}
+                            heard_raw = (tr.stdout or "").strip()
+                            heard = re.sub(r"^\[[^\]]+\]\s*", "", heard_raw).strip()
+                        t_stt_ms = int((time.monotonic() - t_turn) * 1000)
+
+                        if sv.get("enrolled") and not sv.get("accepted"):
+                            score = float(sv.get("score", 0.0))
+                            th = float(sv.get("threshold", p_thresh))
+                            append_journal(
+                                "voice.phone_speaker_rejected",
+                                {"text": heard, "score": score, "threshold": th, "call_id": call_id},
+                            )
+                            print(
+                                f"[cos] phone speaker-verify REJECTED (cos={score:.3f} < {th:.2f}): {heard!r}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            self.send_response(200)
+                            self.send_header("Content-Type", "audio/wav")
+                            self.send_header("X-Entity-Speaker-Rejected", "1")
+                            self.send_header("X-Entity-Speaker-Score", f"{score:.3f}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        if sv.get("enrolled"):
+                            daemon.last_speaker_score = float(sv.get("score", 1.0))
+
+                        if not heard:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "audio/wav")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        daemon._record("you_phone", heard)
+                        daemon._maybe_rotate_if_idle()
+                        b_blk = daemon._board_delta_block()
+                        ctx_str = f"{b_blk}\n\n" if b_blk else ""
+                        prompt = f"[VOICE] [PHONE_CALL]\n{ctx_str}Aryan: {heard}"
+                        t_llm0 = time.monotonic()
+                        reply = daemon.cos.send_and_stream(prompt, on_sentence=lambda _s: None, cancel_event=threading.Event(), timeout_s=45.0)
+                        t_llm_ms = int((time.monotonic() - t_llm0) * 1000)
+                        clean_reply = clean_for_speech(reply)
+                        if not clean_reply or is_no_reply(clean_reply):
+                            self.send_response(200)
+                            self.send_header("Content-Type", "audio/wav")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        daemon._record("entity_phone", clean_reply)
+                        append_voice_memory(
+                            heard,
+                            clean_reply,
+                            thread_id=daemon.cos.thread_id if daemon.cos else "",
+                            channel="phone",
+                        )
+                        daemon._record_cos_turn()
+                        # Prefer warm already-loaded entity-face Phonon-31M TTS; fallback to subprocess only if face is down.
+                        t_tts0 = time.monotonic()
+                        warm_tts = daemon.face_synth_wav(clean_reply, out_path, timeout_s=12.0)
+                        tts_warm = bool(warm_tts and warm_tts.get("ok") and Path(out_path).exists())
+                        if not tts_warm:
+                            p_tts = subprocess.Popen(
+                                [daemon.face_bin, "--no-mic", "--tts", daemon.tts_engine, "--voice", daemon.voice,
+                                 "--ack-after", "0", "--no-talker", "--keepalive-s", "0", "--out-wav", out_path],
+                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                            )
+                            assert p_tts.stdin
+                            p_tts.stdin.write(json.dumps({"say": clean_reply}) + "\n")
+                            p_tts.stdin.flush()
+                            p_tts.stdin.close()
+                            p_tts.wait(timeout=15)
+                        t_tts_ms = int((time.monotonic() - t_tts0) * 1000)
+                        t_tot_ms = int((time.monotonic() - t_turn) * 1000)
+                        print(
+                            f"[cos] phone-turn timings: stt={t_stt_ms}ms({'warm' if stt_warm else 'cold'}) "
+                            f"llm={t_llm_ms}ms tts={t_tts_ms}ms({'warm' if tts_warm else 'cold'}) total={t_tot_ms}ms",
+                            file=sys.stderr, flush=True,
+                        )
+                        wav_out = Path(out_path).read_bytes() if Path(out_path).exists() else b""
+                        try:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "audio/wav")
+                            self.send_header("X-Entity-Reply", clean_reply[:240].encode("ascii", "ignore").decode("ascii"))
+                            self.send_header("Content-Length", str(len(wav_out)))
+                            self.end_headers()
+                            self.wfile.write(wav_out)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                    finally:
+                        for fp in (in_path, out_path):
+                            try:
+                                os.unlink(fp)
+                            except OSError:
+                                pass
+                    return
+                body = self._read_body()
+                if path == "/api/ask-sync":
+                    txt = (body.get("text") or "").strip()
+                    if not txt:
+                        self._json(400, {"error": "empty text"})
+                        return
+                    daemon._record("you_text", txt)
+                    daemon._maybe_rotate_if_idle()
+                    b_blk = daemon._board_delta_block()
+                    ctx_str = f"{b_blk}\n\n" if b_blk else ""
+                    prompt = f"[VOICE] [SIP_TEXT]\n{ctx_str}Aryan: {txt}"
+                    reply = daemon.cos.send_and_stream(prompt, on_sentence=lambda _s: None, cancel_event=threading.Event(), timeout_s=45.0)
+                    clean_reply = clean_for_speech(reply)
+                    daemon._record("entity_text", clean_reply)
+                    append_voice_memory(
+                        txt,
+                        clean_reply,
+                        thread_id=daemon.cos.thread_id if daemon.cos else "",
+                        channel="text",
+                    )
+                    daemon._record_cos_turn()
+                    self._json(200, {"ok": True, "reply": clean_reply})
+                elif path == "/api/say":
+                    txt = (body.get("text") or "").strip()
+                    if txt:
+                        daemon.speak(txt)
+                    self._json(200, {"ok": True})
+                elif path == "/api/ask":
+                    txt = (body.get("text") or "").strip()
+                    if txt:
+                        daemon.wake_now()
+                        daemon.active_cancel.set()
+                        daemon._record("you", txt)
+                        daemon.turn_queue.put({"kind": "user", "text": txt, "barge_in": False, "heard": ""})
+                    self._json(200, {"ok": True})
+                elif path == "/api/hush":
+                    daemon.hush()
+                    self._json(200, {"ok": True})
+                elif path == "/api/phone-state":
+                    active = bool(body.get("active", False))
+                    call_id = str(body.get("call_id") or "")
+                    is_active = daemon.set_phone_call_active(active, call_id=call_id)
+                    self._json(200, {"ok": True, "phone_call_active": is_active})
+                elif path == "/api/mute":
+                    daemon.muted = bool(body.get("muted", True))
+                    self._json(200, {"ok": True, "muted": daemon.muted})
+                elif path == "/api/wake":
+                    daemon.wake_now()
+                    self._json(200, {"ok": True, "awake": daemon.is_awake})
+                elif path == "/api/mode":
+                    if "wake_word" in body:
+                        daemon.wake_word = bool(body["wake_word"])
+                    self._json(200, {"ok": True, "wake_word": daemon.wake_word, "awake": daemon.is_awake})
+                elif path == "/api/voiceprint/reload":
+                    daemon.send_face({"reload_voiceprint": True})
+                    self._json(200, {"ok": True, "voiceprint": read_voiceprint_summary(Path(daemon.voiceprint_path))})
+                elif path == "/api/voiceprint/enroll-last":
+                    daemon.send_face({"enroll_last": True})
+                    self._json(200, {"ok": True})
+                elif path == "/api/voiceprint/threshold":
+                    th = float(body.get("threshold", daemon.speaker_threshold))
+                    daemon.speaker_threshold = max(0.15, min(0.85, th))
+                    daemon.send_face({"speaker_threshold": daemon.speaker_threshold})
+                    self._json(200, {"ok": True, "speaker_threshold": daemon.speaker_threshold})
+                elif path == "/api/proactive/feedback":
+                    src = str(body.get("source") or (daemon.last_proactive_event.get("source") if daemon.last_proactive_event else "t3"))
+                    fb = str(body.get("feedback") or "dismiss")
+                    qh = body.get("quiet_hours") if "quiet_hours" in body else None
+                    rec = daemon.proactive_gate.record_feedback(
+                        source=src,
+                        feedback=fb,
+                        kind=str(body.get("kind") or ""),
+                        reason=str(body.get("reason") or "api"),
+                        quiet_hours=qh,
+                    )
+                    self._json(200, {"ok": True, "record": rec, "gate": daemon.proactive_gate.snapshot()})
+                elif path == "/api/signals":
+                    if not body.get("title") and not body.get("summary"):
+                        self._json(400, {"error": "title or summary required"})
+                        return
+                    sig = daemon.signal_bus.publish(body)
+                    self._json(200, {"ok": True, "accepted": sig is not None, "signal": sig})
+                else:
+                    self._json(404, {"error": "not found"})
+
+        class ReusableTCPServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        srv = ReusableTCPServer((self.bind_host, self.port), Handler)
+        print(f"[cos] control API listening on http://{self.bind_host}:{self.port}/status", file=sys.stderr, flush=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def run(self) -> None:
+        self._start_face()
+        self._start_http()
+        threading.Thread(target=self._watcher_loop, daemon=True).start()
+        threading.Thread(target=self._heartbeat_loop, daemon=True).start()
+        threading.Thread(target=self._worker_loop, daemon=True).start()
+
+        def handle_sig(signum: int, _frame: Any) -> None:
+            print(f"[cos] signal {signum}, shutting down", file=sys.stderr, flush=True)
+            self.stop_event.set()
+            if self.face_proc and self.face_proc.poll() is None:
+                self.face_proc.terminate()
+
+        signal.signal(signal.SIGINT, handle_sig)
+        signal.signal(signal.SIGTERM, handle_sig)
+
+        # Greet briefly once face is warm
+        time.sleep(2.0)
+        if not self.stop_event.is_set():
+            self.wake_now(self.active_window_s)
+            self.speak("Entity online. I'm listening.")
+
+        while not self.stop_event.is_set():
+            if self.face_proc and self.face_proc.poll() is not None:
+                rc = self.face_proc.returncode
+                delay = 0.4 if rc == 75 else 3.0
+                reason = "audio route changed" if rc == 75 else f"rc={rc}"
+                print(f"[cos] entity-face exited ({reason}), restarting in {delay:.1f}s...", file=sys.stderr, flush=True)
+                self.stop_event.wait(delay)
+                if not self.stop_event.is_set():
+                    self._start_face()
+                    self.last_state_sent = ""
+                    self._push_live_state_to_face()
+            self.stop_event.wait(0.3)
+
+
+CONSOLE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Entity · Chief of Staff</title>
+<style>
+  :root { --bg:#0A0B0D; --panel:#12141A; --line:#20242D; --ink:#F4F0EA; --muted:#8E95A2; --blue:#52B2FF; --green:#7EC8A4; --amber:#E0B472; --red:#FF4260; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif; padding:18px; max-width:780px; margin:0 auto; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:18px; }
+  .id { display:flex; align-items:center; gap:10px; font-weight:600; letter-spacing:.02em; }
+  .orb { width:12px; height:12px; border-radius:999px; background:var(--blue); box-shadow:0 0 14px var(--blue); }
+  .orb.muted { background:var(--red); box-shadow:0 0 10px var(--red); }
+  .controls { display:flex; gap:8px; }
+  button { background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:8px 13px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--blue); }
+  button.danger { border-color:#442029; color:var(--red); }
+  .ask { display:flex; gap:8px; margin-bottom:18px; }
+  input { flex:1; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:12px; padding:11px 14px; font:inherit; outline:none; }
+  input:focus { border-color:var(--blue); }
+  .grid { display:grid; grid-template-columns:1fr; gap:14px; }
+  @media (min-width:700px) { .grid { grid-template-columns:1.1fr .9fr; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:14px; }
+  h2 { margin:0 0 10px; font-size:11px; text-transform:uppercase; letter-spacing:.09em; color:var(--muted); }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 0; border-top:1px solid #191C24; }
+  .row:first-of-type { border-top:0; }
+  .tag { font-size:11px; padding:2px 7px; border-radius:999px; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
+  .tag.running { color:var(--blue); border-color:#1e3a52; }
+  .tag.waiting { color:var(--amber); border-color:#4a3b1f; }
+  .tag.failed { color:var(--red); border-color:#4a2028; }
+  .proj { font-size:11px; color:var(--muted); }
+  .msg { padding:6px 0; border-top:1px solid #191C24; }
+  .msg:first-of-type { border-top:0; }
+  .who { font-size:11px; color:var(--muted); margin-right:6px; }
+  .who.you { color:var(--blue); }
+  .who.entity { color:var(--green); }
+</style>
+</head>
+<body>
+  <header>
+    <div class="id"><span id="orb" class="orb"></span><span>Entity · Room Chief of Staff</span><span id="meta" class="proj"></span></div>
+    <div class="controls">
+      <button id="modeBtn" onclick="toggleMode()">Wake: Entity</button>
+      <button onclick="post('/api/say',{text:'Entity loud and clear.'})">Test Audio</button>
+      <button id="muteBtn" onclick="toggleMute()">Mute</button>
+      <button class="danger" onclick="post('/api/hush',{})">Hush</button>
+    </div>
+  </header>
+  <form class="ask" onsubmit="sendAsk(event)">
+    <input id="q" placeholder="Speak to the room speaker or type a command to Entity…" autocomplete="off" />
+    <button type="submit">Send</button>
+  </form>
+  <div class="grid">
+    <section><h2>Live T3 Board</h2><div id="board"></div></section>
+    <section><h2>Live Room Call</h2><div id="log"></div></section>
+  </div>
+<script>
+let muted = false, wakeWord = true;
+async function post(u, b) { await fetch(u, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(b)}); refresh(); }
+function toggleMute() { post('/api/mute', {muted: !muted}); }
+function toggleMode() { post('/api/mode', {wake_word: !wakeWord}); }
+function sendAsk(e) { e.preventDefault(); const el = document.getElementById('q'); const t = el.value.trim(); if (!t) return; el.value=''; post('/api/ask', {text:t}); }
+async function refresh() {
+  try {
+    const r = await fetch('/status'); const d = await r.json();
+    muted = !!d.muted;
+    wakeWord = !!d.wake_word;
+    document.getElementById('orb').className = 'orb' + (muted ? ' muted' : '');
+    document.getElementById('muteBtn').textContent = muted ? 'Unmute' : 'Mute';
+    document.getElementById('modeBtn').textContent = wakeWord ? (d.awake ? `Active (${d.awake_remaining_s}s)` : 'Standby ("Entity")') : 'Always Open';
+    document.getElementById('meta').textContent = (d.tts || '') + (d.face_alive ? ' · live' : ' · offline');
+    document.getElementById('board').innerHTML = (d.board || []).slice(0, 12).map(t => {
+      const cls = t.pending_reqs > 0 ? 'waiting' : (t.status === 'running' ? 'running' : (t.status === 'failed' ? 'failed' : ''));
+      const lbl = t.pending_reqs > 0 ? 'NEEDS YOU' : t.status;
+      return `<div class="row"><div><div>${esc(t.title)}</div><div class="proj">${esc(t.project)}</div></div><span class="tag ${cls}">${esc(lbl)}</span></div>`;
+    }).join('') || '<div class="proj">No active threads.</div>';
+    document.getElementById('log').innerHTML = (d.transcript || []).slice().reverse().map(m =>
+      `<div class="msg"><span class="who ${esc(m.who)}">${esc(m.ts)} ${esc(m.who)}</span>${esc(m.text)}</div>`
+    ).join('') || '<div class="proj">Listening on room speaker…</div>';
+  } catch {}
+}
+function esc(s){ return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>
+"""
+
+# --------------------------------------------------------------------------- CLI
+
+def cmd_emit(args: argparse.Namespace) -> int:
+    meta: dict[str, Any] = {}
+    if args.meta:
+        try:
+            meta = json.loads(args.meta)
+        except json.JSONDecodeError as e:
+            print(f"invalid --meta JSON: {e}", file=sys.stderr)
+            return 1
+    payload: dict[str, Any] = {
+        "source": args.source,
+        "kind": args.kind,
+        "title": args.title,
+        "summary": args.summary,
+        "priority": args.priority,
+        "meta": meta,
+    }
+    if args.dedupe_key:
+        payload["dedupe_key"] = args.dedupe_key
+
+    # Try live daemon HTTP API first; fall back to direct local SignalBus write if offline
+    import urllib.request
+
+    url = f"http://127.0.0.1:{args.port}/api/signals"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            print(resp.read().decode("utf-8"))
+            return 0
+    except Exception:
+        pass
+
+    bus = SignalBus()
+    sig = bus.publish(payload)
+    print(json.dumps({"ok": True, "accepted": sig is not None, "signal": sig, "offline": True}))
+    return 0
+
+
+def cmd_signals(args: argparse.Namespace) -> int:
+    bus = SignalBus()
+    items = bus.recent(since_s=args.since_s, limit=args.limit)
+    if args.json:
+        print(json.dumps(items, indent=2))
+        return 0
+    if not items:
+        print("No recent signals on the bus.")
+        return 0
+    print(f"{'TIME':<9} {'SOURCE':<12} {'PRIO':<5} {'TITLE'}")
+    print("-" * 78)
+    for it in items:
+        ts_str = datetime.datetime.fromtimestamp(it["ts"]).strftime("%H:%M:%S")
+        print(f"{ts_str:<9} {it['source'][:11]:<12} {it['priority']:<5.2f} {it['title'][:48]}")
+    return 0
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    gate = ProactiveGate()
+    if args.feedback:
+        gate.record_feedback(source=args.source, feedback=args.feedback, reason="cli")
+    snap = gate.snapshot()
+    if args.json:
+        print(json.dumps(snap, indent=2))
+        return 0
+    print(f"Global threshold: {snap['global_threshold']}  Min gap: {snap['min_gap_s']}s  Quiet hours: {snap['quiet_hours']}")
+    print(f"{'SOURCE':<12} {'ENABLED':<9} {'THRESH':<8} {'WELCOMED':<9} {'DISMISSED'}")
+    print("-" * 52)
+    for src, cfg in snap["sources"].items():
+        print(f"{src:<12} {str(cfg['enabled']):<9} {cfg['threshold']:<8.2f} {cfg['welcomed']:<9} {cfg['dismissed']}")
+    return 0
+
+
+def cmd_board(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    board = T3Board(exclude_thread_id=cfg.get("cos_thread_id"))
+    items = board.snapshot(limit=args.limit)
+    if args.json:
+        print(json.dumps(items, indent=2))
+        return 0
+    if not items:
+        print("No active top-level T3 threads.")
+        return 0
+    print(f"{'STATUS':<11} {'REQ':<4} {'PROJECT':<24} {'THREAD'}")
+    print("-" * 82)
+    for it in items:
+        req = f"!{it['pending_reqs']}" if it["pending_reqs"] else "-"
+        print(f"{it['status']:<11} {req:<4} {it['project'][:23]:<24} {it['title'][:42]} ({it['thread_id'][:8]})")
+    return 0
+
+
+def cmd_say(args: argparse.Namespace) -> int:
+    text = " ".join(args.text).strip()
+    if not text:
+        return 1
+    # Try running daemon first
+    import urllib.request
+
+    url = f"http://127.0.0.1:{args.port}/api/say"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"text": text}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0):
+            return 0
+    except Exception:
+        pass
+
+    face = find_face_bin()
+    if not face:
+        print("entity-face binary not built yet.", file=sys.stderr)
+        return 1
+    p = subprocess.Popen(
+        [face, "--no-mic", "--tts", args.tts, "--voice", args.voice, "--ack-after", "0", "--keepalive-s", "0"],
+        stdin=subprocess.PIPE,
+        text=True,
+    )
+    assert p.stdin
+    p.stdin.write(json.dumps({"say": text}) + "\n")
+    p.stdin.flush()
+    time.sleep(max(3.0, len(text) / 11.0 + 1.5))
+    p.stdin.close()
+    p.wait(timeout=10)
+    return 0
+
+
+def cmd_setup_thread(args: argparse.Namespace) -> int:
+    board = T3Board()
+    cos = ChiefOfStaffClient.ensure_thread(
+        board,
+        provider=args.provider,
+        model=args.model,
+        thought=args.thought,
+        force_new=args.force,
+    )
+    print(f"Chief-of-Staff thread ready: {cos.thread_id}")
+    return 0
+
+
+def cmd_enroll(args: argparse.Namespace) -> int:
+    face = find_face_bin()
+    if not face:
+        print("entity-face binary not built yet.", file=sys.stderr)
+        return 1
+    cmd = [face, "--voiceprint", args.voiceprint, "--aec-mode", args.aec_mode]
+    if args.no_sys_aec:
+        cmd.append("--no-sys-aec")
+    if args.replace:
+        cmd.append("--replace-voiceprint")
+    if args.replace_domain:
+        cmd.append("--replace-domain")
+    if args.domain:
+        cmd += ["--enroll-domain", args.domain]
+    if args.threshold is not None:
+        cmd += ["--speaker-threshold", f"{args.threshold:.2f}"]
+    if args.wav:
+        for w in args.wav:
+            cmd += ["--enroll-voice", w]
+    elif args.verify:
+        for w in args.verify:
+            cmd += ["--verify-wav", w]
+    else:
+        if not args.domain:
+            cmd += ["--enroll-domain", "room-mic"]
+        cmd += ["--enroll-mic", str(args.seconds)]
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        return r.returncode
+    # Notify any running entity-cos daemon to hot-reload the updated voiceprint!
+    if not args.verify:
+        import urllib.request
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{args.port}/api/voiceprint/reload",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0):
+                print("Live entity-cos daemon reloaded updated voiceprint.")
+        except Exception:
+            pass
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    board = T3Board()
+    cos = ChiefOfStaffClient.ensure_thread(
+        board,
+        provider=args.provider,
+        model=args.model,
+        thought=args.thought,
+    )
+    board.exclude_thread_id = cos.thread_id
+    face_bin = find_face_bin()
+    daemon = EntityCosDaemon(
+        cos=cos,
+        board=board,
+        face_bin=face_bin,
+        stt_model=args.stt,
+        tts_engine=args.tts,
+        voice=args.voice,
+        no_mic=args.no_mic,
+        aec_mode=args.aec_mode,
+        sys_aec=not args.no_sys_aec,
+        output_device=args.output_device,
+        speaker_verify=not args.no_speaker_verify,
+        voiceprint_path=args.voiceprint,
+        speaker_threshold=args.speaker_threshold,
+        proactive=not args.no_proactive,
+        wake_word=args.wake_word,
+        port=args.port,
+        bind_host=args.bind,
+    )
+    daemon.run()
+    return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    tl = CosTurnLog()
+    if args.sql:
+        rows = tl.query_sql(args.sql)
+    elif args.search:
+        rows = tl.search_fts(args.search, limit=args.limit)
+    else:
+        rows = tl.recent_turns(limit=args.limit)
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("(no turns recorded)")
+        return 0
+    for r in rows:
+        if "user_raw" in r and "assistant_raw" in r:
+            local_ts = datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M")
+            print(f"[#{r['id']} {local_ts} | {r.get('channel', 'room')}]")
+            print(f"  Aryan:  {r['user_raw']}")
+            print(f"  Entity: {r['assistant_raw']}")
+        else:
+            print(json.dumps(r, ensure_ascii=False))
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="entity-cos", description="Entity Quiet Chief-of-Staff & Room Voice Daemon")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pb = sub.add_parser("board", help="Show deterministic top-level T3 Board")
+    pb.add_argument("--json", action="store_true")
+    pb.add_argument("-n", "--limit", type=int, default=20)
+    pb.set_defaults(func=cmd_board)
+
+    pg = sub.add_parser("gate", help="Inspect or calibrate the proactive barge-in gate")
+    pg.add_argument("--json", action="store_true")
+    pg.add_argument("--source", default="t3", choices=list(PROACTIVE_SOURCES))
+    pg.add_argument("--feedback", choices=["welcome", "dismiss", "mute_source", "enable_source"])
+    pg.set_defaults(func=cmd_gate)
+
+    pem = sub.add_parser("emit", help="Publish a normalized signal onto the unified local SignalBus")
+    pem.add_argument("--source", required=True, help="Signal source (e.g. deals, google_sync, t3, calendar, mail, imsg, health)")
+    pem.add_argument("--kind", default="event", help="Event kind (e.g. price_drop, sync_complete)")
+    pem.add_argument("--title", required=True, help="Short human-readable title")
+    pem.add_argument("--summary", default="", help="Concise 1-line detail")
+    pem.add_argument("--priority", type=float, default=0.60, help="Urgency priority in [0.0, 1.0]")
+    pem.add_argument("--dedupe-key", default="", help="Optional deterministic dedupe key")
+    pem.add_argument("--meta", default="", help="Optional JSON metadata object")
+    pem.add_argument("--port", type=int, default=DEFAULT_PORT)
+    pem.set_defaults(func=cmd_emit)
+
+    psig = sub.add_parser("signals", help="Inspect recent signals on the unified SignalBus")
+    psig.add_argument("-n", "--limit", type=int, default=20)
+    psig.add_argument("--since-s", type=float, default=86400.0)
+    psig.add_argument("--json", action="store_true")
+    psig.set_defaults(func=cmd_signals)
+
+    phist = sub.add_parser("history", help="Query immutable verbatim Chief-of-Staff turn log (recent, FTS5 search, or read-only SQL)")
+    phist.add_argument("-n", "--limit", type=int, default=12)
+    phist.add_argument("--search", default="", help="FTS5 search query over verbatim turns")
+    phist.add_argument("--sql", default="", help="Read-only SQL query against cos_turns / cos_turns_fts")
+    phist.add_argument("--json", action="store_true")
+    phist.set_defaults(func=cmd_history)
+
+    ps = sub.add_parser("say", help="Speak text aloud on the room speaker")
+    ps.add_argument("text", nargs="+")
+    ps.add_argument("--tts", default="phonon")
+    ps.add_argument("--voice", default="en_us_Easton")
+    ps.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ps.set_defaults(func=cmd_say)
+
+    pt = sub.add_parser("setup-thread", help="Create or verify the dedicated Chief-of-Staff T3 thread")
+    pt.add_argument("--provider", default="antigravity")
+    pt.add_argument("--model", default="gemini-4-neon")
+    pt.add_argument("--thought", default="medium")
+    pt.add_argument("--force", action="store_true")
+    pt.set_defaults(func=cmd_setup_thread)
+
+    pe = sub.add_parser("enroll", help="Enroll or verify Aryan's local CAM++ speaker voiceprint")
+    pe.add_argument("--seconds", type=float, default=25.0, help="Seconds of live room-mic recording to enroll (default: 25s)")
+    pe.add_argument("--domain", default=None, help="Acoustic domain tag (e.g. room-mic, near-field, phone, voice-memo; default: room-mic for live mic)")
+    pe.add_argument("--aec-mode", default="aec3", choices=["aec3", "localvqe", "speex", "vpio", "off"], help="Echo cancellation mode for live mic enrollment (default: aec3, matching entity-cos run)")
+    pe.add_argument("--no-sys-aec", action="store_true", help="Disable macOS system-audio process tap reference during live mic enrollment")
+    pe.add_argument("--wav", nargs="+", help="One or more audio files (WAV/M4A) to enroll instead of live mic")
+    pe.add_argument("--verify", nargs="+", help="Verify one or more audio files against the enrolled voiceprint")
+    pe.add_argument("--replace", action="store_true", help="Replace all existing voiceprint clips instead of appending")
+    pe.add_argument("--replace-domain", action="store_true", help="Replace only clips in the target domain (preserves other domains like phone/voice-memo)")
+    pe.add_argument("--threshold", type=float, default=None, help="Cosine similarity threshold (default: 0.52)")
+    pe.add_argument("--voiceprint", default=str(VOICEPRINT_PATH))
+    pe.add_argument("--port", type=int, default=DEFAULT_PORT)
+    pe.set_defaults(func=cmd_enroll)
+
+    pr = sub.add_parser("run", help="Run the full room-speaker Chief-of-Staff daemon")
+    pr.add_argument("--stt", default="phonon25", choices=["v3", "phonon25", "phonon2", "bark3", "bark3-clean"])
+    pr.add_argument("--tts", default="phonon", choices=["phonon", "kokoro"])
+    pr.add_argument("--voice", default="en_us_Easton")
+    pr.add_argument("--provider", default="antigravity")
+    pr.add_argument("--model", default="gemini-4-neon")
+    pr.add_argument("--thought", default="medium")
+    pr.add_argument("--no-mic", action="store_true")
+    pr.add_argument("--aec-mode", default="aec3", choices=["aec3", "localvqe", "speex", "vpio", "off"], help="Echo cancellation mode (default: WebRTC M156 aec3)")
+    pr.add_argument("--output-device", default="aux", help="Entity TTS output device (default: aux -> External Headphones; falls back to system default if unplugged)")
+    pr.add_argument("--no-sys-aec", action="store_true", help="Disable macOS system-audio process tap reference (use TTS-only reference)")
+    pr.add_argument("--no-speaker-verify", action="store_true", help="Disable local CAM++ speaker verification")
+    pr.add_argument("--voiceprint", default=str(VOICEPRINT_PATH), help="Path to CAM++ voiceprint JSON")
+    pr.add_argument("--speaker-threshold", type=float, default=0.48, help="CAM++ cosine similarity threshold (default: 0.48)")
+    pr.add_argument("--wake-word", action="store_true", help="Require 'Entity'/'Jarvis' wake word (off by default: always-on living presence)")
+    pr.add_argument("--no-proactive", action="store_true")
+    pr.add_argument("--port", type=int, default=DEFAULT_PORT)
+    pr.add_argument("--bind", default="0.0.0.0", help="Bind address (loopback is unauthenticated; LAN/Tailscale requires Bearer token)")
+    pr.set_defaults(func=cmd_run)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

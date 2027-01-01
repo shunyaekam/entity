@@ -1,0 +1,12 @@
+{
+  "meeting_number": "12345678901",
+  "meeting_passcode": "replace-me",
+  "display_name": "Meditation playback",
+  "recording": "/opt/zoom-meditation/mock.mp4",
+  "timezone": "America/Toronto",
+  "playback_time": "05:55",
+  "join_timeout_seconds": 120,
+  "max_start_lateness_seconds": 10,
+  "discussion_seconds": 300,
+  "headless": false
+}

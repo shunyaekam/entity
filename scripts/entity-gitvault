@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""
+entity-gitvault — Out-of-band Git Vault adjacent to Nextcloud on Backdesk.
+
+Moves `.git/` directories out of Nextcloud-mounted `/home/user01/Mac-Live/Documents/`
+into `/home/user01/Mac-Live/.gitvault/<relpath>.git` and replaces `.git` with a pure
+relative `gitdir:` pointer file that resolves identically on both Linux (Backdesk)
+and macOS (via NFS autofs mount `~/Backdesk`).
+
+Nextcloud never sees `.git/` objects, lockfiles, packs, or T3 checkpoints again —
+while keeping 100% of working-tree files live in Nextcloud with zero local store.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MAC_LIVE = Path("/home/user01/Mac-Live")
+DOCS_ROOT = MAC_LIVE / "Documents"
+VAULT_ROOT = MAC_LIVE / ".gitvault"
+PRUNE_DIRS = {
+    ".git", ".gitvault", "node_modules", "target", ".venv", "venv",
+    "__pycache__", ".next", ".cache", "Library", ".Trash",
+    "01_Media", "06_Memory", "00_Inbox", "dist", "build", ".build", "Pods",
+}
+
+
+def find_dotgit_dirs(root: Path) -> list[Path]:
+    found: list[Path] = []
+    base_depth = len(root.parts)
+    for dirpath, dirnames, _ in os.walk(root):
+        if len(Path(dirpath).parts) - base_depth >= 7:
+            dirnames[:] = []
+        p = Path(dirpath)
+        if ".git" in dirnames:
+            git_p = p / ".git"
+            if git_p.is_dir() and not git_p.is_symlink():
+                found.append(p)
+        dirnames[:] = [d for d in dirnames if d not in PRUNE_DIRS]
+    # Migrate deepest first so nested repos get handled cleanly
+    found.sort(key=lambda x: len(x.parts), reverse=True)
+    return found
+
+
+def has_fresh_lock(git_dir: Path, max_age_sec: int = 60) -> bool:
+    now = time.time()
+    for root, _, files in os.walk(git_dir):
+        for fn in files:
+            if fn.endswith(".lock"):
+                fp = Path(root) / fn
+                try:
+                    if now - fp.stat().st_mtime < max_age_sec:
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
+def tune_repo(git_dir: Path) -> None:
+    # Fast over NFS, and disable client-side gc.auto (Backdesk timer handles gc locally on ext4)
+    settings = [
+        ("core.preloadindex", "true"),
+        ("core.checkStat", "minimal"),
+        ("core.trustctime", "false"),
+        ("core.untrackedCache", "true"),
+        ("feature.manyFiles", "true"),
+        ("index.threads", "true"),
+        ("gc.auto", "0"),
+    ]
+    for k, v in settings:
+        subprocess.run(
+            ["git", "--git-dir", str(git_dir), "config", k, v],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def enroll_repo(repo_dir: Path, dry_run: bool = False) -> tuple[bool, str]:
+    git_src = repo_dir / ".git"
+    if not git_src.is_dir() or git_src.is_symlink():
+        return False, "already separated or not a dir"
+    if has_fresh_lock(git_src):
+        return False, "skipped (active lock <60s)"
+
+    rel = repo_dir.relative_to(DOCS_ROOT)
+    vault_dst = VAULT_ROOT / (str(rel) + ".git")
+    if vault_dst.exists():
+        return False, f"target already exists: {vault_dst}"
+
+    rel_ptr = os.path.relpath(vault_dst, repo_dir)
+    if dry_run:
+        return True, f"DRY-RUN: {git_src} -> {vault_dst} (gitdir: {rel_ptr})"
+
+    vault_dst.parent.mkdir(parents=True, exist_ok=True)
+    # Atomic same-filesystem rename on Backdesk ext4
+    os.rename(git_src, vault_dst)
+    try:
+        tmp_ptr = repo_dir / f".git.ptr.{os.getpid()}.tmp"
+        tmp_ptr.write_text(f"gitdir: {rel_ptr}\n", encoding="utf-8")
+        os.replace(tmp_ptr, git_src)
+    except Exception as exc:
+        # Roll back immediately if pointer creation failed
+        if not git_src.exists() and vault_dst.exists():
+            os.rename(vault_dst, git_src)
+        return False, f"FAILED (rolled back): {exc}"
+
+    # Remove any hardcoded core.worktree if present so relative .git pointer works on both Mac & Linux
+    subprocess.run(
+        ["git", "--git-dir", str(vault_dst), "config", "--unset", "core.worktree"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    tune_repo(vault_dst)
+    return True, f"enrolled -> {vault_dst} (gitdir: {rel_ptr})"
+
+
+def maintain(run_gc: bool = False) -> None:
+    if not VAULT_ROOT.exists():
+        return
+    now = time.time()
+    locks_cleaned = 0
+    repos = []
+    for root, dirs, files in os.walk(VAULT_ROOT):
+        p = Path(root)
+        if p.name.endswith(".git") and (p / "HEAD").is_file():
+            repos.append(p)
+            dirs[:] = []  # don't descend into git internals when enumerating repos
+    for repo in repos:
+        for r, _, fns in os.walk(repo):
+            for fn in fns:
+                if fn.endswith(".lock"):
+                    fp = Path(r) / fn
+                    try:
+                        st = fp.stat()
+                        if st.st_size == 0 and (now - st.st_mtime) > 1800:
+                            fp.unlink()
+                            locks_cleaned += 1
+                    except OSError:
+                        pass
+        tune_repo(repo)
+        if run_gc:
+            subprocess.run(
+                ["git", "--git-dir", str(repo), "-c", "gc.auto=6700", "gc", "--auto", "--quiet"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    print(f"maintained {len(repos)} vault repos; cleaned {locks_cleaned} stale locks")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="entity-gitvault")
+    ap.add_argument("cmd", choices=["enroll", "maintain", "status"], default="status", nargs="?")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--gc", action="store_true")
+    args = ap.parse_args()
+
+    if args.cmd == "enroll":
+        repos = find_dotgit_dirs(DOCS_ROOT)
+        ok = 0
+        for r in repos:
+            changed, msg = enroll_repo(r, dry_run=args.dry_run)
+            tag = "OK" if changed else "SKIP"; tag = 'OK' if changed else 'SKIP'; print(f'[{tag}] {r.relative_to(DOCS_ROOT)}: {msg}')
+            if changed:
+                ok += 1
+        print(f"Total enrolled: {ok}/{len(repos)}")
+        return 0
+
+    if args.cmd == "maintain":
+        # Auto-enroll any newly created .git/ directories inside Nextcloud Documents
+        for r in find_dotgit_dirs(DOCS_ROOT):
+            changed, msg = enroll_repo(r)
+            if changed:
+                tag = 'OK' if changed else 'SKIP'; print(f'[{tag}] {r.relative_to(DOCS_ROOT)}: {msg}')
+        maintain(run_gc=args.gc)
+        return 0
+
+    # status
+    stray = find_dotgit_dirs(DOCS_ROOT)
+    vault_cnt = sum(1 for p in VAULT_ROOT.rglob("HEAD") if p.parent.name.endswith(".git")) if VAULT_ROOT.exists() else 0
+    print(f"vault_repos={vault_cnt} stray_dotgit_dirs={len(stray)}")
+    for s in stray:
+        print(f"  stray: {s.relative_to(DOCS_ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

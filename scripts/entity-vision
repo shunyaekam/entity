@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""
+entity-vision — Minimal, ultra-low-compute local vision-to-text daemon for Entity.
+
+Core invariant: ZERO continuous image tokens sent to the cloud.
+  1. Samples ~1 low-res frame/sec from MacBook webcam (or iPhone/RTSP/file).
+  2. Cheap CPU pixel-diff gate (160x90 grayscale + blur) drops static frames (~0 CPU/GPU).
+  3. Wakes a tiny on-device MLX VLM only on real scene changes.
+  4. Appends compact timestamped 1-line JSONL events to ~/.entity/vision/events.jsonl,
+     updates rolling ~/.entity/vision/state.txt, and keeps an atomic on-demand latest.jpg.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import resource
+import signal
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+from PIL import Image
+
+HOME = Path.home()
+VISION_DIR = HOME / ".entity" / "vision"
+EVENTS_JSONL = VISION_DIR / "events.jsonl"
+STATE_TXT = VISION_DIR / "state.txt"
+LATEST_JPG = VISION_DIR / "latest.jpg"
+
+DEFAULT_MODEL = "mlx-community/Qwen2.5-VL-3B-Instruct-4bit"
+INITIAL_PROMPT = (
+    "Output an ultra-precise, structured visual specification of this still image detailed enough "
+    "to reconstruct the exact image as a prompt. Include:\n"
+    "1. CAMERA & LIGHTING: perspective, angle, light sources, color temperature, shadow directions.\n"
+    "2. OBJECTS WITH COORDINATES: list EVERY visible object, fixture, surface, clothing item, shelf, "
+    "mount, whiteboard, door panel, and background element with normalized 0-1000 bounding boxes "
+    "[x1,y1,x2,y2], exact color, material, orientation, and state (open/closed).\n"
+    "3. PEOPLE: state 'None' if no person is clearly visible; otherwise give exact [x1,y1,x2,y2], "
+    "pose, and clothing. Never invent or hallucinate people or motion."
+)
+DELTA_PROMPT_TEMPLATE = (
+    "Baseline scene specification:\n{baseline}\n\n"
+    "Compare this new frame to the baseline. Report ONLY concrete, clearly visible deltas using "
+    "normalized 0-1000 coordinates [x1,y1,x2,y2] (ADDED, REMOVED, MOVED, or STATE/LIGHTING CHANGED). "
+    "If nothing meaningfully changed, reply exactly: No change."
+)
+DEFAULT_PROMPT = INITIAL_PROMPT
+
+
+@dataclass
+class GateResult:
+    changed: bool
+    mad: float
+    changed_ratio: float
+    reason: str
+
+
+class SceneChangeGate:
+    """Cheap CPU-only pixel-diff gate against the last accepted keyframe."""
+
+    def __init__(
+        self,
+        mad_threshold: float = 6.0,
+        ratio_threshold: float = 0.04,
+        pixel_delta: int = 20,
+        min_interval_s: float = 5.0,
+        max_idle_s: float = 300.0,
+    ) -> None:
+        self.mad_threshold = mad_threshold
+        self.ratio_threshold = ratio_threshold
+        self.pixel_delta = pixel_delta
+        self.min_interval_s = min_interval_s
+        self.max_idle_s = max_idle_s
+        self._last_gray: Optional[np.ndarray] = None
+        self._last_accept_ts: float = 0.0
+
+    @staticmethod
+    def _preprocess(frame_bgr: np.ndarray) -> np.ndarray:
+        small = cv2.resize(frame_bgr, (160, 90), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        return cv2.GaussianBlur(gray, (5, 5), 0)
+
+    def evaluate(self, frame_bgr: np.ndarray, now: Optional[float] = None) -> GateResult:
+        ts = time.monotonic() if now is None else now
+        gray = self._preprocess(frame_bgr)
+
+        if self._last_gray is None:
+            self._last_gray = gray
+            self._last_accept_ts = ts
+            return GateResult(True, 255.0, 1.0, "initial")
+
+        diff = cv2.absdiff(gray, self._last_gray)
+        mad = float(np.mean(diff))
+        changed_ratio = float(np.mean(diff > self.pixel_delta))
+        elapsed = ts - self._last_accept_ts
+
+        if elapsed < self.min_interval_s:
+            return GateResult(False, mad, changed_ratio, "cooldown")
+
+        if mad >= self.mad_threshold or changed_ratio >= self.ratio_threshold:
+            self._last_gray = gray
+            self._last_accept_ts = ts
+            return GateResult(True, mad, changed_ratio, "scene_change")
+
+        if self.max_idle_s > 0 and elapsed >= self.max_idle_s:
+            self._last_gray = gray
+            self._last_accept_ts = ts
+            return GateResult(True, mad, changed_ratio, "heartbeat")
+
+        return GateResult(False, mad, changed_ratio, "static")
+
+
+class LocalMlxVlm:
+    """Lazy-loaded tiny on-device MLX VLM encoder."""
+
+    def __init__(self, model_id: str = DEFAULT_MODEL, max_edge: int = 672, max_tokens: int = 128) -> None:
+        self.model_id = model_id
+        self.max_edge = max_edge
+        self.max_tokens = max_tokens
+        self._model: Any = None
+        self._processor: Any = None
+        self._config: Any = None
+
+    def load(self) -> None:
+        if self._model is not None:
+            return
+        from mlx_vlm import load as mlx_load
+        from mlx_vlm.utils import load_config
+        from transformers import AutoImageProcessor
+
+        self._config = load_config(self.model_id)
+        self._model, self._processor = mlx_load(self.model_id)
+        if hasattr(self._processor, "image_processor"):
+            self._processor.image_processor = AutoImageProcessor.from_pretrained(
+                self.model_id, use_fast=False
+            )
+
+    def describe(
+        self,
+        frame_bgr: np.ndarray,
+        prompt: str = DEFAULT_PROMPT,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        self.load()
+        from mlx_vlm import generate
+        from mlx_vlm.prompt_utils import apply_chat_template
+
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb)
+        img.thumbnail((self.max_edge, self.max_edge), Image.Resampling.LANCZOS)
+
+        formatted = apply_chat_template(
+            self._processor, self._config, prompt, num_images=1
+        )
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=True) as tmp:
+            img.save(tmp.name, format="JPEG", quality=85)
+            out = generate(
+                self._model,
+                self._processor,
+                formatted,
+                [tmp.name],
+                max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
+                temp=0.0,
+                verbose=False,
+            )
+        text = out.text if hasattr(out, "text") else str(out)
+        return " ".join(text.strip().splitlines()).strip()
+
+
+def jaccard_similarity(a: str, b: str) -> float:
+    sa = {w.strip(".,!?;:\"'").lower() for w in a.split() if w.strip(".,!?;:\"'")}
+    sb = {w.strip(".,!?;:\"'").lower() for w in b.split() if w.strip(".,!?;:\"'")}
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa | sb)
+
+
+class VisionSink:
+    """Writes compact JSONL events, rolling state.txt, and atomic latest.jpg."""
+
+    def __init__(
+        self,
+        vision_dir: Path = VISION_DIR,
+        window_size: int = 5,
+        dedupe_threshold: float = 0.75,
+    ) -> None:
+        self.vision_dir = vision_dir
+        self.events_path = vision_dir / "events.jsonl"
+        self.state_path = vision_dir / "state.txt"
+        self.latest_jpg = vision_dir / "latest.jpg"
+        self.window_size = window_size
+        self.dedupe_threshold = dedupe_threshold
+        self._recent: list[str] = []
+        self._last_text: str = ""
+        self.vision_dir.mkdir(parents=True, exist_ok=True)
+
+    def save_keyframe(self, frame_bgr: np.ndarray, max_edge: int = 768) -> Path:
+        h, w = frame_bgr.shape[:2]
+        scale = min(1.0, max_edge / max(h, w))
+        if scale < 1.0:
+            frame_bgr = cv2.resize(
+                frame_bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA
+            )
+        tmp = self.latest_jpg.with_suffix(".tmp.jpg")
+        cv2.imwrite(str(tmp), frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        os.replace(tmp, self.latest_jpg)
+        return self.latest_jpg
+
+    def record(
+        self,
+        text: str,
+        source: str,
+        gate: GateResult,
+        frame_bgr: Optional[np.ndarray] = None,
+    ) -> bool:
+        if frame_bgr is not None:
+            self.save_keyframe(frame_bgr)
+
+        if self._last_text and jaccard_similarity(text, self._last_text) >= self.dedupe_threshold:
+            return False
+
+        now = time.time()
+        iso = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
+        event = {
+            "ts": round(now, 3),
+            "iso": iso,
+            "source": str(source),
+            "reason": gate.reason,
+            "mad": round(gate.mad, 2),
+            "changed_ratio": round(gate.changed_ratio, 4),
+            "text": text,
+        }
+        with self.events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+        line = f"[{iso}] {text}"
+        self._recent.append(line)
+        self._recent = self._recent[-self.window_size :]
+        self._last_text = text
+
+        tmp_state = self.state_path.with_suffix(".tmp")
+        tmp_state.write_text("\n".join(self._recent) + "\n", encoding="utf-8")
+        os.replace(tmp_state, self.state_path)
+        return True
+
+
+def open_source(source: str, width: int = 640, height: int = 360) -> cv2.VideoCapture:
+    src: Any = int(source) if source.isdigit() else source
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video source: {source!r}")
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    # Warm up 3 frames for camera auto-exposure
+    for _ in range(3):
+        cap.read()
+        time.sleep(0.1)
+    return cap
+
+
+def rss_mb() -> float:
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    stop = False
+
+    def _handle(_sig: int, _frame: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _handle)
+    signal.signal(signal.SIGTERM, _handle)
+
+    cap = open_source(args.source, width=args.width, height=args.height)
+    gate = SceneChangeGate(
+        mad_threshold=args.mad_threshold,
+        ratio_threshold=args.ratio_threshold,
+        min_interval_s=args.min_interval,
+        max_idle_s=args.max_idle,
+    )
+    vlm = None if args.no_vlm else LocalMlxVlm(model_id=args.model, max_edge=args.max_edge)
+    sink = VisionSink()
+
+    interval = 1.0 / max(0.05, args.fps)
+    frames = 0
+    accepted = 0
+    anchor_desc: Optional[str] = None
+    t_start = time.monotonic()
+    cpu_start = time.process_time()
+
+    try:
+        while not stop:
+            loop_t0 = time.monotonic()
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                print("[vision] capture ended or failed", file=sys.stderr)
+                break
+            frames += 1
+            res = gate.evaluate(frame)
+            if res.changed:
+                accepted += 1
+                if vlm is not None:
+                    t_inf = time.monotonic()
+                    if anchor_desc is None or res.reason == "initial":
+                        desc = vlm.describe(frame, prompt=INITIAL_PROMPT, max_tokens=450)
+                        anchor_desc = desc
+                    else:
+                        delta_prompt = DELTA_PROMPT_TEMPLATE.format(baseline=anchor_desc)
+                        desc = vlm.describe(frame, prompt=delta_prompt, max_tokens=128)
+                    inf_ms = (time.monotonic() - t_inf) * 1000.0
+                else:
+                    desc = f"Scene changed (mad={res.mad:.1f}, ratio={res.changed_ratio:.2%})"
+                    inf_ms = 0.0
+                if desc.strip().rstrip(".").lower() == "no change":
+                    emitted = False
+                else:
+                    emitted = sink.record(desc, args.source, res, frame_bgr=frame)
+                tag = "EMIT" if emitted else "DEDUP"
+                print(
+                    f"[vision] {tag} frame={frames} reason={res.reason} "
+                    f"mad={res.mad:.1f} inf={inf_ms:.0f}ms rss={rss_mb():.1f}MB | {desc}",
+                    flush=True,
+                )
+            if args.max_frames and frames >= args.max_frames:
+                break
+            sleep_s = interval - (time.monotonic() - loop_t0)
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+    finally:
+        cap.release()
+
+    elapsed = max(0.001, time.monotonic() - t_start)
+    cpu_s = time.process_time() - cpu_start
+    print(
+        f"[vision] done: frames={frames} accepted={accepted} "
+        f"drop_rate={(1 - accepted / max(1, frames)):.1%} "
+        f"elapsed={elapsed:.1f}s avg_cpu={100.0 * cpu_s / elapsed:.1f}% max_rss={rss_mb():.1f}MB",
+        flush=True,
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="entity-vision", description="Minimal local vision-to-text daemon for Entity.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pr = sub.add_parser("run", help="Run local webcam capture + pixel-diff gate + MLX VLM loop")
+    pr.add_argument("--source", default="0", help="Camera index (0=MacBook Pro Camera) or RTSP/file")
+    pr.add_argument("--fps", type=float, default=1.0, help="Capture rate in frames/sec (default: 1.0)")
+    pr.add_argument("--width", type=int, default=640, help="Capture width (default: 640)")
+    pr.add_argument("--height", type=int, default=360, help="Capture height (default: 360)")
+    pr.add_argument("--mad-threshold", type=float, default=6.0, help="Mean absolute diff threshold (0-255)")
+    pr.add_argument("--ratio-threshold", type=float, default=0.04, help="Fraction of changed pixels threshold")
+    pr.add_argument("--min-interval", type=float, default=5.0, help="Minimum seconds between VLM calls")
+    pr.add_argument("--max-idle", type=float, default=300.0, help="Heartbeat interval in seconds (0=disable)")
+    pr.add_argument("--model", default=DEFAULT_MODEL, help="HuggingFace MLX VLM model ID")
+    pr.add_argument("--max-edge", type=int, default=672, help="Max image edge sent to local VLM")
+    pr.add_argument("--no-vlm", action="store_true", help="Gate-only dry run (no VLM)")
+    pr.add_argument("--max-frames", type=int, default=0, help="Stop after N frames (0=run forever)")
+    pr.set_defaults(func=cmd_run)
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

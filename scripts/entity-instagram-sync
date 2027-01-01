@@ -1,0 +1,1053 @@
+#!/usr/bin/env python3
+"""
+entity-instagram-sync — Live incremental sync for Instagram Saved Posts (Bookmarks).
+
+Architecture (Bitter-Lesson / Cybernetic Core):
+  - L2 Raw Ground (immutable, lossless, additive — inside existing 06_Memory taxonomy):
+      * Local fast SQLite + FTS5 cache on Mac: ~/.entity/instagram-bookmarks.sqlite
+      * Monthly JSONL archives on Backdesk:
+          ~/Mac-Live/Documents/06_Memory/Bookmarks/Instagram/<account>/YYYY-MM.jsonl
+  - L1 Unified Recall Index:
+      * Incremental delta upsert into Backdesk ~/.entity/recall.sqlite (source='ig')
+      * Direct <15ms local query adapter in entity-recall (--source ig) + entity-day
+      * Eligible for Gemini Embedding 2 associative manifold in entity_recall_embed.py
+  - Transport:
+      * Single silent background tab in already-logged-in Chrome via `osascript` +
+        same-origin `/api/v1/feed/saved/posts/` (zero focus stealing, auto-closes tab,
+        polite pacing, stops early on known bookmark IDs during incremental ticks).
+
+Usage:
+  entity-instagram-sync                      # Incremental live sync (newest bookmarks -> Backdesk)
+  entity-instagram-sync --backfill           # Resumable historical backfill (default 30 pages/run)
+  entity-instagram-sync --backfill --all     # Full historical backfill until exhausted
+  entity-instagram-sync --max-pages 5        # Override max pages (~21 items/page)
+  entity-instagram-sync --stats              # Show local sync stats & cursors
+  entity-instagram-sync --push-only          # Push any unsynced local rows to Backdesk
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+ENTITY_DIR = HOME / ".entity"
+LOCAL_DB = ENTITY_DIR / "instagram-bookmarks.sqlite"
+LOCK_DIR = ENTITY_DIR / ".instagram-bookmarks.lock"
+LOG_FILE = ENTITY_DIR / "instagram-bookmarks.log"
+
+DEFAULT_ACCOUNT = os.environ.get("ENTITY_INSTAGRAM_ACCOUNT", "").strip()
+
+SSH_CMD = [
+    "/usr/bin/ssh",
+    "-oBatchMode=yes",
+    "-oStrictHostKeyChecking=yes",
+    "-oConnectTimeout=8",
+    "-oForwardAgent=no",
+    "-oControlMaster=auto",
+    "-oControlPath=/tmp/entity-ig-ssh-%C",
+    "-oControlPersist=180",
+    "backdesk",
+]
+
+WS_RE = re.compile(r"[ \t\r\f\v]+")
+NL_RE = re.compile(r"\n{3,}")
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 15000;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS items (
+    id INTEGER PRIMARY KEY,
+    uri TEXT NOT NULL UNIQUE,
+    media_id TEXT NOT NULL UNIQUE,
+    code TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'ig',
+    subsource TEXT NOT NULL DEFAULT 'instagram:post',
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    event_ts INTEGER,
+    saved_seen_at INTEGER NOT NULL,
+    is_backfill_seed INTEGER NOT NULL DEFAULT 0,
+    valid_from INTEGER NOT NULL,
+    superseded_at INTEGER,
+    shared INTEGER NOT NULL DEFAULT 0,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    synced_backdesk INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS items_event_ts_idx ON items(event_ts DESC);
+CREATE INDEX IF NOT EXISTS items_saved_seen_idx ON items(saved_seen_at DESC);
+CREATE INDEX IF NOT EXISTS items_subsource_ts_idx ON items(subsource, event_ts DESC);
+CREATE INDEX IF NOT EXISTS items_unsynced_idx ON items(synced_backdesk) WHERE synced_backdesk = 0;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+    title,
+    body,
+    author,
+    subsource,
+    content='items',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, title, body, author, subsource)
+    VALUES (new.id, new.title, new.body, new.author, new.subsource);
+END;
+CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, title, body, author, subsource)
+    VALUES ('delete', old.id, old.title, old.body, old.author, old.subsource);
+END;
+CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, title, body, author, subsource)
+    VALUES ('delete', old.id, old.title, old.body, old.author, old.subsource);
+    INSERT INTO items_fts(rowid, title, body, author, subsource)
+    VALUES (new.id, new.title, new.body, new.author, new.subsource);
+END;
+"""
+
+UPSERT_LOCAL_SQL = """
+INSERT INTO items (
+    uri, media_id, code, source, subsource, title, body, author, path,
+    content_hash, size, event_ts, saved_seen_at, is_backfill_seed,
+    valid_from, superseded_at, shared, meta_json, synced_backdesk
+)
+VALUES (?, ?, ?, 'ig', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0)
+ON CONFLICT(uri) DO UPDATE SET
+    media_id = excluded.media_id,
+    code = excluded.code,
+    subsource = excluded.subsource,
+    title = excluded.title,
+    body = excluded.body,
+    author = excluded.author,
+    path = excluded.path,
+    content_hash = excluded.content_hash,
+    size = excluded.size,
+    event_ts = excluded.event_ts,
+    valid_from = excluded.valid_from,
+    superseded_at = NULL,
+    meta_json = excluded.meta_json,
+    synced_backdesk = CASE
+        WHEN items.content_hash != excluded.content_hash
+          OR items.title != excluded.title
+          OR items.body != excluded.body
+        THEN 0
+        ELSE items.synced_backdesk
+    END
+"""
+
+
+def log(msg: str, quiet: bool = False) -> None:
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    if not quiet:
+        print(line, flush=True)
+    try:
+        ENTITY_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def clean_text(s: str, max_chars: int = 24000) -> str:
+    if not s:
+        return ""
+    s = s.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [WS_RE.sub(" ", ln).strip() for ln in s.split("\n")]
+    s = "\n".join(lines)
+    s = NL_RE.sub("\n\n", s).strip()
+    return s[:max_chars] if len(s) > max_chars else s
+
+
+def safe_folder_name(s: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", (s or "").strip()).strip("._")
+    return s[:64] or "default"
+
+
+def ym_for_ts(ts: int | None) -> str:
+    if not ts or ts <= 0:
+        return "unknown"
+    try:
+        return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m")
+    except Exception:
+        return "unknown"
+
+
+def open_local_db() -> sqlite3.Connection:
+    ENTITY_DIR.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(LOCAL_DB), timeout=30)
+    con.executescript(SCHEMA_SQL)
+    return con
+
+
+def get_meta(con: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = con.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_meta(con: sqlite3.Connection, key: str, value: str) -> None:
+    with con:
+        con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, str(value)))
+
+
+def acquire_lock() -> bool:
+    ENTITY_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        LOCK_DIR.mkdir()
+    except FileExistsError:
+        pid_file = LOCK_DIR / "pid"
+        if pid_file.is_file():
+            try:
+                old_pid = int(pid_file.read_text().strip())
+                os.kill(old_pid, 0)
+                return False
+            except (ValueError, ProcessLookupError, PermissionError):
+                pass
+        shutil.rmtree(LOCK_DIR, ignore_errors=True)
+        try:
+            LOCK_DIR.mkdir()
+        except FileExistsError:
+            return False
+    (LOCK_DIR / "pid").write_text(str(os.getpid()))
+    return True
+
+
+def release_lock() -> None:
+    shutil.rmtree(LOCK_DIR, ignore_errors=True)
+
+
+def chrome_is_running() -> bool:
+    p = subprocess.run(["/usr/bin/pgrep", "-x", "Google Chrome"], capture_output=True)
+    return p.returncode == 0
+
+
+# ---------------------------------------------------------------------------
+# Chrome same-origin Instagram saved posts fetcher (zero focus stealing)
+# ---------------------------------------------------------------------------
+CHROME_IG_FETCH_JS = r"""(async function(cfg) {
+  try {
+    function getCookie(name) {
+      var m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
+      return m ? decodeURIComponent(m[1]) : '';
+    }
+    var csrf = getCookie('csrftoken');
+    var dsUid = getCookie('ds_user_id');
+    if (!dsUid || !csrf) {
+      window.__eig_result = JSON.stringify({error: 'NOT_LOGGED_IN', ds_user_id: dsUid, has_csrf: !!csrf});
+      return;
+    }
+
+    // Best-effort viewer username extraction from already-loaded DOM/scripts (0 extra HTTP calls)
+    var viewerUsername = '';
+    try {
+      var htmlStr = document.documentElement ? document.documentElement.innerHTML : '';
+      var vm = htmlStr.match(/"viewerId"\s*:\s*"?\d+"?[^\}]{0,300}"username"\s*:\s*"([A-Za-z0-9._]{1,40})"/);
+      if (!vm) vm = htmlStr.match(/"username"\s*:\s*"([A-Za-z0-9._]{1,40})"[^\}]{0,200}"id"\s*:\s*"' + dsUid + '"/);
+      if (!vm) {
+        var re2 = new RegExp('"id"\\s*:\\s*"' + dsUid + '"[^\\}]{0,300}"username"\\s*:\\s*"([A-Za-z0-9._]{1,40})"');
+        vm = htmlStr.match(re2);
+      }
+      if (vm && vm[1]) viewerUsername = vm[1];
+    } catch (e) {}
+
+    var headers = {
+      'x-ig-app-id': '936619743392459',
+      'x-csrftoken': csrf,
+      'x-requested-with': 'XMLHttpRequest'
+    };
+
+    var known = new Set(cfg.knownIds || []);
+    var stopOnKnown = !!cfg.stopOnKnown;
+    var maxPages = cfg.maxPages || 3;
+    var paceMs = cfg.paceMs || 650;
+    var maxId = cfg.startMaxId || null;
+
+    var collected = [];
+    var pages = 0;
+    var exhausted = false;
+    var hitKnown = false;
+    var stopError = null;
+    var consecutiveKnown = 0;
+
+    function pickBestThumb(m) {
+      try {
+        var cands = m && m.image_versions2 && m.image_versions2.candidates;
+        if (Array.isArray(cands) && cands.length > 0) return cands[0].url || '';
+        if (Array.isArray(m && m.carousel_media) && m.carousel_media.length > 0) {
+          var sc = m.carousel_media[0].image_versions2 && m.carousel_media[0].image_versions2.candidates;
+          if (Array.isArray(sc) && sc.length > 0) return sc[0].url || '';
+        }
+      } catch (e) {}
+      return '';
+    }
+
+    function extractAudio(m) {
+      try {
+        var cm = m && m.clips_metadata;
+        if (!cm) return '';
+        if (cm.music_info && cm.music_info.music_asset_info) {
+          var ma = cm.music_info.music_asset_info;
+          var t = ma.title || '';
+          var a = ma.display_artist || '';
+          if (t && a) return t + ' — ' + a;
+          if (t) return t;
+        }
+        if (cm.original_sound_info) {
+          var os = cm.original_sound_info;
+          var ot = os.original_audio_title || '';
+          var oa = (os.ig_artist && os.ig_artist.username) || '';
+          if (ot && ot.toLowerCase() !== 'original audio') {
+            return oa ? (ot + ' (@' + oa + ')') : ot;
+          }
+        }
+      } catch (e) {}
+      return '';
+    }
+
+    function compactMedia(wrap) {
+      var m = (wrap && wrap.media) ? wrap.media : wrap;
+      if (!m) return null;
+      var mid = String(m.strong_id__ || m.id || '');
+      if (!mid) return null;
+      var slideAlts = [];
+      var carouselCount = 0;
+      if (Array.isArray(m.carousel_media)) {
+        carouselCount = m.carousel_media.length;
+        for (var s of m.carousel_media) {
+          if (s && s.accessibility_caption) slideAlts.push(String(s.accessibility_caption));
+        }
+      }
+      var coauthors = [];
+      if (Array.isArray(m.coauthor_producers)) {
+        for (var ca of m.coauthor_producers) {
+          if (ca && ca.username) coauthors.push(String(ca.username));
+        }
+      }
+      var tagged = [];
+      if (m.usertags && Array.isArray(m.usertags.in)) {
+        for (var ut of m.usertags.in) {
+          if (ut && ut.user && ut.user.username) tagged.push(String(ut.user.username));
+        }
+      }
+      return {
+        id: mid,
+        code: String(m.code || ''),
+        media_type: m.media_type || 0,
+        product_type: String(m.product_type || ''),
+        taken_at: typeof m.taken_at === 'number' ? m.taken_at : 0,
+        username: (m.user && m.user.username) ? String(m.user.username) : '',
+        full_name: (m.user && m.user.full_name) ? String(m.user.full_name) : '',
+        caption: (m.caption && m.caption.text) ? String(m.caption.text) : '',
+        alt: m.accessibility_caption ? String(m.accessibility_caption) : '',
+        slide_alts: slideAlts,
+        carousel_count: carouselCount,
+        coauthors: coauthors,
+        tagged: tagged,
+        location: (m.location && m.location.name) ? String(m.location.name) : '',
+        location_city: (m.location && m.location.city) ? String(m.location.city) : '',
+        audio: extractAudio(m),
+        like_count: typeof m.like_count === 'number' ? m.like_count : null,
+        comment_count: typeof m.comment_count === 'number' ? m.comment_count : null,
+        play_count: typeof m.play_count === 'number' ? m.play_count : (typeof m.view_count === 'number' ? m.view_count : null),
+        saved_collection_ids: Array.isArray(m.saved_collection_ids) ? m.saved_collection_ids.map(String) : [],
+        thumb_url: pickBestThumb(m)
+      };
+    }
+
+    while (pages < maxPages) {
+      var url = '/api/v1/feed/saved/posts/' + (maxId ? ('?max_id=' + encodeURIComponent(maxId)) : '');
+      var r = await fetch(url, {credentials: 'include', headers: headers});
+      if (!r.ok) {
+        stopError = 'HTTP_' + r.status;
+        break;
+      }
+      var data = null;
+      try {
+        data = await r.json();
+      } catch (pe) {
+        stopError = 'JSON_PARSE_ERR';
+        break;
+      }
+      var rawItems = Array.isArray(data.items) ? data.items : [];
+      pages += 1;
+      var pageNew = 0;
+      for (var w of rawItems) {
+        var cm = compactMedia(w);
+        if (!cm) continue;
+        collected.push(cm);
+        if (known.has(cm.id)) {
+          consecutiveKnown += 1;
+        } else {
+          pageNew += 1;
+          consecutiveKnown = 0;
+        }
+      }
+      var more = !!data.more_available;
+      maxId = data.next_max_id ? String(data.next_max_id) : null;
+      if (!more || !maxId || rawItems.length === 0) {
+        exhausted = true;
+        break;
+      }
+      if (stopOnKnown && known.size > 0 && (pageNew === 0 || consecutiveKnown >= 15)) {
+        hitKnown = true;
+        break;
+      }
+      var jitter = Math.floor(Math.random() * 250);
+      await new Promise(res => setTimeout(res, paceMs + jitter));
+    }
+
+    window.__eig_result = JSON.stringify({
+      ok: !stopError || collected.length > 0,
+      ds_user_id: dsUid,
+      username: viewerUsername,
+      pages: pages,
+      items: collected,
+      exhausted: exhausted,
+      hitKnown: hitKnown,
+      nextMaxId: maxId,
+      error: stopError
+    });
+  } catch (e) {
+    window.__eig_result = JSON.stringify({error: 'JS_EXCEPTION', detail: String(e)});
+  }
+})"""
+
+
+def run_chrome_instagram_fetch(
+    known_ids: list[str],
+    stop_on_known: bool,
+    max_pages: int,
+    start_max_id: str | None,
+    pace_ms: int,
+) -> dict:
+    """Open ONE silent background tab on instagram.com, paginate saved posts, always close tab."""
+    cfg = {
+        "knownIds": known_ids,
+        "stopOnKnown": stop_on_known,
+        "maxPages": max_pages,
+        "startMaxId": start_max_id,
+        "paceMs": pace_ms,
+    }
+    js_call = f"{CHROME_IG_FETCH_JS}({json.dumps(cfg)}); 'STARTED'"
+
+    # Scale AppleScript polling budget to max_pages (each page takes ~1-1.5s)
+    max_polls = max(80, max_pages * 10 + 40)
+    sub_timeout = max(90, max_pages * 5 + 45)
+
+    applescript = f'''
+on run argv
+  set targetUrl to item 1 of argv
+  set jsCode to item 2 of argv
+  tell application "Google Chrome"
+    if (count of windows) = 0 then
+      return "{{\\"error\\":\\"NO_CHROME_WINDOW\\"}}"
+    end if
+    set w to front window
+    set origIdx to active tab index of w
+    set t to make new tab at end of tabs of w with properties {{URL:targetUrl}}
+    try
+      set active tab index of w to origIdx
+    end try
+    set res to ""
+    try
+      repeat 30 times
+        delay 0.4
+        set readyState to execute t javascript "document.readyState"
+        if readyState is "complete" then exit repeat
+      end repeat
+      delay 1.0
+      execute t javascript jsCode
+      repeat {max_polls} times
+        delay 0.5
+        set res to execute t javascript "window.__eig_result || ''"
+        if res is not "" then exit repeat
+      end repeat
+    on error errMsg
+      set res to "{{\\"error\\":\\"APPLESCRIPT_ERR\\",\\"detail\\":\\"" & errMsg & "\\"}}"
+    end try
+    try
+      close t
+    end try
+    try
+      set active tab index of w to origIdx
+    end try
+    return res
+  end tell
+end run
+'''
+    p = subprocess.run(
+        ["/usr/bin/osascript", "-e", applescript, "https://www.instagram.com/", js_call],
+        capture_output=True,
+        text=True,
+        timeout=sub_timeout,
+    )
+    if p.returncode != 0:
+        return {"error": "OSASCRIPT_FAILED", "detail": (p.stderr or p.stdout or "")[:300]}
+    raw = (p.stdout or "").strip()
+    if not raw:
+        return {"error": "EMPTY_RESULT"}
+    return json.loads(raw)
+
+
+def classify_media(media_type: int, product_type: str, carousel_count: int) -> tuple[str, str]:
+    pt = (product_type or "").lower()
+    if pt == "clips":
+        return "instagram:reel", "Reel"
+    if media_type == 8 or pt == "carousel_container" or carousel_count > 1:
+        label = f"Carousel ({carousel_count} slides)" if carousel_count > 1 else "Carousel"
+        return "instagram:carousel", label
+    if media_type == 2 or pt in ("igtv", "video"):
+        return "instagram:video", "Video"
+    return "instagram:photo", "Photo"
+
+
+def ingest_bookmarks(
+    con: sqlite3.Connection,
+    raw_items: list[dict],
+    account_folder: str,
+    account_uid: str,
+    account_username: str,
+    is_backfill_seed: bool,
+    now: int,
+) -> tuple[int, int]:
+    """Normalize and upsert Instagram saved posts into local SQLite + FTS5."""
+    existing_ids = {r[0] for r in con.execute("SELECT media_id FROM items")}
+    rows = []
+    newly_added = 0
+
+    for m in raw_items:
+        mid = str(m.get("id") or "").strip()
+        if not mid:
+            continue
+        code = str(m.get("code") or "").strip()
+        uri = f"ig://post/{code}" if code else f"ig://media/{mid}"
+        media_type = int(m.get("media_type") or 0)
+        product_type = str(m.get("product_type") or "")
+        carousel_count = int(m.get("carousel_count") or 0)
+        subsource, kind_label = classify_media(media_type, product_type, carousel_count)
+
+        if code:
+            web_url = (
+                f"https://www.instagram.com/reel/{code}/"
+                if product_type.lower() == "clips"
+                else f"https://www.instagram.com/p/{code}/"
+            )
+        else:
+            web_url = ""
+
+        username = str(m.get("username") or "").strip() or "unknown"
+        full_name = str(m.get("full_name") or "").strip()
+        handle = username if username.startswith("@") else f"@{username}"
+        author_label = f"{handle} ({full_name})" if full_name and full_name.lower() != username.lower() else handle
+
+        caption = clean_text(str(m.get("caption") or ""), max_chars=16000)
+        taken_at = int(m.get("taken_at") or 0) or None
+
+        # Deduplicate alt text across post & carousel slides
+        alts: list[str] = []
+        seen_alts: set[str] = set()
+        for cand in [m.get("alt") or ""] + list(m.get("slide_alts") or []):
+            s = clean_text(str(cand), max_chars=800)
+            if s and s not in seen_alts:
+                seen_alts.add(s)
+                alts.append(s)
+
+        location = str(m.get("location") or "").strip()
+        loc_city = str(m.get("location_city") or "").strip()
+        if location and loc_city and loc_city.lower() not in location.lower():
+            location = f"{location}, {loc_city}"
+
+        audio = str(m.get("audio") or "").strip()
+        coauthors = [f"@{c}" for c in (m.get("coauthors") or []) if c and c != username]
+        tagged = [f"@{t}" for t in (m.get("tagged") or []) if t and t != username]
+
+        # Build concise scannable title
+        first_line = ""
+        if caption:
+            for ln in caption.splitlines():
+                ln_s = ln.strip()
+                if ln_s and not ln_s.startswith("#"):
+                    first_line = ln_s
+                    break
+            if not first_line:
+                first_line = caption.splitlines()[0].strip()
+        if first_line:
+            title = f"{author_label} · {first_line}"[:200]
+        else:
+            title = f"{author_label} · {kind_label}"[:200]
+
+        # Build rich searchable body
+        body_parts: list[str] = []
+        if caption:
+            body_parts.append(caption)
+        meta_lines: list[str] = []
+        if web_url:
+            meta_lines.append(f"URL: {web_url}")
+        meta_lines.append(f"Kind: {kind_label}")
+        if coauthors:
+            meta_lines.append(f"Co-authors: {', '.join(coauthors[:8])}")
+        if tagged:
+            meta_lines.append(f"Tagged: {', '.join(tagged[:12])}")
+        if location:
+            meta_lines.append(f"Location: {location}")
+        if audio:
+            meta_lines.append(f"Audio: {audio}")
+        if meta_lines:
+            body_parts.append("\n".join(meta_lines))
+        if alts:
+            body_parts.append("Visual / Alt text:\n" + "\n".join(f"- {a}" for a in alts[:10]))
+
+        body = clean_text("\n\n".join(body_parts), max_chars=24000)
+
+        ym = ym_for_ts(taken_at or now)
+        rel_p = f"~/Mac-Live/Documents/06_Memory/Bookmarks/Instagram/{account_folder}/{ym}.jsonl"
+        chash = hashlib.sha1(f"{mid}:{code}:{title}:{len(body)}:{body[:400]}".encode("utf-8", errors="replace")).hexdigest()[:16]
+
+        meta = json.dumps(
+            {
+                "media_id": mid,
+                "code": code,
+                "url": web_url,
+                "media_type": media_type,
+                "product_type": product_type,
+                "kind": kind_label,
+                "username": username,
+                "full_name": full_name,
+                "coauthors": coauthors[:8],
+                "tagged": tagged[:12],
+                "carousel_count": carousel_count,
+                "location": location,
+                "audio": audio,
+                "like_count": m.get("like_count"),
+                "comment_count": m.get("comment_count"),
+                "play_count": m.get("play_count"),
+                "saved_collection_ids": m.get("saved_collection_ids") or [],
+                "thumb_url": m.get("thumb_url") or "",
+                "account_uid": account_uid,
+                "account_username": account_username,
+            },
+            ensure_ascii=False,
+        )
+
+        if mid not in existing_ids:
+            newly_added += 1
+            existing_ids.add(mid)
+
+        rows.append(
+            (
+                uri,
+                mid,
+                code,
+                subsource,
+                title,
+                body,
+                handle,
+                rel_p,
+                chash,
+                len(body),
+                taken_at,
+                now,
+                1 if is_backfill_seed else 0,
+                now,
+                meta,
+            )
+        )
+
+    if rows:
+        with con:
+            con.executemany(UPSERT_LOCAL_SQL, rows)
+    return len(rows), newly_added
+
+
+# ---------------------------------------------------------------------------
+# Backdesk Push: L1 recall.sqlite upsert + L2 immutable monthly JSONL archive
+# ---------------------------------------------------------------------------
+REMOTE_PUSH_PY = r"""
+import json, os, sqlite3, sys
+
+home = os.path.expanduser("~")
+recall_db = os.path.join(home, ".entity", "recall.sqlite")
+if not os.path.isfile(recall_db):
+    sys.exit("recall.sqlite missing on Backdesk")
+
+payload = json.loads(sys.stdin.read())
+items = payload.get("items") or []
+if not items:
+    print(json.dumps({"upserted": 0, "jsonl_written": 0}))
+    sys.exit(0)
+
+# 1. Upsert into Backdesk recall.sqlite (L1 unified FTS5 + SQL index)
+con = sqlite3.connect(recall_db, timeout=30)
+con.execute("PRAGMA busy_timeout = 30000")
+batch = [
+    (
+        it["uri"], it["source"], it["subsource"], it["title"], it["body"],
+        it["author"], it["path"], it["content_hash"], it["size"],
+        it["event_ts"], it["valid_from"], 0, it["meta_json"]
+    )
+    for it in items
+]
+with con:
+    con.executemany(
+        '''
+        INSERT INTO items (
+            uri, source, subsource, title, body, author, path,
+            content_hash, size, event_ts, valid_from, superseded_at, shared, meta_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ON CONFLICT(uri) DO UPDATE SET
+            source = excluded.source,
+            subsource = excluded.subsource,
+            title = excluded.title,
+            body = excluded.body,
+            author = excluded.author,
+            path = excluded.path,
+            content_hash = excluded.content_hash,
+            size = excluded.size,
+            event_ts = excluded.event_ts,
+            valid_from = excluded.valid_from,
+            superseded_at = NULL,
+            meta_json = excluded.meta_json
+        ''',
+        batch,
+    )
+con.close()
+
+# 2. Append immutable L2 raw JSONL traces grouped by target path
+by_path = {}
+for it in items:
+    rp = it.get("path") or ""
+    if not rp.startswith("~/"):
+        continue
+    abs_p = os.path.join(home, rp[2:])
+    by_path.setdefault(abs_p, []).append(it)
+
+written = 0
+for abs_p, group in by_path.items():
+    os.makedirs(os.path.dirname(abs_p), exist_ok=True)
+    seen = set()
+    if os.path.isfile(abs_p):
+        try:
+            with open(abs_p, "r", encoding="utf-8", errors="replace") as rf:
+                for line in rf:
+                    if '"uri":' in line:
+                        try:
+                            seen.add(json.loads(line).get("uri"))
+                        except Exception:
+                            pass
+        except OSError:
+            pass
+    to_write = [it for it in group if it["uri"] not in seen]
+    if to_write:
+        with open(abs_p, "a", encoding="utf-8") as wf:
+            for it in to_write:
+                wf.write(json.dumps(it, ensure_ascii=False) + "\n")
+                written += 1
+
+# 3. Notify Nextcloud so newly written live folders/files appear on Mac/iPad
+if written > 0:
+    import subprocess
+    scan_paths = set()
+    for abs_p in by_path:
+        marker = "/Mac-Live/Documents/"
+        idx = abs_p.find(marker)
+        if idx != -1:
+            rel_nc = os.path.dirname(abs_p[idx + len(marker):])
+            scan_paths.add(f"/aryan/files/Documents/{rel_nc}")
+    for sp in sorted(scan_paths)[:12]:
+        try:
+            subprocess.run(
+                ["docker", "exec", "nextcloud_app", "occ", "files:scan", f"--path={sp}", "--shallow"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except Exception:
+            pass
+
+print(json.dumps({"upserted": len(batch), "jsonl_written": written}))
+"""
+
+
+def push_unsynced_to_backdesk(con: sqlite3.Connection, batch_size: int = 300, quiet: bool = False) -> dict:
+    total_upserted = 0
+    total_jsonl = 0
+    while True:
+        rows = con.execute(
+            """
+            SELECT id, uri, source, subsource, title, body, author, path,
+                   content_hash, size, event_ts, valid_from, meta_json, saved_seen_at
+            FROM items
+            WHERE synced_backdesk = 0
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (batch_size,),
+        ).fetchall()
+        if not rows:
+            break
+        payload_items = []
+        for r in rows:
+            try:
+                m = json.loads(r[12] or "{}")
+                m["saved_seen_at"] = r[13]
+                meta_s = json.dumps(m, ensure_ascii=False)
+            except Exception:
+                meta_s = r[12] or "{}"
+            payload_items.append(
+                {
+                    "uri": r[1],
+                    "source": r[2],
+                    "subsource": r[3],
+                    "title": r[4],
+                    "body": r[5],
+                    "author": r[6],
+                    "path": r[7],
+                    "content_hash": r[8],
+                    "size": r[9],
+                    "event_ts": r[10],
+                    "valid_from": r[11],
+                    "meta_json": meta_s,
+                }
+            )
+        try:
+            out = subprocess.check_output(
+                SSH_CMD + [f"python3 -c {shlex.quote(REMOTE_PUSH_PY)}"],
+                input=json.dumps({"items": payload_items}),
+                text=True,
+                timeout=90,
+            )
+            res = json.loads(out)
+        except Exception as e:
+            log(f"  [backdesk] push failed (will retry next tick): {e}", quiet=quiet)
+            return {"upserted": total_upserted, "jsonl_written": total_jsonl, "error": str(e)[:200]}
+
+        ids = [(r[0],) for r in rows]
+        with con:
+            con.executemany("UPDATE items SET synced_backdesk = 1 WHERE id = ?", ids)
+        total_upserted += int(res.get("upserted", 0))
+        total_jsonl += int(res.get("jsonl_written", 0))
+
+    if total_upserted > 0:
+        set_meta(con, "backdesk_last_push_ts", str(int(time.time())))
+    return {"upserted": total_upserted, "jsonl_written": total_jsonl}
+
+
+def print_stats(con: sqlite3.Connection) -> None:
+    print(f"# Instagram Bookmarks Sync Stats ({LOCAL_DB})")
+    total = con.execute("SELECT count(*) FROM items").fetchone()[0]
+    unsynced = con.execute("SELECT count(*) FROM items WHERE synced_backdesk = 0").fetchone()[0]
+    authors = con.execute("SELECT count(DISTINCT author) FROM items").fetchone()[0]
+    print(f"- **Total local bookmarks:** `{total:,}` · **Unique creators:** `{authors:,}` · **Unsynced to Backdesk:** `{unsynced:,}`")
+    print("\n| Subsource | Count | Oldest Post | Latest Post |")
+    print("|---|---:|---|---|")
+    for sub, cnt, mn, mx in con.execute(
+        """
+        SELECT subsource, count(*),
+               datetime(min(event_ts), 'unixepoch', 'localtime'),
+               datetime(max(event_ts), 'unixepoch', 'localtime')
+        FROM items
+        GROUP BY subsource
+        ORDER BY count(*) DESC
+        """
+    ):
+        print(f"| `{sub}` | {cnt:,} | {mn or '—'} | {mx or '—'} |")
+    print("\n## Meta / Cursors")
+    for k, v in con.execute("SELECT key, value FROM meta ORDER BY key"):
+        print(f"- `{k}` = `{v[:100]}`")
+
+
+def sync_instagram(
+    con: sqlite3.Connection,
+    account_override: str,
+    backfill: bool,
+    all_pages: bool,
+    max_pages_override: int | None,
+    pace_ms: int,
+    reset_cursor: bool,
+    quiet: bool,
+) -> dict:
+    if not chrome_is_running():
+        log("  [instagram] Chrome not running; skipping sync.", quiet=quiet)
+        return {"skipped": "chrome_not_running"}
+
+    if reset_cursor:
+        set_meta(con, "backfill_cursor", "")
+        set_meta(con, "backfill_complete", "0")
+
+    existing_count = con.execute("SELECT count(*) FROM items").fetchone()[0]
+    is_initial_seed = (existing_count == 0) or backfill
+
+    known_ids = [r[0] for r in con.execute("SELECT media_id FROM items ORDER BY valid_from DESC, id ASC LIMIT 10000")]
+
+    if backfill:
+        start_cursor = get_meta(con, "backfill_cursor", "") or None
+        chunk_pages = max_pages_override if max_pages_override is not None else (25 if all_pages else 30)
+        stop_on_known = False
+    else:
+        start_cursor = None
+        chunk_pages = max_pages_override if max_pages_override is not None else 3
+        stop_on_known = existing_count > 0
+
+    total_pages = 0
+    total_fetched = 0
+    total_new = 0
+    exhausted = False
+    hit_known = False
+    last_err = None
+    max_chunks = 20 if (backfill and all_pages) else 1
+
+    for chunk_i in range(max_chunks):
+        res = run_chrome_instagram_fetch(
+            known_ids=known_ids if stop_on_known else [],
+            stop_on_known=stop_on_known,
+            max_pages=chunk_pages,
+            start_max_id=start_cursor,
+            pace_ms=pace_ms,
+        )
+        if res.get("error") and not res.get("items"):
+            last_err = res.get("error")
+            set_meta(con, "last_error", json.dumps(res)[:300])
+            log(f"  [instagram] error: {res}", quiet=quiet)
+            break
+
+        now = int(time.time())
+        ds_uid = str(res.get("ds_user_id") or get_meta(con, "account_uid", ""))
+        viewer_user = str(res.get("username") or get_meta(con, "account_username", ""))
+        if ds_uid:
+            set_meta(con, "account_uid", ds_uid)
+        if viewer_user:
+            set_meta(con, "account_username", viewer_user)
+
+        acct_folder = safe_folder_name(account_override or viewer_user or (f"ig_{ds_uid}" if ds_uid else "default"))
+        set_meta(con, "account_folder", acct_folder)
+
+        items = res.get("items") or []
+        upserted, newly_added = ingest_bookmarks(
+            con,
+            raw_items=items,
+            account_folder=acct_folder,
+            account_uid=ds_uid,
+            account_username=viewer_user or acct_folder,
+            is_backfill_seed=is_initial_seed,
+            now=now,
+        )
+
+        total_pages += int(res.get("pages") or 0)
+        total_fetched += upserted
+        total_new += newly_added
+        exhausted = bool(res.get("exhausted"))
+        hit_known = bool(res.get("hitKnown"))
+        next_cursor = res.get("nextMaxId") or ""
+        last_err = res.get("error")
+
+        if backfill:
+            if exhausted:
+                set_meta(con, "backfill_cursor", "")
+                set_meta(con, "backfill_complete", "1")
+            elif next_cursor:
+                set_meta(con, "backfill_cursor", next_cursor)
+
+        set_meta(con, "last_sync_ts", str(now))
+        set_meta(con, "last_error", str(last_err or ""))
+
+        if not quiet and backfill and all_pages:
+            log(f"  [backfill chunk {chunk_i + 1}] pages={total_pages} fetched={total_fetched} new={total_new} exhausted={exhausted}", quiet=quiet)
+
+        if exhausted or hit_known or not next_cursor or last_err:
+            break
+        start_cursor = next_cursor
+        time.sleep(1.5)
+
+    return {
+        "pages": total_pages,
+        "fetched": total_fetched,
+        "new": total_new,
+        "exhausted": exhausted,
+        "hit_known": hit_known,
+        "error": last_err,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        prog="entity-instagram-sync",
+        description="Live incremental sync for Instagram Saved Posts (Bookmarks) into Entity.",
+    )
+    ap.add_argument("--account", default=DEFAULT_ACCOUNT, help="Optional folder/account label override")
+    ap.add_argument("--backfill", action="store_true", help="Resumable historical backfill of all saved posts")
+    ap.add_argument("--all", action="store_true", help="With --backfill, loop chunks until all saved posts are fetched")
+    ap.add_argument("--reset-cursor", action="store_true", help="Reset saved backfill pagination cursor")
+    ap.add_argument("--max-pages", type=int, default=None, help="Override max pages per run (~21 bookmarks/page)")
+    ap.add_argument("--pace-ms", type=int, default=650, help="Base delay in ms between pages (default: 650)")
+    ap.add_argument("--no-push", action="store_true", help="Skip pushing unsynced rows to Backdesk")
+    ap.add_argument("--push-only", action="store_true", help="Only push unsynced local rows to Backdesk")
+    ap.add_argument("--stats", action="store_true", help="Print local sync statistics and exit")
+    ap.add_argument("--quiet", action="store_true", help="Log to ~/.entity/instagram-bookmarks.log without stdout")
+    ap.add_argument("--json", action="store_true", help="Print final summary as JSON")
+    args = ap.parse_args()
+
+    con = open_local_db()
+    if args.stats:
+        print_stats(con)
+        con.close()
+        return
+
+    if not acquire_lock():
+        if not args.quiet:
+            print("Another entity-instagram-sync instance is already running.", file=sys.stderr)
+        con.close()
+        return
+
+    t0 = time.time()
+    result: dict = {}
+    try:
+        if not args.push_only:
+            result["instagram"] = sync_instagram(
+                con,
+                account_override=args.account,
+                backfill=args.backfill,
+                all_pages=args.all,
+                max_pages_override=args.max_pages,
+                pace_ms=args.pace_ms,
+                reset_cursor=args.reset_cursor,
+                quiet=args.quiet,
+            )
+
+        if not args.no_push:
+            result["backdesk"] = push_unsynced_to_backdesk(con, quiet=args.quiet)
+
+        result["total_local"] = con.execute("SELECT count(*) FROM items").fetchone()[0]
+        result["elapsed_s"] = round(time.time() - t0, 1)
+        log(f"sync complete in {result['elapsed_s']}s: {json.dumps(result, default=str)[:450]}", quiet=args.quiet)
+        if args.json:
+            print(json.dumps(result, indent=2))
+    finally:
+        con.close()
+        release_lock()
+
+
+if __name__ == "__main__":
+    main()

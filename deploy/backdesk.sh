@@ -12,10 +12,12 @@ done
 install -m 644 deploy/entity.service ~/.config/systemd/user/entity.service
 install -m 644 deploy/entity-connect.service ~/.config/systemd/user/entity-connect.service
 install -m 644 deploy/entity-connect.timer ~/.config/systemd/user/entity-connect.timer
+install -m 644 deploy/entity-dream.service ~/.config/systemd/user/entity-dream.service
+install -m 644 deploy/entity-dream.timer ~/.config/systemd/user/entity-dream.timer
 loginctl enable-linger "$USER"
 systemctl --user daemon-reload
-systemctl --user enable entity entity-connect.timer
+systemctl --user enable entity entity-connect.timer entity-dream.timer
 systemctl --user restart entity
-systemctl --user start entity-connect.timer
+systemctl --user start entity-connect.timer entity-dream.timer
 systemctl --user --no-pager status entity | head -6
-systemctl --user --no-pager list-timers entity-connect.timer
+systemctl --user --no-pager list-timers entity-connect.timer entity-dream.timer

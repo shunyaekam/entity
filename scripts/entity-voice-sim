@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""
+entity-voice-sim — Local Voice-Loop & Turn-Taking Simulator for `entity-sip-bridge`.
+
+Simulates realistic human-to-butler phone conversations at 20 ms PCM frame resolution:
+  - Natural mid-sentence thinking pauses & hesitations
+  - Filler words ("uh...", "um...") surrounded by pauses
+  - Crisp short commands (measuring turn-taking snappiness)
+  - Full-duplex barge-in / interruptions while the butler is speaking
+  - Brief cough/click transients (false barge-in resistance)
+  - Whispering / low-SNR environments
+
+Imports `TelephonyVAD` directly from `scripts/entity-sip-bridge` so offline
+benchmarks test the exact production VAD state machine.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+BRIDGE_PATH = Path(__file__).resolve().parent / "entity-sip-bridge"
+FRAME_MS = 20
+SR = 8000
+SAMPLES_PER_FRAME = int(SR * FRAME_MS / 1000)
+
+
+def load_bridge_module() -> Any:
+    loader = importlib.machinery.SourceFileLoader("entity_sip_bridge", str(BRIDGE_PATH))
+    spec = importlib.util.spec_from_loader("entity_sip_bridge", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+@dataclass
+class Segment:
+    """One timeline segment of a simulated turn."""
+    kind: str          # "speech" | "pause" | "filler" | "click"
+    dur_ms: int
+    amp: float = 0.08  # RMS-ish speech amplitude (0.0 for silence)
+    label: str = ""
+
+
+@dataclass
+class Scenario:
+    name: str
+    description: str
+    segments: list[Segment]
+    expected_turns: int = 1
+    bot_speaking_ms: tuple[int, int] | None = None  # (start_ms, end_ms) during which butler is speaking
+    expect_barge_in: bool = False
+    noise_rms: float = 0.003
+
+
+def make_pcm_frame(amp: float, noise_rms: float, rng: np.random.Generator, freq_hz: float = 185.0, frame_idx: int = 0) -> bytes:
+    t = (np.arange(SAMPLES_PER_FRAME, dtype=np.float32) + frame_idx * SAMPLES_PER_FRAME) / SR
+    sig = rng.normal(0.0, noise_rms, SAMPLES_PER_FRAME).astype(np.float32)
+    if amp > 0.0:
+        # Speech-like harmonic buzz normalized to unit RMS so `amp` is true frame RMS
+        mod = 0.85 + 0.15 * np.sin(2.0 * np.pi * 4.5 * t)
+        voice = (
+            0.65 * np.sin(2.0 * np.pi * freq_hz * t)
+            + 0.25 * np.sin(2.0 * np.pi * (freq_hz * 2.1) * t)
+            + 0.10 * np.sin(2.0 * np.pi * (freq_hz * 3.3) * t)
+        )
+        rms_v = float(np.sqrt(np.mean(voice * voice))) or 1.0
+        sig += (amp * mod * (voice / rms_v)).astype(np.float32)
+    return np.clip(sig * 32767.0, -32768, 32767).astype(np.int16).tobytes()
+
+
+def default_scenarios(noise_rms: float = 0.003) -> list[Scenario]:
+    return [
+        Scenario(
+            name="crisp_command",
+            description="Short crisp command ('Check my calendar')",
+            segments=[
+                Segment("pause", 300, 0.0, "pre-silence"),
+                Segment("speech", 1100, 0.09, "Check my calendar"),
+                Segment("pause", 2200, 0.0, "end-of-turn"),
+            ],
+            expected_turns=1,
+            noise_rms=noise_rms,
+        ),
+        Scenario(
+            name="mid_sentence_pause_750ms",
+            description="Natural 750ms mid-sentence thinking pause",
+            segments=[
+                Segment("pause", 300, 0.0),
+                Segment("speech", 1400, 0.09, "Move the meeting with Sarah to"),
+                Segment("pause", 750, 0.0, "thinking"),
+                Segment("speech", 1100, 0.085, "Thursday at three PM"),
+                Segment("pause", 2200, 0.0),
+            ],
+            expected_turns=1,
+            noise_rms=noise_rms,
+        ),
+        Scenario(
+            name="long_hesitation_1050ms",
+            description="Longer 1050ms hesitation before finishing thought",
+            segments=[
+                Segment("pause", 300, 0.0),
+                Segment("speech", 1200, 0.085, "Can you check if I have"),
+                Segment("pause", 1050, 0.0, "long-think"),
+                Segment("speech", 1300, 0.08, "anything blocking tomorrow morning"),
+                Segment("pause", 2200, 0.0),
+            ],
+            expected_turns=1,
+            noise_rms=noise_rms,
+        ),
+        Scenario(
+            name="filler_words",
+            description="Filler words ('uh...', 'um...') surrounded by 500-700ms pauses",
+            segments=[
+                Segment("pause", 300, 0.0),
+                Segment("speech", 900, 0.08, "So I wanted to"),
+                Segment("pause", 560, 0.0),
+                Segment("filler", 320, 0.06, "uhh"),
+                Segment("pause", 680, 0.0),
+                Segment("speech", 1400, 0.085, "push the deploy until after lunch"),
+                Segment("pause", 2200, 0.0),
+            ],
+            expected_turns=1,
+            noise_rms=noise_rms,
+        ),
+        Scenario(
+            name="barge_in_interrupt",
+            description="User interrupts butler mid-reply ('Wait, stop, check Friday')",
+            segments=[
+                Segment("pause", 600, 0.0, "bot-speaking"),
+                Segment("speech", 1300, 0.095, "Wait stop check Friday instead"),
+                Segment("pause", 2200, 0.0),
+            ],
+            expected_turns=1,
+            bot_speaking_ms=(0, 3000),
+            expect_barge_in=True,
+            noise_rms=noise_rms,
+        ),
+        Scenario(
+            name="false_barge_in_cough",
+            description="Brief 40ms click/cough while butler speaks (must NOT barge-in)",
+            segments=[
+                Segment("pause", 500, 0.0),
+                Segment("click", 40, 0.12, "brief-click"),
+                Segment("pause", 1500, 0.0),
+            ],
+            expected_turns=0,
+            bot_speaking_ms=(0, 2000),
+            expect_barge_in=False,
+            noise_rms=noise_rms,
+        ),
+        Scenario(
+            name="whisper_with_pause",
+            description="Quiet library whisper (amp=0.024) with 650ms pause",
+            segments=[
+                Segment("pause", 400, 0.0),
+                Segment("speech", 1000, 0.024, "Whispered first half"),
+                Segment("pause", 650, 0.0),
+                Segment("speech", 900, 0.024, "whispered second half"),
+                Segment("pause", 2200, 0.0),
+            ],
+            expected_turns=1,
+            noise_rms=0.002,
+        ),
+    ]
+
+
+@dataclass
+class ScenarioResult:
+    name: str
+    expected_turns: int
+    actual_turns: int
+    premature_cutoffs: int
+    eot_latency_ms: int | None
+    barge_in_triggered: bool
+    barge_in_latency_ms: int | None
+    passed: bool
+
+
+def run_scenario(vad_cls: Any, sc: Scenario, end_silence_ms: int, speech_onset_ms: int, seed: int = 42) -> ScenarioResult:
+    rng = np.random.default_rng(seed)
+    vad = vad_cls(speech_onset_ms=speech_onset_ms, end_silence_ms=end_silence_ms)
+
+    # Compute ground-truth speech end time (last frame of speech/filler)
+    cursor_ms = 0
+    first_speech_ms: int | None = None
+    last_speech_end_ms: int | None = None
+    frames: list[tuple[int, bytes]] = []
+    frame_idx = 0
+    for seg in sc.segments:
+        n_frames = max(1, seg.dur_ms // FRAME_MS)
+        is_voice = seg.kind in ("speech", "filler")
+        if is_voice and first_speech_ms is None:
+            first_speech_ms = cursor_ms
+        for _ in range(n_frames):
+            amp = seg.amp if seg.kind in ("speech", "filler", "click") else 0.0
+            pcm = make_pcm_frame(amp, sc.noise_rms, rng, frame_idx=frame_idx)
+            frames.append((cursor_ms, pcm))
+            cursor_ms += FRAME_MS
+            frame_idx += 1
+        if is_voice:
+            last_speech_end_ms = cursor_ms
+
+    utterance_end_times: list[int] = []
+    barge_in_time: int | None = None
+    bot_playing = False
+
+    for t_ms, pcm in frames:
+        if sc.bot_speaking_ms is not None and barge_in_time is None:
+            bot_playing = sc.bot_speaking_ms[0] <= t_ms < sc.bot_speaking_ms[1]
+        else:
+            bot_playing = False
+
+        barged, utt, _ = vad.feed(pcm, SR, is_playing=bot_playing)
+        if barged and barge_in_time is None:
+            barge_in_time = t_ms
+        if utt is not None:
+            utterance_end_times.append(t_ms)
+
+    actual_turns = len(utterance_end_times)
+    premature_cutoffs = max(0, actual_turns - sc.expected_turns)
+    eot_latency_ms = None
+    if utterance_end_times and last_speech_end_ms is not None:
+        eot_latency_ms = utterance_end_times[-1] - last_speech_end_ms
+
+    barge_in_latency_ms = None
+    if barge_in_time is not None and first_speech_ms is not None:
+        barge_in_latency_ms = barge_in_time - first_speech_ms
+
+    barge_ok = (barge_in_time is not None) == sc.expect_barge_in
+    passed = (actual_turns == sc.expected_turns) and barge_ok
+    return ScenarioResult(
+        name=sc.name,
+        expected_turns=sc.expected_turns,
+        actual_turns=actual_turns,
+        premature_cutoffs=premature_cutoffs,
+        eot_latency_ms=eot_latency_ms,
+        barge_in_triggered=barge_in_time is not None,
+        barge_in_latency_ms=barge_in_latency_ms,
+        passed=passed,
+    )
+
+
+def evaluate_config(vad_cls: Any, scenarios: list[Scenario], end_silence_ms: int, speech_onset_ms: int) -> dict[str, Any]:
+    results = [run_scenario(vad_cls, sc, end_silence_ms, speech_onset_ms) for sc in scenarios]
+    passed = sum(1 for r in results if r.passed)
+    cutoffs = sum(r.premature_cutoffs for r in results)
+    eot_vals = [r.eot_latency_ms for r in results if r.eot_latency_ms is not None and r.passed]
+    avg_eot = round(sum(eot_vals) / len(eot_vals)) if eot_vals else None
+    barge_vals = [r.barge_in_latency_ms for r in results if r.barge_in_latency_ms is not None]
+    avg_barge = round(sum(barge_vals) / len(barge_vals)) if barge_vals else None
+    return {
+        "end_silence_ms": end_silence_ms,
+        "speech_onset_ms": speech_onset_ms,
+        "passed": passed,
+        "total": len(results),
+        "premature_cutoffs": cutoffs,
+        "avg_eot_latency_ms": avg_eot,
+        "avg_barge_in_ms": avg_barge,
+        "scenarios": [r.__dict__ for r in results],
+    }
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="entity-voice-sim", description="Offline voice-loop & turn-taking simulator")
+    p.add_argument("--end-silence-ms", type=int, default=None, help="Test a single end-of-turn silence threshold (ms)")
+    p.add_argument("--speech-onset-ms", type=int, default=80, help="Speech onset threshold (ms)")
+    p.add_argument("--sweep", default="640,900,1100,1200,1400,1600", help="Comma-separated end-silence-ms values to sweep")
+    p.add_argument("--noise", type=float, default=0.003, help="Background noise RMS")
+    p.add_argument("--json", action="store_true", help="Output JSON")
+    args = p.parse_args()
+
+    mod = load_bridge_module()
+    vad_cls = mod.TelephonyVAD
+    scenarios = default_scenarios(noise_rms=args.noise)
+
+    if args.end_silence_ms is not None:
+        targets = [args.end_silence_ms]
+    else:
+        targets = [int(x.strip()) for x in args.sweep.split(",") if x.strip()]
+
+    reports = [evaluate_config(vad_cls, scenarios, ms, args.speech_onset_ms) for ms in targets]
+
+    if args.json:
+        print(json.dumps(reports, indent=2))
+        return 0
+
+    print(f"Voice-Loop Turn-Taking Benchmark (onset={args.speech_onset_ms}ms, noise_rms={args.noise})")
+    print("-" * 78)
+    print(f"{'end_silence':>11} | {'pass':>6} | {'cutoffs':>7} | {'avg_eot':>9} | {'barge_in':>8} | notes")
+    print("-" * 78)
+    for rep in reports:
+        failed = [s["name"] for s in rep["scenarios"] if not s["passed"]]
+        note = "ALL PASS" if not failed else "fail: " + ", ".join(failed)
+        eot_s = f"{rep['avg_eot_latency_ms']} ms" if rep["avg_eot_latency_ms"] is not None else "n/a"
+        barge_s = f"{rep['avg_barge_in_ms']} ms" if rep["avg_barge_in_ms"] is not None else "n/a"
+        marker = " *" if rep["end_silence_ms"] == mod.DEFAULT_END_SILENCE_MS else ""
+        print(
+            f"{rep['end_silence_ms']:>8} ms{marker:<2} | "
+            f"{rep['passed']:>2}/{rep['total']:<3} | "
+            f"{rep['premature_cutoffs']:>7} | "
+            f"{eot_s:>9} | "
+            f"{barge_s:>8} | {note}"
+        )
+    print("-" * 78)
+    print(f"* = current production default in entity-sip-bridge ({mod.DEFAULT_END_SILENCE_MS} ms)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

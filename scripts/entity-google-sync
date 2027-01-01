@@ -1,0 +1,1338 @@
+#!/usr/bin/env python3
+"""
+entity-google-sync — Live incremental sync for Gmail, Gemini Apps Activity,
+Google Account Activity (Search/Maps/Discover/AI Mode/etc.), and YouTube Activity.
+
+Architecture (Bitter-Lesson / Cybernetic Core):
+  - L2 Raw Ground (immutable, lossless, additive — inside existing 06_Memory taxonomy):
+      * Local fast SQLite + FTS5 cache on Mac: ~/.entity/google-live.sqlite
+      * Monthly JSONL archives on Backdesk (normalized account folder, e.g. aryansshisodiya@gmail.com):
+          ~/Mac-Live/Documents/06_Memory/Mail/Gmail/<acct_dir>/Live/YYYY-MM.jsonl
+          ~/Mac-Live/Documents/06_Memory/AI-Chats/Gemini/<acct_dir>/Live/YYYY-MM.jsonl
+          ~/Mac-Live/Documents/06_Memory/Google-Activity/<acct_dir>/My Activity/<Product>/YYYY-MM.jsonl
+  - L1 Unified Recall Index:
+      * Incremental delta upsert into Backdesk ~/.entity/recall.sqlite
+      * Direct <15ms local query adapter in entity-recall + entity-day
+  - Transport:
+      * Gmail: official OAuth CLI (`gwscli gmail search_threads` + `get_thread`)
+        with per-minute quota pacing, backoff, and resumable backfill cursor.
+      * Gemini / Google My Activity / YouTube: single silent background tab in
+        already-logged-in Chrome via `osascript` + same-origin `y3VFHd` batchexecute
+        RPC (zero focus stealing, auto-closes tab, dynamic authuser resolution).
+
+Usage:
+  entity-google-sync                           # Incremental live sync (all feeds -> Backdesk)
+  entity-google-sync --backfill                # Backfill Gmail (since 2026/03/10) + Activity
+  entity-google-sync --only gmail              # Sync only Gmail
+  entity-google-sync --only gemini,activity,yt # Sync only Chrome My Activity feeds
+  entity-google-sync --max-pages 30            # Override My Activity pagination depth
+  entity-google-sync --stats                   # Show local sync stats & watermarks
+  entity-google-sync --push-only               # Push any unsynced local rows to Backdesk
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+HOME = Path.home()
+ENTITY_DIR = HOME / ".entity"
+LOCAL_DB = ENTITY_DIR / "google-live.sqlite"
+LOCK_DIR = ENTITY_DIR / ".google-sync.lock"
+LOG_FILE = ENTITY_DIR / "google-sync.log"
+
+DEFAULT_ACCOUNT = os.environ.get("ENTITY_GOOGLE_ACCOUNT", "aryan.s.shisodiya@gmail.com")
+DEFAULT_BACKFILL_SINCE = "2026/03/10"  # Bridges seamlessly from Mar 13, 2026 Takeout mbox
+
+SSH_CMD = [
+    "/usr/bin/ssh",
+    "-oBatchMode=yes",
+    "-oStrictHostKeyChecking=yes",
+    "-oConnectTimeout=8",
+    "-oForwardAgent=no",
+    "-oControlMaster=auto",
+    "-oControlPath=/tmp/entity-google-ssh-%C",
+    "-oControlPersist=180",
+    "backdesk",
+]
+
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style|head)[^>]*>.*?</\1>")
+WS_RE = re.compile(r"[ \t\r\f\v]+")
+NL_RE = re.compile(r"\n{3,}")
+BLOCK_TAG_RE = re.compile(r"(?i)</?(p|div|li|br|h[1-6]|tr|pre|blockquote)\b[^>]*>")
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 15000;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gmail_threads (
+    thread_id TEXT PRIMARY KEY,
+    history_id TEXT NOT NULL DEFAULT '',
+    message_count INTEGER NOT NULL DEFAULT 0,
+    last_ts INTEGER NOT NULL DEFAULT 0,
+    synced_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS items (
+    id INTEGER PRIMARY KEY,
+    uri TEXT NOT NULL UNIQUE,
+    source TEXT NOT NULL,
+    subsource TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    event_ts INTEGER,
+    valid_from INTEGER NOT NULL,
+    superseded_at INTEGER,
+    shared INTEGER NOT NULL DEFAULT 0,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    synced_backdesk INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS items_source_ts_idx ON items(source, event_ts DESC);
+CREATE INDEX IF NOT EXISTS items_subsource_ts_idx ON items(subsource, event_ts DESC);
+CREATE INDEX IF NOT EXISTS items_unsynced_idx ON items(synced_backdesk) WHERE synced_backdesk = 0;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+    title,
+    body,
+    author,
+    subsource,
+    content='items',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, title, body, author, subsource)
+    VALUES (new.id, new.title, new.body, new.author, new.subsource);
+END;
+CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, title, body, author, subsource)
+    VALUES ('delete', old.id, old.title, old.body, old.author, old.subsource);
+END;
+CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, title, body, author, subsource)
+    VALUES ('delete', old.id, old.title, old.body, old.author, old.subsource);
+    INSERT INTO items_fts(rowid, title, body, author, subsource)
+    VALUES (new.id, new.title, new.body, new.author, new.subsource);
+END;
+"""
+
+UPSERT_LOCAL_SQL = """
+INSERT INTO items (
+    uri, source, subsource, title, body, author, path,
+    content_hash, size, event_ts, valid_from, superseded_at,
+    shared, meta_json, synced_backdesk
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0)
+ON CONFLICT(uri) DO UPDATE SET
+    source = excluded.source,
+    subsource = excluded.subsource,
+    title = excluded.title,
+    body = excluded.body,
+    author = excluded.author,
+    path = excluded.path,
+    content_hash = excluded.content_hash,
+    size = excluded.size,
+    event_ts = excluded.event_ts,
+    valid_from = excluded.valid_from,
+    superseded_at = NULL,
+    meta_json = excluded.meta_json,
+    synced_backdesk = CASE
+        WHEN items.content_hash != excluded.content_hash
+          OR items.meta_json != excluded.meta_json
+          OR items.title != excluded.title
+        THEN 0
+        ELSE items.synced_backdesk
+    END
+"""
+
+
+def log(msg: str, quiet: bool = False) -> None:
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    if not quiet:
+        print(line, flush=True)
+    try:
+        ENTITY_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def clean_text(s: str, max_chars: int = 24000) -> str:
+    if not s:
+        return ""
+    s = s.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [WS_RE.sub(" ", ln).strip() for ln in s.split("\n")]
+    s = "\n".join(lines)
+    s = NL_RE.sub("\n\n", s).strip()
+    return s[:max_chars] if len(s) > max_chars else s
+
+
+def html_to_text(raw_html: str, max_chars: int = 24000) -> str:
+    if not raw_html:
+        return ""
+    s = SCRIPT_STYLE_RE.sub(" ", raw_html)
+    s = BLOCK_TAG_RE.sub("\n", s)
+    s = HTML_TAG_RE.sub(" ", s)
+    s = html.unescape(s)
+    return clean_text(s, max_chars=max_chars)
+
+
+def unwrap_google_url(url: str | None) -> str:
+    if not url:
+        return ""
+    if "google.com/url?" in url:
+        try:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("q")
+            if q and q[0]:
+                return q[0]
+        except Exception:
+            pass
+    return url
+
+
+def slugify(s: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", (s or "other").lower()).strip("_")
+    return (s[:32].rstrip("_")) or "other"
+
+
+ACCOUNT_DIR_OVERRIDES = {
+    "aryansshisodiya@gmail.com": "aryansshisodiya@gmail.com",
+    "raytureworld@gmail.com": "raytureWORLD@gmail.com",
+}
+
+
+def canonical_account_dir(account: str) -> str:
+    """Normalize Gmail dotted local-part to match existing 06_Memory folder names."""
+    acct = (account or "").strip().lower()
+    if "@" in acct:
+        local, domain = acct.split("@", 1)
+        if domain in ("gmail.com", "googlemail.com"):
+            norm = f"{local.replace('.', '')}@gmail.com"
+            return ACCOUNT_DIR_OVERRIDES.get(norm, norm)
+    return ACCOUNT_DIR_OVERRIDES.get(acct, acct or "unknown")
+
+
+def safe_product_folder(product: str) -> str:
+    """Clean human-readable folder name under My Activity/<Product>/ (matching Google Takeout)."""
+    p = re.sub(r"[/\\:*?\"<>|\r\n]+", " ", (product or "Other")).strip()
+    p = re.sub(r"\s+", " ", p)
+    return p[:60].strip(" .") or "Other"
+
+
+def open_local_db() -> sqlite3.Connection:
+    ENTITY_DIR.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(LOCAL_DB), timeout=30)
+    con.executescript(SCHEMA_SQL)
+    return con
+
+
+def get_meta(con: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = con.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_meta(con: sqlite3.Connection, key: str, value: str) -> None:
+    with con:
+        con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, str(value)))
+
+
+def acquire_lock() -> bool:
+    ENTITY_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        LOCK_DIR.mkdir()
+    except FileExistsError:
+        pid_file = LOCK_DIR / "pid"
+        if pid_file.is_file():
+            try:
+                old_pid = int(pid_file.read_text().strip())
+                os.kill(old_pid, 0)
+                return False
+            except (ValueError, ProcessLookupError, PermissionError):
+                pass
+        shutil.rmtree(LOCK_DIR, ignore_errors=True)
+        try:
+            LOCK_DIR.mkdir()
+        except FileExistsError:
+            return False
+    (LOCK_DIR / "pid").write_text(str(os.getpid()))
+    return True
+
+
+def release_lock() -> None:
+    shutil.rmtree(LOCK_DIR, ignore_errors=True)
+
+
+def ym_for_ts(ts: int | None) -> str:
+    if not ts or ts <= 0:
+        return "unknown"
+    try:
+        return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m")
+    except Exception:
+        return "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Stream 1: Gmail via gwscli (official OAuth CLI, quota-aware + resumable)
+# ---------------------------------------------------------------------------
+class QuotaError(Exception):
+    pass
+
+
+class AuthError(Exception):
+    pass
+
+
+def run_gwscli(args: list[str], retries: int = 3) -> dict:
+    gws_bin = shutil.which("gwscli") or str(HOME / ".local/bin/gwscli")
+    if not Path(gws_bin).exists():
+        raise RuntimeError(f"gwscli not found at {gws_bin}")
+    last_err = ""
+    for attempt in range(retries):
+        p = subprocess.run([gws_bin] + args, capture_output=True, text=True, timeout=45)
+        out = (p.stdout or "").strip()
+        err = (p.stderr or "").strip()
+        if p.returncode != 0:
+            combined = f"{out}\n{err}"
+            if "Quota exceeded" in combined or "RATE_LIMIT_EXCEEDED" in combined or "RESOURCE_EXHAUSTED" in combined:
+                if attempt < retries - 1:
+                    time.sleep(15 * (attempt + 1))
+                    continue
+                raise QuotaError(combined[:240])
+            if "Run gwscli auth login" in combined or "failed to obtain token" in combined:
+                raise AuthError(combined[:240])
+            last_err = combined[:300]
+            if attempt < retries - 1:
+                time.sleep(2)
+                continue
+            raise RuntimeError(f"gwscli failed (rc={p.returncode}): {last_err}")
+        if not out:
+            return {}
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"gwscli non-JSON output: {out[:200]}") from e
+        if isinstance(data, dict) and data.get("isError"):
+            txt = json.dumps(data)[:260]
+            if "Quota exceeded" in txt or "RATE_LIMIT_EXCEEDED" in txt or "RESOURCE_EXHAUSTED" in txt:
+                if attempt < retries - 1:
+                    time.sleep(15 * (attempt + 1))
+                    continue
+                raise QuotaError(txt)
+            raise RuntimeError(f"gwscli error: {txt}")
+        return data
+    raise RuntimeError(last_err)
+
+
+def parse_gmail_ts(msg: dict) -> int:
+    idat = msg.get("internalDate")
+    if idat:
+        try:
+            v = int(idat)
+            return int(v / 1000) if v > 1e11 else v
+        except Exception:
+            pass
+    dstr = msg.get("date") or ""
+    if dstr:
+        try:
+            return int(datetime.datetime.fromisoformat(dstr.replace("Z", "+00:00")).timestamp())
+        except Exception:
+            pass
+    return int(time.time())
+
+
+def format_sender(msg: dict) -> str:
+    sender = (msg.get("sender") or "").strip()
+    names = msg.get("addressDisplayNames") or []
+    for item in names:
+        if isinstance(item, dict) and (item.get("emailAddress") or "").lower() == sender.lower():
+            dn = (item.get("displayName") or "").strip()
+            if dn and dn.lower() != sender.lower():
+                return f"{dn} <{sender}>"
+    return sender
+
+
+def upsert_gmail_thread(con: sqlite3.Connection, account: str, thread: dict, now: int) -> int:
+    tid = str(thread.get("id") or "")
+    msgs = thread.get("messages") or []
+    if not tid or not msgs:
+        return 0
+    rows = []
+    max_ts = 0
+    max_hist = ""
+    for m in msgs:
+        mid = str(m.get("id") or "")
+        if not mid:
+            continue
+        labels = m.get("labelIds") or []
+        if "SPAM" in labels or "TRASH" in labels:
+            continue
+        ev_ts = parse_gmail_ts(m)
+        if ev_ts > max_ts:
+            max_ts = ev_ts
+        h = str(m.get("historyId") or "")
+        if h > max_hist:
+            max_hist = h
+        subj = clean_text(m.get("subject") or "(no subject)", max_chars=300)
+        sender = format_sender(m)[:220]
+        body_raw = m.get("plaintextBody") or ""
+        if not body_raw and m.get("htmlBody"):
+            body_raw = html_to_text(m.get("htmlBody") or "", max_chars=16000)
+        if not body_raw:
+            body_raw = html.unescape(m.get("snippet") or "")
+        body = clean_text(body_raw, max_chars=16000)
+        to_list = m.get("toRecipients") or []
+        cc_list = m.get("ccRecipients") or []
+        atts = [
+            a.get("filename") or a.get("name")
+            for a in (m.get("attachments") or [])
+            if isinstance(a, dict) and (a.get("filename") or a.get("name"))
+        ]
+        ym = ym_for_ts(ev_ts)
+        acct_dir = canonical_account_dir(account)
+        rel_p = f"~/Mac-Live/Documents/06_Memory/Mail/Gmail/{acct_dir}/Live/{ym}.jsonl"
+        uri = f"mail://{account}/msg/{mid}"
+        chash = hashlib.sha1(f"{mid}:{h}:{subj}:{body[:400]}".encode("utf-8", errors="replace")).hexdigest()[:16]
+        meta = json.dumps({
+            "msg_id": mid,
+            "thread_id": tid,
+            "to": ", ".join(to_list)[:300],
+            "cc": ", ".join(cc_list)[:200],
+            "labels": ",".join(labels),
+            "attachments": atts[:20],
+            "view_url": m.get("viewUrl") or thread.get("viewUrl") or "",
+            "history_id": h,
+        }, ensure_ascii=False)
+        rows.append((
+            uri,
+            "mail",
+            f"gmail_live:{acct_dir}",
+            subj,
+            body,
+            sender,
+            rel_p,
+            chash,
+            len(body),
+            ev_ts,
+            now,
+            meta,
+        ))
+    with con:
+        if rows:
+            con.executemany(UPSERT_LOCAL_SQL, rows)
+        con.execute(
+            """
+            INSERT INTO gmail_threads(thread_id, history_id, message_count, last_ts, synced_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(thread_id) DO UPDATE SET
+                history_id=excluded.history_id,
+                message_count=excluded.message_count,
+                last_ts=excluded.last_ts,
+                synced_at=excluded.synced_at
+            """,
+            (tid, max_hist, int(thread.get("messageCount") or len(msgs)), max_ts, now),
+        )
+    return len(rows)
+
+
+def sync_gmail_pass(
+    con: sqlite3.Connection,
+    account: str,
+    query: str,
+    max_pages: int,
+    max_thread_fetches: int,
+    pace_sec: float,
+    start_page_token: str = "",
+    quiet: bool = False,
+) -> dict:
+    """List threads matching `query`, fetch full PLAIN_TEXT only for new/updated threads."""
+    now = int(time.time())
+    existing = {
+        tid: (hid, cnt)
+        for tid, hid, cnt in con.execute("SELECT thread_id, history_id, message_count FROM gmail_threads")
+    }
+    tok = start_page_token
+    pages = 0
+    seen_threads = 0
+    fetched_threads = 0
+    upserted_msgs = 0
+    exhausted = False
+    quota_hit = False
+
+    while pages < max_pages and fetched_threads < max_thread_fetches:
+        cmd = [
+            "gmail", "search_threads",
+            f"--query={query}",
+            "--pageSize=20",
+            "--view=THREAD_VIEW_MINIMAL",
+        ]
+        if tok:
+            cmd.append(f"--pageToken={tok}")
+        try:
+            data = run_gwscli(cmd)
+        except QuotaError:
+            quota_hit = True
+            break
+        pages += 1
+        threads = data.get("threads") or []
+        next_tok = data.get("nextPageToken") or ""
+        if not threads:
+            exhausted = True
+            tok = ""
+            break
+
+        page_completed = True
+        for th in threads:
+            seen_threads += 1
+            tid = str(th.get("id") or "")
+            if not tid:
+                continue
+            msgs = th.get("messages") or []
+            hid = str(msgs[-1].get("historyId") or "") if msgs else ""
+            mcnt = int(th.get("messageCount") or len(msgs) or 1)
+            prev = existing.get(tid)
+            if prev and prev[0] == hid and prev[1] == mcnt and hid:
+                continue
+            if fetched_threads >= max_thread_fetches:
+                page_completed = False
+                break
+            time.sleep(pace_sec)
+            try:
+                full_th = run_gwscli(["gmail", "get_thread", f"--threadId={tid}", "--messageFormat=PLAIN_TEXT"])
+            except QuotaError:
+                quota_hit = True
+                page_completed = False
+                break
+            except Exception as e:
+                log(f"  [gmail] skip thread {tid}: {e}", quiet=quiet)
+                continue
+            upserted_msgs += upsert_gmail_thread(con, account, full_th, now)
+            existing[tid] = (hid, mcnt)
+            fetched_threads += 1
+
+        if not page_completed:
+            # Keep `tok` pointing to this page so resume finishes remaining threads on it cleanly
+            break
+        tok = next_tok
+        if not tok:
+            exhausted = True
+            break
+        time.sleep(pace_sec)
+
+    return {
+        "pages": pages,
+        "seen_threads": seen_threads,
+        "fetched_threads": fetched_threads,
+        "upserted_msgs": upserted_msgs,
+        "next_token": tok,
+        "exhausted": exhausted,
+        "quota_hit": quota_hit,
+    }
+
+
+def sync_gmail(
+    con: sqlite3.Connection,
+    account: str,
+    backfill: bool,
+    backfill_since: str,
+    backfill_budget: int,
+    pace_sec: float,
+    quiet: bool = False,
+) -> dict:
+    # 1. Always run live head first (last 3 days) so fresh emails are synced immediately
+    head = sync_gmail_pass(
+        con,
+        account=account,
+        query="newer_than:3d -in:spam -in:trash",
+        max_pages=4,
+        max_thread_fetches=80,
+        pace_sec=pace_sec,
+        quiet=quiet,
+    )
+    set_meta(con, "gmail_last_sync_ts", str(int(time.time())))
+
+    # 2. Resumable historical backfill (bridging stale Mar 2026 Takeout -> today)
+    bf_done = get_meta(con, f"gmail_backfill_done:{backfill_since}", "0") == "1"
+    bf_res = None
+    if not bf_done and (backfill or backfill_budget > 0) and not head["quota_hit"]:
+        saved_tok = get_meta(con, f"gmail_backfill_tok:{backfill_since}", "")
+        budget = 2500 if backfill else backfill_budget
+        max_p = 100 if backfill else 8
+        bf_res = sync_gmail_pass(
+            con,
+            account=account,
+            query=f"after:{backfill_since} -in:spam -in:trash",
+            max_pages=max_p,
+            max_thread_fetches=budget,
+            pace_sec=pace_sec,
+            start_page_token=saved_tok,
+            quiet=quiet,
+        )
+        if bf_res["exhausted"]:
+            set_meta(con, f"gmail_backfill_done:{backfill_since}", "1")
+            set_meta(con, f"gmail_backfill_tok:{backfill_since}", "")
+        else:
+            set_meta(con, f"gmail_backfill_tok:{backfill_since}", bf_res["next_token"])
+
+    return {"head": head, "backfill": bf_res, "backfill_done": bf_done or bool(bf_res and bf_res["exhausted"])}
+
+
+# ---------------------------------------------------------------------------
+# Stream 2 & 3: Gemini Apps + Google Account Activity + YouTube (Real Chrome)
+# ---------------------------------------------------------------------------
+CHROME_FETCH_JS = r"""(async function(cfg){
+  try {
+    if (/accounts\.google\.com/.test(location.href)) {
+      window.__eg_result = JSON.stringify({error: "AUTH_REQUIRED", url: location.href});
+      return;
+    }
+    var mUser = location.pathname.match(/^\/u\/(\d+)\//);
+    var uPrefix = mUser ? ("/u/" + mUser[1]) : "";
+    var wizTxt = "";
+    for (var s of document.scripts) {
+      if (s.textContent && s.textContent.includes("SNlM0e")) { wizTxt = s.textContent; break; }
+    }
+    var at = (wizTxt.match(/"SNlM0e":"([^"]+)"/) || [])[1] || "";
+    var fsid = (wizTxt.match(/"FdrFJe":"([^"]+)"/) || [])[1] || "";
+    var bl = (wizTxt.match(/"cfb2h":"([^"]+)"/) || [])[1] || "";
+    if (!at || !fsid || !bl) {
+      window.__eg_result = JSON.stringify({error: "MISSING_WIZ_TOKENS", url: location.href, hasAt: !!at, hasFsid: !!fsid, hasBl: !!bl});
+      return;
+    }
+
+    function parseWrb(raw) {
+      var lines = raw.split("\n").filter(l => l.startsWith("["));
+      for (var ln of lines) {
+        try {
+          var outer = JSON.parse(ln);
+          for (var row of outer) {
+            if (Array.isArray(row) && row[0] === "wrb.fr" && row[1] === "y3VFHd" && typeof row[2] === "string") {
+              return JSON.parse(row[2]);
+            }
+          }
+        } catch(e) {}
+      }
+      return null;
+    }
+
+    async function fetchFeed(feedName, filterArg, extraArgs, sourcePath, stopBeforeUsec, maxPages, startToken) {
+      var collected = [];
+      var tok = startToken || null;
+      var pages = 0;
+      var exhausted = false;
+      var hitWatermark = false;
+      var url = location.origin + uPrefix + "/_/FootprintsMyactivityUi/data/batchexecute?rpcids=y3VFHd&source-path="
+        + encodeURIComponent(uPrefix + sourcePath)
+        + "&f.sid=" + encodeURIComponent(fsid)
+        + "&bl=" + encodeURIComponent(bl)
+        + "&hl=en";
+
+      while (pages < maxPages) {
+        var rpcArgs = extraArgs ? [filterArg, tok, 100, null, []] : [filterArg, tok, 100];
+        var freq = JSON.stringify([[["y3VFHd", JSON.stringify(rpcArgs), null, "generic"]]]);
+        var body = "f.req=" + encodeURIComponent(freq) + "&at=" + encodeURIComponent(at);
+        var r = await fetch(url, {
+          method: "POST",
+          credentials: "include",
+          headers: {"content-type": "application/x-www-form-urlencoded;charset=UTF-8"},
+          body: body
+        });
+        if (!r.ok) {
+          return {feed: feedName, error: "HTTP_" + r.status, items: collected, pages: pages, nextToken: tok};
+        }
+        var parsed = parseWrb(await r.text());
+        if (!parsed || !Array.isArray(parsed[0])) {
+          exhausted = true;
+          break;
+        }
+        var items = parsed[0];
+        var nextTok = parsed[1] || null;
+        pages += 1;
+        var pageMinTs = null;
+        for (var it of items) {
+          if (!Array.isArray(it)) continue;
+          var ts = typeof it[4] === "number" ? it[4] : 0;
+          if (ts > 0 && (pageMinTs === null || ts < pageMinTs)) pageMinTs = ts;
+          // Keep compact essential fields to minimize IPC payload size
+          collected.push({
+            pid: Array.isArray(it[3]) ? it[3][0] : null,
+            ts: ts,
+            id: typeof it[5] === "string" ? it[5] : "",
+            product: Array.isArray(it[7]) ? (it[7][0] || "") : "",
+            entry: Array.isArray(it[9]) ? it[9] : [],
+            subentries: Array.isArray(it[13]) ? it[13] : null,
+            devices: Array.isArray(it[19]) ? it[19] : null,
+            links: Array.isArray(it[25]) ? it[25] : null,
+            cats: Array.isArray(it[28]) ? it[28] : null,
+            details: typeof it[34] === "string" ? it[34] : (it[34] ? JSON.stringify(it[34]) : "")
+          });
+        }
+        tok = nextTok;
+        if (!tok || items.length === 0) {
+          exhausted = true;
+          break;
+        }
+        if (stopBeforeUsec > 0 && pageMinTs !== null && pageMinTs <= stopBeforeUsec) {
+          hitWatermark = true;
+          break;
+        }
+        await new Promise(res => setTimeout(res, 220));
+      }
+      return {
+        feed: feedName,
+        items: collected,
+        pages: pages,
+        exhausted: exhausted,
+        hitWatermark: hitWatermark,
+        nextToken: tok
+      };
+    }
+
+    var out = {ok: true, uPrefix: uPrefix, feeds: {}};
+    for (var spec of cfg.specs) {
+      out.feeds[spec.name] = await fetchFeed(
+        spec.name,
+        spec.filterArg,
+        spec.extraArgs,
+        spec.sourcePath,
+        spec.stopBeforeUsec,
+        spec.maxPages,
+        spec.startToken
+      );
+    }
+    window.__eg_result = JSON.stringify(out);
+  } catch (e) {
+    window.__eg_result = JSON.stringify({error: "JS_EXCEPTION", detail: String(e)});
+  }
+})"""
+
+
+def chrome_is_running() -> bool:
+    p = subprocess.run(["/usr/bin/pgrep", "-x", "Google Chrome"], capture_output=True)
+    return p.returncode == 0
+
+
+def run_chrome_myactivity_batch(account: str, specs: list[dict]) -> dict:
+    """Open ONE silent background tab in Chrome, run batched y3VFHd RPCs, always close tab."""
+    target_url = f"https://myactivity.google.com/product/gemini?authuser={urllib.parse.quote(account)}"
+    cfg_json = json.dumps({"specs": specs})
+    js_call = f"{CHROME_FETCH_JS}({cfg_json}); 'STARTED'"
+
+    applescript = r'''
+on run argv
+  set targetUrl to item 1 of argv
+  set jsCode to item 2 of argv
+  tell application "Google Chrome"
+    if (count of windows) = 0 then
+      return "{\"error\":\"NO_CHROME_WINDOW\"}"
+    end if
+    set w to front window
+    set origIdx to active tab index of w
+    set t to make new tab at end of tabs of w with properties {URL:targetUrl}
+    try
+      set active tab index of w to origIdx
+    end try
+    set res to ""
+    try
+      -- Wait until document finishes initial load (max ~12s)
+      repeat 30 times
+        delay 0.4
+        set readyState to execute t javascript "document.readyState"
+        if readyState is "complete" then exit repeat
+      end repeat
+      delay 1.0
+      execute t javascript jsCode
+      repeat 240 times
+        delay 0.5
+        set res to execute t javascript "window.__eg_result || ''"
+        if res is not "" then exit repeat
+      end repeat
+    on error errMsg
+      set res to "{\"error\":\"APPLESCRIPT_ERR\",\"detail\":\"" & errMsg & "\"}"
+    end try
+    try
+      close t
+    end try
+    try
+      set active tab index of w to origIdx
+    end try
+    return res
+  end tell
+end run
+'''
+    p = subprocess.run(
+        ["/usr/bin/osascript", "-e", applescript, target_url, js_call],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if p.returncode != 0:
+        return {"error": "OSASCRIPT_FAILED", "detail": (p.stderr or p.stdout or "")[:300]}
+    raw = (p.stdout or "").strip()
+    if not raw:
+        return {"error": "EMPTY_RESULT"}
+    return json.loads(raw)
+
+
+def extract_gemini_response_html(details_raw: str) -> str:
+    if not details_raw:
+        return ""
+    try:
+        parsed = json.loads(details_raw)
+    except Exception:
+        return html_to_text(details_raw, max_chars=20000)
+    chunks: list[str] = []
+
+    def walk(node):
+        if isinstance(node, str):
+            if node.strip():
+                chunks.append(node)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x)
+
+    walk(parsed)
+    return html_to_text("\n".join(chunks), max_chars=20000)
+
+
+def extract_attachments_and_conv(links) -> tuple[str, str, list[str]]:
+    conv_url = ""
+    conv_id = ""
+    attachments: list[str] = []
+    if not isinstance(links, list):
+        return conv_url, conv_id, attachments
+    for item in links:
+        if not isinstance(item, list):
+            continue
+        for val in item:
+            if not isinstance(val, str):
+                continue
+            if "gemini.google.com/app/" in val and not conv_url:
+                conv_url = val.split("?")[0]
+                m = re.search(r"gemini\.google\.com/app/([A-Za-z0-9_-]+)", val)
+                if m:
+                    conv_id = m.group(1)
+            elif "contribution.usercontent.google.com" in val:
+                m = re.search(r"filename=([^&]+)", val)
+                if m:
+                    attachments.append(urllib.parse.unquote(m.group(1)))
+    return conv_url, conv_id, attachments
+
+
+def is_automated_gemini_prompt(prompt_text: str) -> bool:
+    p = (prompt_text or "").lstrip()
+    return (
+        p.startswith("<Automated scheduled action execution:")
+        or p.startswith("<Automated subagent execution update>")
+        or "## Triggered scheduled query:" in p[:500]
+    )
+
+
+def ingest_activity_items(con: sqlite3.Connection, account: str, feed: str, raw_items: list[dict], now: int) -> tuple[int, int]:
+    """Convert raw My Activity items into canonical L1+L2 rows and upsert locally."""
+    rows = []
+    max_ts_usec = 0
+    for it in raw_items:
+        ts_usec = int(it.get("ts") or 0)
+        if ts_usec > max_ts_usec:
+            max_ts_usec = ts_usec
+        ev_ts = int(ts_usec // 1_000_000) if ts_usec > 1e12 else (ts_usec or now)
+        act_id = str(it.get("id") or "")
+        pid = it.get("pid")
+        product = str(it.get("product") or "").strip()
+        entry = it.get("entry") or []
+        text0 = str(entry[0]) if len(entry) > 0 and entry[0] is not None else ""
+        verb = str(entry[2]) if len(entry) > 2 and entry[2] is not None else ""
+        raw_url = str(entry[3]) if len(entry) > 3 and entry[3] is not None else ""
+        url = unwrap_google_url(raw_url)
+        details_raw = str(it.get("details") or "")
+
+        # Extract device names (e.g., "iOS Google App", "Android")
+        devices: list[str] = []
+        if isinstance(it.get("devices"), list):
+            for d in it["devices"]:
+                if isinstance(d, list) and d and isinstance(d[0], str):
+                    devices.append(d[0])
+                elif isinstance(d, str):
+                    devices.append(d)
+
+        uid_seed = act_id or f"{feed}:{ts_usec}:{text0[:120]}"
+        uid = hashlib.sha1(uid_seed.encode("utf-8", errors="replace")).hexdigest()[:16]
+        ym = ym_for_ts(ev_ts)
+
+        if feed == "gemini":
+            prompt_text = clean_text(text0, max_chars=8000)
+            resp_text = extract_gemini_response_html(details_raw)
+            conv_url, conv_id, attachments = extract_attachments_and_conv(it.get("links"))
+            auto = is_automated_gemini_prompt(prompt_text)
+            acct_dir = canonical_account_dir(account)
+            is_primary = acct_dir == canonical_account_dir(DEFAULT_ACCOUNT)
+            if is_primary:
+                sub = "gemini_live:auto" if auto else "gemini_live"
+            else:
+                acct_tag = acct_dir.split("@")[0]
+                sub = f"gemini_live:{acct_tag}:auto" if auto else f"gemini_live:{acct_tag}"
+            title_src = prompt_text.splitlines()[0] if prompt_text else (verb or "Gemini prompt")
+            if auto:
+                m = re.search(r'execution:\s*"([^"]+)"', prompt_text)
+                title = f"[Auto] {m.group(1)}" if m else "[Auto] Gemini subagent/heartbeat"
+            else:
+                title = clean_text(title_src, max_chars=180)
+            body_parts = [f"[user] {prompt_text}"]
+            if attachments:
+                body_parts.append(f"[attachments] {', '.join(attachments)}")
+            if resp_text:
+                body_parts.append(f"[gemini] {resp_text}")
+            body = clean_text("\n\n".join(body_parts), max_chars=24000)
+            uri = f"chat://gemini-live/{uid}"
+            rel_p = f"~/Mac-Live/Documents/06_Memory/AI-Chats/Gemini/{acct_dir}/Live/{ym}.jsonl"
+            chash = hashlib.sha1(f"{uid}:{len(body)}:{body[:300]}".encode("utf-8", errors="replace")).hexdigest()[:16]
+            meta = json.dumps({
+                "account": account,
+                "activity_id": act_id[:120],
+                "ts_usec": ts_usec,
+                "verb": verb,
+                "conv_id": conv_id,
+                "conv_url": conv_url,
+                "attachments": attachments[:10],
+                "is_automated": auto,
+                "devices": devices,
+            }, ensure_ascii=False)
+            rows.append((uri, "chat", sub, title, body, "gemini", rel_p, chash, len(body), ev_ts, now, meta))
+        else:
+            # Skip Gemini items inside general myactivity feed (already ingested richly by gemini feed)
+            if feed == "myactivity" and (pid == 70 or product.lower() == "gemini apps"):
+                continue
+            prod_slug = "youtube" if feed == "youtube" else slugify(product or "google")
+            acct_dir = canonical_account_dir(account)
+            is_primary = acct_dir == canonical_account_dir(DEFAULT_ACCOUNT)
+            sub = f"google:{prod_slug}" if is_primary else f"google:{acct_dir.split('@')[0]}:{prod_slug}"
+            title_clean = clean_text(text0, max_chars=240)
+            prefix = f"{verb}: " if verb and not title_clean.lower().startswith(verb.lower()) else ""
+            title = f"{prefix}{title_clean}"[:240] or f"{product} activity"
+            body_lines = [title]
+            if url:
+                body_lines.append(f"URL: {url}")
+            if devices:
+                body_lines.append(f"Client: {', '.join(devices)}")
+            # Include any extra text from subentries or details (e.g., channel name on YouTube)
+            extra_bits: list[str] = []
+            if isinstance(it.get("subentries"), list):
+                for se in it["subentries"]:
+                    if isinstance(se, list):
+                        for s_el in se:
+                            if isinstance(s_el, str) and s_el.strip() and not s_el.startswith("http"):
+                                extra_bits.append(s_el.strip())
+            if details_raw and not details_raw.startswith("["):
+                extra_bits.append(html_to_text(details_raw, max_chars=2000))
+            if extra_bits:
+                body_lines.append(" | ".join(dict.fromkeys(extra_bits))[:1500])
+            body = clean_text("\n".join(body_lines), max_chars=8000)
+            uri = f"activity://google/{prod_slug}/{uid}"
+            prod_folder = "YouTube" if feed == "youtube" else safe_product_folder(product or prod_slug)
+            rel_p = f"~/Mac-Live/Documents/06_Memory/Google-Activity/{acct_dir}/My Activity/{prod_folder}/{ym}.jsonl"
+            chash = hashlib.sha1(f"{uid}:{title}:{url}".encode("utf-8", errors="replace")).hexdigest()[:16]
+            meta = json.dumps({
+                "account": account,
+                "feed": feed,
+                "product": product or prod_slug,
+                "product_id": pid,
+                "verb": verb,
+                "url": url,
+                "devices": devices,
+                "ts_usec": ts_usec,
+            }, ensure_ascii=False)
+            rows.append((uri, "activity", sub, title, body, product or "Google", rel_p, chash, len(body), ev_ts, now, meta))
+
+    if rows:
+        with con:
+            con.executemany(UPSERT_LOCAL_SQL, rows)
+    return len(rows), max_ts_usec
+
+
+def sync_chrome_myactivity(
+    con: sqlite3.Connection,
+    account: str,
+    wanted_feeds: list[str],
+    backfill: bool,
+    max_pages_override: int | None,
+    quiet: bool = False,
+) -> dict:
+    if not chrome_is_running():
+        log("  [activity] Chrome not running; skipping My Activity sync.", quiet=quiet)
+        return {"skipped": "chrome_not_running"}
+
+    feed_defs = {
+        "gemini": {
+            "filterArg": [None, None, None, None, None, None, None, ["bard"]],
+            "extraArgs": False,
+            "sourcePath": "/product/gemini",
+            "defaultMaxPages": 3,
+            "backfillPages": 25,
+        },
+        "activity": {
+            "filterArg": [[]],
+            "extraArgs": True,
+            "sourcePath": "/myactivity",
+            "defaultMaxPages": 3,
+            "backfillPages": 25,
+        },
+        "yt": {
+            "filterArg": [None, ["youtube"]],
+            "extraArgs": True,
+            "sourcePath": "/product/youtube",
+            "defaultMaxPages": 2,
+            "backfillPages": 20,
+        },
+    }
+
+    now = int(time.time())
+    acct_dir = canonical_account_dir(account)
+    is_primary = acct_dir == canonical_account_dir(DEFAULT_ACCOUNT)
+    specs = []
+    for key in wanted_feeds:
+        if key not in feed_defs:
+            continue
+        fd = feed_defs[key]
+        feed_name = {"gemini": "gemini", "activity": "myactivity", "yt": "youtube"}[key]
+        wm_key = f"wm_usec:{feed_name}" if is_primary else f"wm_usec:{acct_dir}:{feed_name}"
+        wm = int(get_meta(con, wm_key, "0") or "0")
+        # Overlap watermark by 10 min so concurrent edits/late-arriving cards are never missed
+        stop_before = 0 if backfill else max(0, wm - 600_000_000)
+        mp = max_pages_override if max_pages_override is not None else (fd["backfillPages"] if backfill else fd["defaultMaxPages"])
+        specs.append({
+            "name": feed_name,
+            "filterArg": fd["filterArg"],
+            "extraArgs": fd["extraArgs"],
+            "sourcePath": fd["sourcePath"],
+            "stopBeforeUsec": stop_before,
+            "maxPages": mp,
+            "startToken": None,
+        })
+
+    if not specs:
+        return {"skipped": "no_feeds"}
+
+    # Batch into chunks of <= 12 pages per Chrome invocation if deep backfill requested
+    summary: dict[str, dict] = {}
+    res = run_chrome_myactivity_batch(account, specs)
+    if res.get("error"):
+        set_meta(con, "chrome_last_error" if is_primary else f"chrome_last_error:{acct_dir}", json.dumps(res)[:300])
+        log(f"  [activity:{acct_dir}] error: {res}", quiet=quiet)
+        return res
+
+    set_meta(con, "chrome_last_error" if is_primary else f"chrome_last_error:{acct_dir}", "")
+    set_meta(con, "chrome_last_sync_ts" if is_primary else f"chrome_last_sync_ts:{acct_dir}", str(now))
+    feeds_out = res.get("feeds") or {}
+    for feed_name, fdata in feeds_out.items():
+        items = fdata.get("items") or []
+        cnt, max_ts = ingest_activity_items(con, account, feed_name, items, now)
+        wm_key = f"wm_usec:{feed_name}" if is_primary else f"wm_usec:{acct_dir}:{feed_name}"
+        prev_wm = int(get_meta(con, wm_key, "0") or "0")
+        if max_ts > prev_wm:
+            set_meta(con, wm_key, str(max_ts))
+        summary[feed_name] = {
+            "pages": fdata.get("pages", 0),
+            "fetched": len(items),
+            "upserted": cnt,
+            "exhausted": bool(fdata.get("exhausted")),
+            "hit_watermark": bool(fdata.get("hitWatermark")),
+            "error": fdata.get("error"),
+        }
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Backdesk Push: L1 recall.sqlite upsert + L2 immutable monthly JSONL archive
+# ---------------------------------------------------------------------------
+REMOTE_PUSH_PY = r"""
+import json, os, sqlite3, sys, time
+
+home = os.path.expanduser("~")
+recall_db = os.path.join(home, ".entity", "recall.sqlite")
+if not os.path.isfile(recall_db):
+    sys.exit("recall.sqlite missing on Backdesk")
+
+payload = json.loads(sys.stdin.read())
+items = payload.get("items") or []
+if not items:
+    print(json.dumps({"upserted": 0, "jsonl_written": 0}))
+    sys.exit(0)
+
+# 1. Upsert into Backdesk recall.sqlite (L1 unified FTS5 + SQL index)
+con = sqlite3.connect(recall_db, timeout=30)
+con.execute("PRAGMA busy_timeout = 30000")
+batch = [
+    (
+        it["uri"], it["source"], it["subsource"], it["title"], it["body"],
+        it["author"], it["path"], it["content_hash"], it["size"],
+        it["event_ts"], it["valid_from"], 0, it["meta_json"]
+    )
+    for it in items
+]
+with con:
+    con.executemany(
+        '''
+        INSERT INTO items (
+            uri, source, subsource, title, body, author, path,
+            content_hash, size, event_ts, valid_from, superseded_at, shared, meta_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ON CONFLICT(uri) DO UPDATE SET
+            source = excluded.source,
+            subsource = excluded.subsource,
+            title = excluded.title,
+            body = excluded.body,
+            author = excluded.author,
+            path = excluded.path,
+            content_hash = excluded.content_hash,
+            size = excluded.size,
+            event_ts = excluded.event_ts,
+            valid_from = excluded.valid_from,
+            superseded_at = NULL,
+            meta_json = excluded.meta_json
+        ''',
+        batch,
+    )
+con.close()
+
+# 2. Append immutable L2 raw JSONL traces grouped by target path
+by_path = {}
+for it in items:
+    rp = it.get("path") or ""
+    if not rp.startswith("~/"):
+        continue
+    abs_p = os.path.join(home, rp[2:])
+    by_path.setdefault(abs_p, []).append(it)
+
+written = 0
+for abs_p, group in by_path.items():
+    os.makedirs(os.path.dirname(abs_p), exist_ok=True)
+    # Track existing URIs in this monthly file to avoid duplicate JSONL lines on re-sync
+    seen = set()
+    if os.path.isfile(abs_p):
+        try:
+            with open(abs_p, "r", encoding="utf-8", errors="replace") as rf:
+                for line in rf:
+                    if '"uri":' in line:
+                        try:
+                            seen.add(json.loads(line).get("uri"))
+                        except Exception:
+                            pass
+        except OSError:
+            pass
+    to_write = [it for it in group if it["uri"] not in seen]
+    if to_write:
+        with open(abs_p, "a", encoding="utf-8") as wf:
+            for it in to_write:
+                wf.write(json.dumps(it, ensure_ascii=False) + "\n")
+                written += 1
+
+# 3. Notify Nextcloud so newly written live folders/files appear immediately on Mac/iPad
+if written > 0:
+    import subprocess
+    scan_paths = set()
+    for abs_p in by_path:
+        marker = "/Mac-Live/Documents/"
+        idx = abs_p.find(marker)
+        if idx != -1:
+            rel_nc = os.path.dirname(abs_p[idx + len(marker):])
+            scan_paths.add(f"/aryan/files/Documents/{rel_nc}")
+    for sp in sorted(scan_paths)[:12]:
+        try:
+            subprocess.run(
+                ["docker", "exec", "nextcloud_app", "occ", "files:scan", f"--path={sp}", "--shallow"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except Exception:
+            pass
+
+print(json.dumps({"upserted": len(batch), "jsonl_written": written}))
+"""
+
+
+def push_unsynced_to_backdesk(con: sqlite3.Connection, batch_size: int = 400, quiet: bool = False) -> dict:
+    total_upserted = 0
+    total_jsonl = 0
+    while True:
+        rows = con.execute(
+            """
+            SELECT id, uri, source, subsource, title, body, author, path,
+                   content_hash, size, event_ts, valid_from, meta_json
+            FROM items
+            WHERE synced_backdesk = 0
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (batch_size,),
+        ).fetchall()
+        if not rows:
+            break
+        payload_items = [
+            {
+                "uri": r[1],
+                "source": r[2],
+                "subsource": r[3],
+                "title": r[4],
+                "body": r[5],
+                "author": r[6],
+                "path": r[7],
+                "content_hash": r[8],
+                "size": r[9],
+                "event_ts": r[10],
+                "valid_from": r[11],
+                "meta_json": r[12],
+            }
+            for r in rows
+        ]
+        try:
+            out = subprocess.check_output(
+                SSH_CMD + [f"python3 -c {shlex.quote(REMOTE_PUSH_PY)}"],
+                input=json.dumps({"items": payload_items}),
+                text=True,
+                timeout=90,
+            )
+            res = json.loads(out)
+        except Exception as e:
+            log(f"  [backdesk] push failed (will retry next tick): {e}", quiet=quiet)
+            return {"upserted": total_upserted, "jsonl_written": total_jsonl, "error": str(e)[:200]}
+
+        ids = [(r[0],) for r in rows]
+        with con:
+            con.executemany("UPDATE items SET synced_backdesk = 1 WHERE id = ?", ids)
+        total_upserted += int(res.get("upserted", 0))
+        total_jsonl += int(res.get("jsonl_written", 0))
+
+    if total_upserted > 0:
+        set_meta(con, "backdesk_last_push_ts", str(int(time.time())))
+    return {"upserted": total_upserted, "jsonl_written": total_jsonl}
+
+
+def print_stats(con: sqlite3.Connection) -> None:
+    print(f"# Google Live Sync Stats ({LOCAL_DB})")
+    total = con.execute("SELECT count(*) FROM items").fetchone()[0]
+    unsynced = con.execute("SELECT count(*) FROM items WHERE synced_backdesk = 0").fetchone()[0]
+    threads = con.execute("SELECT count(*) FROM gmail_threads").fetchone()[0]
+    print(f"- **Total local items:** `{total:,}` · **Unsynced to Backdesk:** `{unsynced:,}` · **Tracked Gmail threads:** `{threads:,}`")
+    print("\n| Source | Subsource | Count | Oldest | Latest |")
+    print("|---|---|---:|---|---|")
+    for src, sub, cnt, mn, mx in con.execute(
+        """
+        SELECT source, subsource, count(*),
+               datetime(min(event_ts), 'unixepoch', 'localtime'),
+               datetime(max(event_ts), 'unixepoch', 'localtime')
+        FROM items
+        GROUP BY source, subsource
+        ORDER BY count(*) DESC
+        """
+    ):
+        print(f"| `{src}` | `{sub}` | {cnt:,} | {mn or '—'} | {mx or '—'} |")
+    print("\n## Meta / Watermarks")
+    for k, v in con.execute("SELECT key, value FROM meta ORDER BY key"):
+        print(f"- `{k}` = `{v[:100]}`")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="entity-google-sync", description="Live incremental sync for Gmail, Gemini, Google My Activity, and YouTube.")
+    ap.add_argument("--account", default=DEFAULT_ACCOUNT, help=f"Google account email (default: {DEFAULT_ACCOUNT})")
+    ap.add_argument("--only", default="gmail,gemini,activity,yt", help="Comma-separated feeds: gmail,gemini,activity,yt")
+    ap.add_argument("--backfill", action="store_true", help="Deep historical backfill for selected feeds")
+    ap.add_argument("--backfill-since", default=DEFAULT_BACKFILL_SINCE, help=f"Gmail backfill start date YYYY/MM/DD (default: {DEFAULT_BACKFILL_SINCE})")
+    ap.add_argument("--backfill-budget", type=int, default=12, help="Incremental Gmail backfill threads per regular tick (default: 12)")
+    ap.add_argument("--pace", type=float, default=1.5, help="Seconds between Gmail thread fetches to respect gwscli quota (default: 1.5)")
+    ap.add_argument("--max-pages", type=int, default=None, help="Override max pages (100 items/page) for My Activity feeds")
+    ap.add_argument("--no-push", action="store_true", help="Skip pushing delta to Backdesk")
+    ap.add_argument("--push-only", action="store_true", help="Only push unsynced local rows to Backdesk")
+    ap.add_argument("--stats", action="store_true", help="Print local sync statistics and exit")
+    ap.add_argument("--quiet", action="store_true", help="Log to ~/.entity/google-sync.log without stdout")
+    ap.add_argument("--json", action="store_true", help="Print final summary as JSON")
+    args = ap.parse_args()
+
+    con = open_local_db()
+    if args.stats:
+        print_stats(con)
+        con.close()
+        return
+
+    if not acquire_lock():
+        if not args.quiet:
+            print("Another entity-google-sync instance is already running.", file=sys.stderr)
+        con.close()
+        return
+
+    t0 = time.time()
+    result: dict = {"account": args.account}
+    try:
+        if not args.push_only:
+            wanted = [x.strip().lower() for x in args.only.split(",") if x.strip()]
+            if "gmail" in wanted:
+                try:
+                    result["gmail"] = sync_gmail(
+                        con,
+                        account=args.account,
+                        backfill=args.backfill,
+                        backfill_since=args.backfill_since,
+                        backfill_budget=args.backfill_budget,
+                        pace_sec=args.pace,
+                        quiet=args.quiet,
+                    )
+                except AuthError as e:
+                    result["gmail"] = {"error": "AUTH_REQUIRED", "detail": str(e)}
+                    log(f"  [gmail] auth required: {e}", quiet=args.quiet)
+                except Exception as e:
+                    result["gmail"] = {"error": str(e)[:260]}
+                    log(f"  [gmail] error: {e}", quiet=args.quiet)
+
+            chrome_feeds = [x for x in wanted if x in ("gemini", "activity", "yt")]
+            if chrome_feeds:
+                result["chrome"] = sync_chrome_myactivity(
+                    con,
+                    account=args.account,
+                    wanted_feeds=chrome_feeds,
+                    backfill=args.backfill,
+                    max_pages_override=args.max_pages,
+                    quiet=args.quiet,
+                )
+
+        if not args.no_push:
+            result["backdesk"] = push_unsynced_to_backdesk(con, quiet=args.quiet)
+
+        result["elapsed_s"] = round(time.time() - t0, 1)
+        log(f"sync complete in {result['elapsed_s']}s: {json.dumps(result, default=str)[:450]}", quiet=args.quiet)
+        if args.json:
+            print(json.dumps(result, indent=2))
+    finally:
+        con.close()
+        release_lock()
+
+
+if __name__ == "__main__":
+    main()

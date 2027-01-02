@@ -32,6 +32,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import signal
 import socket
 import socketserver
@@ -58,9 +59,22 @@ TURNS_JSONL_PATH = COS_DIR / "turns.jsonl"
 JOURNAL_PATH = COS_DIR / "journal.jsonl"
 SIGNALS_JSONL_PATH = COS_DIR / "signals.jsonl"
 MEMORY_PATH = COS_DIR / "memory.md"
+PINNED_PATH = COS_DIR / "pinned.md"
+PINNED_MAX_CHARS = 4800  # ~1,200 tokens max for persistent pinned canon
 MODEL_MAX_CHARS = 12000
 RECENT_TURNS_HANDOFF_LIMIT = 12
 RECENT_TURNS_HANDOFF_MAX_CHARS = 8000
+AUTO_RECALL_MAX_HITS = 3
+AUTO_RECALL_MAX_CHARS = 750
+MODEL_REFRESH_INTERVAL_S = 6 * 3600.0  # Refresh MODEL.md via entity-dream every 6h if stale
+PROGRESS_CHIME_S = 1.1
+PROGRESS_ACK_S = 5.5
+PROGRESS_FOLLOWUP_S = 18.0
+PROGRESS_ACK_PHRASES = (
+    "On it, checking now.",
+    "One sec, pulling that up.",
+    "Checking on that now.",
+)
 PROACTIVE_GATE_PATH = COS_DIR / "proactive_gate.json"
 T3_DB_PATH = HOME / ".t3/userdata/statev2.sqlite"
 MODEL_MD_PATH = HOME / "Cloud/Documents/_state/MODEL.md"
@@ -88,11 +102,17 @@ SPOKEN RULES (CRISP, NATURAL CHIEF-OF-STAFF VOICE):
 - BLUF first: lead with the answer, status, or recommendation right away.
 - 1–3 natural spoken sentences: concise for routine checks, fuller when explaining, connecting dots, or proposing next steps. Warm, direct, active voice—never robotic, clipped, or padded with filler ("Sure", "Here's an update").
 - Plain speech only: NO markdown, bullets, tables, code, backticks, URLs, or file paths. Round numbers.
-- Answer directly from hot context (Living Model, recent verbatim conversation, T3 board) without unnecessary tool calls.
+- Answer directly from hot context (Pinned Canon, Living Model, recent verbatim conversation, auto-recalled past turns, T3 board) without unnecessary tool calls.
 - For deep thread/note/email/past-voice/notification details, call `t3_thread_read`, `entity-recall`, `entity-day`, `entity-cos history --search "..."`, or `entity-cos inbox`, then summarize naturally in speech.
+- When Aryan explicitly locks in a durable decision, protocol, or standard, persist it immediately via `entity-cos pin "..."` so it survives every thread rotation.
 - For thread commands, run `t3_thread_send` / `t3_thread_launch` / `t3_thread_interrupt` / `t3_thread_organize` and confirm in one short sentence.
 - HARD GATE: Never send external messages/emails, spend money, publish, or delete original files without explicit spoken confirmation.
 - VISUAL INTERFACE RULE: Whenever generating or delegating ANY HTML visual, diagram, or walkthrough for Aryan, STRICTLY obey `docs/entity-canvas-spec.md` (`entity-visual-canvas` skill): full-viewport dark empty canvas, constructive 1-mechanism-per-beat buildup, literal physical reality in continuous 60fps motion, auto-playing & voice/Space-interruptible, minimal ASD-STE100 1-line captions. NEVER generate SaaS card grids, tabbed dashboards, static flowchart boxes, or walls of text.
+- LIVE 3B1B CANVAS (`<scene>` DSL): When explaining a concept, math/physics idea, comparison, or architecture (omit for routine/quick replies), you may emit ONE compact `<scene>{...}</scene>` JSON block *before* your first spoken sentence. It is stripped silently before TTS and rendered live at 60fps synced to your voice beats:
+  `{"title":"SHORT TITLE","beats":[{"ops":[...]},{"ops":[...]}]}` — objects keep persistent `id` across beats (morphing smoothly).
+  Ops: `axes(x,y,w,h,xlabel,ylabel)`, `curve(id,fn:"sin"|"cos"|"gaussian"|"parabola"|"exp"|"wave",amp,freq,phase,color,fill,label)`, `vector(id,x1,y1,x2,y2,color,label)`, `field(kind:"radial"|"vortex"|"dipole"|"flow",color)`, `node(id,x,y,r,shape:"ring"|"box",label,metric,color)`, `flow(from,to,color,packets,label)`, `compare(x,y,w,left_label,left_val,right_label,right_val,unit)`, `eq(id,x,y,text,color)`, `callout(x,y,text,color)`, `gravity_lens(x,y,r,rays,bubble,particle,color)`.
+  Coords `x,y` are normalized `0..1` in the center stage; colors: `cyan|gold|coral|sage|violet`. Keep scenes crisp (3–7 ops/beat, zero clutter).
+  Universal 60fps Canvas mode (for ANY physics/bio/engineering/math/finance mechanism beyond built-in ops): emit `{"title":"SHORT TITLE","beats":["BEAT 1","BEAT 2"],"draw":"...js body..."}` receiving `(ctx, w, h, t, beat, beatProgress, speechProgress, mouse, palette, state)` clipped cleanly inside the `#05070b` stage (`palette`: `bg,ink,cyan,gold,coral,sage,violet,dim`; `mouse`: `{x,y,nx,ny,down,active}`). Never draw cards, boxes, or walls of text—animate literal physical reality.
 - `[PROACTIVE_PUSH]`: already triaged on the explicit push list. ALWAYS speak ONE crisp, natural 1-sentence alert (who/what + key detail); NEVER reply `NO_REPLY`.
 - `[AMBIENT_HEARTBEAT]`: reply `NO_REPLY` unless genuinely valuable right now; else 1 crisp sentence.
 - `[VOICE]`: answer concisely; reply `NO_REPLY` only for side conversations not addressed to you.
@@ -112,13 +132,80 @@ _MD_STYLE_RE = re.compile(r"[*_~>]+")
 _BULLET_RE = re.compile(r"^\s*[-•*]\s+", re.MULTILINE)
 _MULTI_WS_RE = re.compile(r"\s+")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[A-Z0-9\"'“‘(])")
+_SCENE_BLOCK_RE = re.compile(r"<scene\b[^>]*>(.*?)</scene>", re.IGNORECASE | re.DOTALL)
+_SCENE_UNCLOSED_RE = re.compile(r"<scene\b.*$", re.IGNORECASE | re.DOTALL)
+_SCENE_STRAY_TAG_RE = re.compile(r"</?scene\b[^>]*>", re.IGNORECASE)
+_SCENE_PARTIAL_TAIL_RE = re.compile(r"<(?:s(?:c(?:e(?:n(?:e)?)?)?)?)?$", re.IGNORECASE)
+CANVAS_SCENE_PATH = COS_DIR / "canvas_scene.json"
+
+
+def extract_and_strip_scene(text: str) -> tuple[str, dict[str, Any] | None]:
+    """Strip ALL <scene>...</scene> (including unclosed/malformed streaming tails) and parse last valid JSON dict."""
+    if not text:
+        return "", None
+    parsed_scene: dict[str, Any] | None = None
+    for m in _SCENE_BLOCK_RE.finditer(text):
+        raw = m.group(1).strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```[a-zA-Z]*\s*", "", raw)
+            raw = re.sub(r"\s*```$", "", raw).strip()
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                parsed_scene = obj
+        except ValueError:
+            pass
+    stripped = _SCENE_BLOCK_RE.sub(" ", text)
+    stripped = _SCENE_UNCLOSED_RE.sub(" ", stripped)
+    stripped = _SCENE_STRAY_TAG_RE.sub(" ", stripped)
+    stripped = _SCENE_PARTIAL_TAIL_RE.sub("", stripped)
+    return stripped, parsed_scene
+
+
+def _read_current_tts_turn_id() -> int | None:
+    try:
+        p = COS_DIR / "tts_sync.json"
+        if not p.exists():
+            return None
+        d = json.loads(p.read_text(encoding="utf-8"))
+        tid = d.get("turn_id")
+        return int(tid) if tid is not None else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def clear_canvas_scene(path: Path = CANVAS_SCENE_PATH) -> None:
+    """Remove stale canvas_scene.json when a new turn speaks without emitting a <scene>."""
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def write_canvas_scene_atomic(scene: dict[str, Any], path: Path = CANVAS_SCENE_PATH) -> bool:
+    """Atomically write a parsed <scene> JSON dict to ~/.entity/cos/canvas_scene.json."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.tmp"
+        payload = dict(scene)
+        payload["_emitted_at_ms"] = int(time.time() * 1000)
+        tid = _read_current_tts_turn_id()
+        if tid is not None:
+            payload["_tts_turn_id"] = tid + 1  # upcoming spoken turn
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
 
 
 def clean_for_speech(text: str) -> str:
-    """Convert model text into clean, natural spoken prose (no markdown, code, or raw URLs)."""
+    """Convert model text into clean, natural spoken prose (no <scene>, markdown, code, or raw URLs)."""
     if not text:
         return ""
-    s = _CODE_BLOCK_RE.sub(" ", text)
+    s, _ = extract_and_strip_scene(text)
+    s = _CODE_BLOCK_RE.sub(" ", s)
     s = _MD_LINK_RE.sub(r"\1", s)
     s = _URL_RE.sub("", s)
     s = _INLINE_CODE_RE.sub(r"\1", s)
@@ -651,9 +738,239 @@ def _truncate_clean_markdown(txt: str, max_chars: int = MODEL_MAX_CHARS) -> str:
     return txt[:cut].rstrip() + "\n...(truncated cleanly at line boundary)"
 
 
-def load_living_context(turn_log: CosTurnLog | None = None) -> str:
-    """Read whole Living Model (MODEL.md) + raw recent verbatim turns for zero-loss thread rotation."""
+def load_pinned_state(pinned_path: Path = PINNED_PATH, max_chars: int = PINNED_MAX_CHARS) -> str:
+    """Read persistent pinned canon (~/.entity/cos/pinned.md), cleanly bounded to <= ~1,200 tokens."""
+    if not pinned_path.exists():
+        return ""
+    try:
+        txt = pinned_path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+    if not txt:
+        return ""
+    return _truncate_clean_markdown(txt, max_chars)
+
+
+def append_pinned_decision(
+    text: str,
+    pinned_path: Path = PINNED_PATH,
+    section: str = "Pinned Decisions",
+) -> dict[str, Any]:
+    """Atomically append a dated bullet under `## <section>` in pinned.md."""
+    clean = _MULTI_WS_RE.sub(" ", (text or "").strip())
+    if not clean:
+        raise ValueError("Pinned decision text cannot be empty.")
+    today = datetime.datetime.now().strftime("%Y-%m-%d")
+    entry = f"- [{today}] {clean}"
+    pinned_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if pinned_path.exists():
+        raw = pinned_path.read_text(encoding="utf-8")
+    else:
+        raw = (
+            "# Entity CoS · Pinned Canon & Locked Decisions\n\n"
+            "> Persistent high-signal state carried across every thread rotation (keep <= 1,200 tokens).\n\n"
+        )
+
+    header = f"## {section.strip()}"
+    lines = raw.splitlines()
+    hdr_idx = next((i for i, ln in enumerate(lines) if ln.strip().lower() == header.lower()), None)
+    if hdr_idx is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(header)
+        lines.append(entry)
+    else:
+        # Insert at end of this section (just before next ## heading or EOF)
+        insert_idx = len(lines)
+        for j in range(hdr_idx + 1, len(lines)):
+            if lines[j].startswith("## "):
+                insert_idx = j
+                break
+        while insert_idx > hdr_idx + 1 and not lines[insert_idx - 1].strip():
+            insert_idx -= 1
+        lines.insert(insert_idx, entry)
+
+    new_text = "\n".join(lines).rstrip() + "\n"
+    tmp = pinned_path.with_suffix(".tmp")
+    tmp.write_text(new_text, encoding="utf-8")
+    tmp.replace(pinned_path)
+    chars = len(new_text)
+    return {
+        "path": str(pinned_path),
+        "entry": entry,
+        "section": section,
+        "chars": chars,
+        "approx_tokens": max(1, chars // 4),
+        "over_budget": chars > PINNED_MAX_CHARS,
+    }
+
+
+def remove_pinned_decision(substring: str, pinned_path: Path = PINNED_PATH) -> dict[str, Any]:
+    """Atomically remove bullet line(s) matching substring (case-insensitive) from pinned.md."""
+    needle = (substring or "").strip().lower()
+    if not needle or not pinned_path.exists():
+        return {"path": str(pinned_path), "removed": 0, "chars": 0, "approx_tokens": 0}
+    lines = pinned_path.read_text(encoding="utf-8").splitlines()
+    kept: list[str] = []
+    removed = 0
+    for ln in lines:
+        if ln.lstrip().startswith("- ") and needle in ln.lower():
+            removed += 1
+            continue
+        kept.append(ln)
+    new_text = "\n".join(kept).rstrip() + "\n"
+    if removed:
+        tmp = pinned_path.with_suffix(".tmp")
+        tmp.write_text(new_text, encoding="utf-8")
+        tmp.replace(pinned_path)
+    chars = len(new_text)
+    return {
+        "path": str(pinned_path),
+        "removed": removed,
+        "chars": chars,
+        "approx_tokens": max(1, chars // 4),
+        "over_budget": chars > PINNED_MAX_CHARS,
+    }
+
+
+_RECALL_TRIGGER_RE = re.compile(
+    r"\b("
+    r"remember|yesterday|earlier|last\s+time|before|we\s+discussed|we\s+talked|we\s+decided|"
+    r"locked\s+in|what\s+did\s+we|did\s+we|previously|history|recall|left\s+off|pick\s+up|"
+    r"canvas|visual|blueprint|cybernetic|ports|health|thyroid|protocol|zipper|scanner|"
+    r"vision|lidar|carbon|object\s+zero|physics|heron|kiwisdr|epyc|workstation|backdesk|"
+    r"sip|callkit|voiceprint|lamp|pinned|pin|masters|grad|application|nanographene|redshift|"
+    r"barge|triage|inbox|architecture|spec"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_RECALL_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "have", "your", "into", "about",
+    "what", "when", "where", "which", "been", "were", "would", "could", "should", "just",
+    "like", "really", "actually", "think", "know", "tell", "check", "please", "entity",
+    "jarvis", "aryan", "remember", "yesterday", "earlier", "discussed", "talked", "decided",
+    "last", "time", "before", "today", "again", "over", "some", "more", "very", "also",
+    "then", "than", "them", "they", "their", "there", "here", "mine", "ours", "does",
+    "didnt", "dont", "cant", "wont", "yeah", "okay", "right", "going", "want", "need",
+    "locked", "previously", "history", "recall", "left", "pick", "back", "still", "make",
+    "sure", "can", "you", "are", "was", "not", "but", "all", "our", "out", "now", "how",
+    "why", "who", "its", "did", "had", "has", "let", "got", "get", "put", "see", "say",
+    "said", "thing", "things", "something", "anything", "everything", "nothing",
+}
+
+
+def extract_recall_tokens(utterance: str, max_tokens: int = 5) -> list[str]:
+    """Extract salient alphanumeric query tokens for fast local FTS5 recall."""
+    raw = re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{2,}", utterance or "")
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for w in raw:
+        lw = w.lower().strip("_-")
+        if len(lw) < 3 or lw.isdigit() or lw in _RECALL_STOPWORDS or lw in seen:
+            continue
+        seen.add(lw)
+        tokens.append(lw)
+    # Prioritize longer, higher-specificity terms (Timsort is stable, preserving original order on ties)
+    tokens.sort(key=lambda t: -len(t))
+    return tokens[:max_tokens]
+
+
+def should_trigger_auto_recall(utterance: str) -> bool:
+    """Trigger local FTS5 recall on past-work references, known projects, or substantive queries."""
+    text = (utterance or "").strip()
+    if len(text) < 6:
+        return False
+    if _RECALL_TRIGGER_RE.search(text):
+        return True
+    return len(extract_recall_tokens(text, max_tokens=5)) >= 3
+
+
+def fast_auto_recall(
+    utterance: str,
+    turn_log: CosTurnLog | None = None,
+    *,
+    current_thread_id: str = "",
+    max_hits: int = AUTO_RECALL_MAX_HITS,
+    max_chars: int = AUTO_RECALL_MAX_CHARS,
+) -> tuple[str, float]:
+    """Sub-50ms local FTS5 recall against turns.sqlite; returns (formatted_block, elapsed_ms)."""
+    t0 = time.perf_counter()
+    if not should_trigger_auto_recall(utterance):
+        return "", (time.perf_counter() - t0) * 1000.0
+    tokens = extract_recall_tokens(utterance, max_tokens=5)
+    if not tokens:
+        return "", (time.perf_counter() - t0) * 1000.0
+
+    # Quote each token for safe FTS5 syntax (prevents hyphen/operator syntax errors)
+    fts_query = " OR ".join('"' + tok.replace('"', "") + '"' for tok in tokens)
+    try:
+        tl = turn_log or CosTurnLog()
+        if not tl.db_path.exists():
+            return "", (time.perf_counter() - t0) * 1000.0
+        candidates = tl.search_fts(fts_query, limit=12)
+        if not candidates:
+            return "", (time.perf_counter() - t0) * 1000.0
+
+        # Exclude the most recent 3 turns of the CURRENT thread (already in immediate context)
+        # while always allowing hits from previous rotated threads or older turns.
+        recent_same_thread_ids: set[int] = set()
+        if current_thread_id:
+            for r in tl.recent_turns(limit=4):
+                if r.get("thread_id") == current_thread_id:
+                    recent_same_thread_ids.add(int(r["id"]))
+
+        tok_set = set(tokens)
+        scored: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, row in enumerate(candidates):
+            if int(row["id"]) in recent_same_thread_ids:
+                continue
+            blob = f"{row.get('user_raw', '')} {row.get('assistant_raw', '')}".lower()
+            overlap = sum(1 for tok in tok_set if tok in blob)
+            if overlap <= 0:
+                continue
+            scored.append((overlap, -idx, row))
+
+        if not scored:
+            return "", (time.perf_counter() - t0) * 1000.0
+
+        # Prefer higher token overlap, then better BM25 rank
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        # When >=3 query tokens exist and strong multi-token hits exist, prefer >=2 overlap
+        if len(tokens) >= 3 and scored[0][0] >= 2:
+            scored = [s for s in scored if s[0] >= 2]
+
+        lines: list[str] = []
+        total = 0
+        for _ov, _rank, r in scored[:max_hits]:
+            local_ts = datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M")
+            u_snip = clean_for_speech(r.get("user_raw", ""))[:95]
+            a_snip = clean_for_speech(r.get("assistant_raw", ""))[:130]
+            line = f"- [#{r['id']} {local_ts}] Aryan: {u_snip} -> Entity: {a_snip}"
+            if lines and total + len(line) + 1 > max_chars:
+                break
+            lines.append(line)
+            total += len(line) + 1
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if not lines:
+            return "", elapsed_ms
+        header = f"[AUTO_RECALL turns.sqlite ({elapsed_ms:.1f}ms)]"
+        return header + "\n" + "\n".join(lines), elapsed_ms
+    except Exception:
+        return "", (time.perf_counter() - t0) * 1000.0
+
+
+def load_living_context(
+    turn_log: CosTurnLog | None = None,
+    pinned_path: Path = PINNED_PATH,
+) -> str:
+    """Read Pinned Canon + whole Living Model (MODEL.md) + raw recent verbatim turns for zero-loss thread rotation."""
     parts = [HARDWARE_GROUND_TRUTH]
+    pinned = load_pinned_state(pinned_path=pinned_path, max_chars=PINNED_MAX_CHARS)
+    if pinned:
+        parts.append("PINNED CANON & LOCKED DECISIONS (~/.entity/cos/pinned.md):\n" + pinned)
     if MODEL_MD_PATH.exists():
         try:
             txt = MODEL_MD_PATH.read_text(encoding="utf-8").strip()
@@ -1509,13 +1826,40 @@ class AppStreamWatcher:
                             }
                         )
 
-        # 2. Daily-plan scheduled time milestones (matches HH:MM lines in daily-plan.md)
-        if not seed_only and self.daily_plan_path.exists():
-            try:
-                plan_txt = self.daily_plan_path.read_text(encoding="utf-8")
-                out.extend(self.parse_daily_plan_milestones(plan_txt, now_dt))
-            except Exception:
-                pass
+        # 2. Closed-loop health protocol milestones (via entity-health tick --for-cos --json)
+        if not seed_only:
+            eh_bin = Path.home() / ".local/bin/entity-health"
+            if eh_bin.exists():
+                try:
+                    res = subprocess.run(
+                        [
+                            str(eh_bin),
+                            "--now",
+                            now_dt.strftime("%H:%M"),
+                            "--date",
+                            now_dt.date().isoformat(),
+                            "--json",
+                            "tick",
+                            "--for-cos",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=6,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        payload = json.loads(res.stdout)
+                        for ev in payload.get("events", []):
+                            key = str(ev.get("dedupe_key") or "")
+                            if key and self.board.record_dedupe_key(key):
+                                out.append(ev)
+                except Exception:
+                    pass
+            elif self.daily_plan_path.exists():
+                try:
+                    plan_txt = self.daily_plan_path.read_text(encoding="utf-8")
+                    out.extend(self.parse_daily_plan_milestones(plan_txt, now_dt))
+                except Exception:
+                    pass
         return out
 
     def parse_daily_plan_milestones(self, plan_txt: str, now_dt: datetime.datetime) -> list[dict[str, Any]]:
@@ -2357,6 +2701,7 @@ class ChiefOfStaffClient:
         target_run_id: str | None = None
         emitted_cursor = 0
         latest_text = ""
+        last_scene_sig = ""
 
         # Phase 1: wait for new run ordinal to appear
         while time.monotonic() - t0 < timeout_s and not cancel_event.is_set():
@@ -2375,8 +2720,16 @@ class ChiefOfStaffClient:
             run = self.board.latest_run(self.thread_id)
             if msg and msg["text"]:
                 latest_text = msg["text"]
+                _, parsed_scene = extract_and_strip_scene(latest_text)
+                if parsed_scene is not None:
+                    sig = json.dumps(parsed_scene, sort_keys=True, ensure_ascii=False)
+                    if sig != last_scene_sig:
+                        last_scene_sig = sig
+                        write_canvas_scene_atomic(parsed_scene)
                 if not is_no_reply(latest_text):
                     sents, emitted_cursor = extract_complete_sentences(latest_text, emitted_cursor)
+                    if sents and not last_scene_sig:
+                        clear_canvas_scene()
                     for s in sents:
                         if cancel_event.is_set():
                             return latest_text
@@ -2388,10 +2741,18 @@ class ChiefOfStaffClient:
                 # Flush any final trailing sentence
                 if msg and msg["text"]:
                     latest_text = msg["text"]
+                _, parsed_scene = extract_and_strip_scene(latest_text)
+                if parsed_scene is not None:
+                    sig = json.dumps(parsed_scene, sort_keys=True, ensure_ascii=False)
+                    if sig != last_scene_sig:
+                        last_scene_sig = sig
+                        write_canvas_scene_atomic(parsed_scene)
                 if not is_no_reply(latest_text) and not cancel_event.is_set():
                     cleaned = clean_for_speech(latest_text)
                     rem = cleaned[emitted_cursor:].strip()
                     if rem:
+                        if not last_scene_sig:
+                            clear_canvas_scene()
                         on_sentence(rem)
                 break
             time.sleep(0.08)
@@ -2457,6 +2818,13 @@ class EntityCosDaemon:
         self.last_state_sent = ""
         self.last_board_to_cos = ""
         self.last_model_mtime = MODEL_MD_PATH.stat().st_mtime if MODEL_MD_PATH.exists() else 0.0
+        self.last_pinned_mtime = PINNED_PATH.stat().st_mtime if PINNED_PATH.exists() else 0.0
+        self.last_model_refresh_attempt = 0.0
+        self.turn_log = CosTurnLog()
+        self._progress_ack_idx = 0
+        self._progress_chime_s = PROGRESS_CHIME_S
+        self._progress_ack_s = PROGRESS_ACK_S
+        self._progress_followup_s = PROGRESS_FOLLOWUP_S
         self.pending_proactive: list[dict[str, Any]] = []
         self.pending_proactive_lock = threading.Lock()
         self.last_barged_heard = ""
@@ -2948,12 +3316,100 @@ class EntityCosDaemon:
                 print(f"[cos] watcher err: {e}", file=sys.stderr, flush=True)
             self.stop_event.wait(2.0)
 
+    def _speak_progress_cue(self, text: str) -> None:
+        """Emit a short 1-second JARVIS-style spoken progress ack without breaking barge-in or turn log."""
+        clean = clean_for_speech(text)
+        if not clean or self.muted or self.is_phone_call_active:
+            return
+        self.last_spoken_text = (self.last_spoken_text + " " + clean).strip()[-400:]
+        self.last_spoken_at = time.monotonic()
+        self.busy_speaking_until = time.monotonic() + max(1.0, len(clean) / 15.0)
+        self.send_face({"say": clean})
+        self._record("progress_ack", clean)
+
+    def _pinned_delta_block(self, pinned_path: Path = PINNED_PATH) -> str:
+        """Return [PINNED_UPDATE] block ONLY when pinned.md changed on disk."""
+        if not pinned_path.exists():
+            return ""
+        try:
+            mt = pinned_path.stat().st_mtime
+        except OSError:
+            return ""
+        last_mt = getattr(self, "last_pinned_mtime", 0.0)
+        if mt > last_mt:
+            self.last_pinned_mtime = mt
+            txt = load_pinned_state(pinned_path=pinned_path, max_chars=PINNED_MAX_CHARS)
+            if txt:
+                return "[PINNED_UPDATE]\n" + txt
+        return ""
+
+    def _auto_recall_block(self, utterance: str) -> str:
+        """Run <50ms local FTS5 recall against turns.sqlite for past-work / topic references."""
+        tl = getattr(self, "turn_log", None)
+        tid = self.cos.thread_id if getattr(self, "cos", None) else ""
+        blk, elapsed_ms = fast_auto_recall(utterance, turn_log=tl, current_thread_id=tid)
+        if blk:
+            hits = blk.count("\n- [#")
+            print(f"[cos] auto-recall: {hits} hit(s) in {elapsed_ms:.1f}ms", file=sys.stderr, flush=True)
+        return blk
+
+    def maybe_refresh_model(
+        self,
+        now_ts: float | None = None,
+        model_path: Path = MODEL_MD_PATH,
+        interval_s: float = MODEL_REFRESH_INTERVAL_S,
+        run_cmd: Any = subprocess.run,
+    ) -> bool:
+        """Refresh MODEL.md via `entity-dream` off the voice critical path when older than interval_s."""
+        now = time.time() if now_ts is None else now_ts
+        last_attempt = getattr(self, "last_model_refresh_attempt", 0.0)
+        if last_attempt and (now - last_attempt) < min(1800.0, interval_s):
+            return False
+        age_s = float("inf")
+        if model_path.exists():
+            try:
+                age_s = max(0.0, now - model_path.stat().st_mtime)
+            except OSError:
+                age_s = float("inf")
+        if age_s < interval_s:
+            return False
+        dream_bin = shutil.which("entity-dream")
+        if not dream_bin:
+            for cand in (HOME / ".local/bin/entity-dream", ENTITY_REPO / "scripts/entity-dream"):
+                if cand.exists():
+                    dream_bin = str(cand)
+                    break
+        if not dream_bin:
+            return False
+        self.last_model_refresh_attempt = now
+        try:
+            res = run_cmd([dream_bin], capture_output=True, text=True, timeout=120)
+            ok = getattr(res, "returncode", 1) == 0
+            append_journal("model.refresh", {"ok": ok, "age_s": int(age_s) if age_s != float("inf") else -1})
+            if ok:
+                print(f"[cos] auto-refreshed MODEL.md via entity-dream (was {int(age_s)}s old)", file=sys.stderr, flush=True)
+            else:
+                err = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "")[:160]
+                print(f"[cos] entity-dream refresh failed: {err}", file=sys.stderr, flush=True)
+            return ok
+        except Exception as e:
+            append_journal("model.refresh", {"ok": False, "error": str(e)[:160]})
+            print(f"[cos] entity-dream refresh err: {e}", file=sys.stderr, flush=True)
+            return False
+
     def _heartbeat_loop(self) -> None:
-        """Autonomous cross-silo synthesis heartbeat (0 tokens unless >=2 distinct sources or >=3 signals)."""
+        """Autonomous cross-silo synthesis heartbeat + periodic MODEL.md freshness check."""
+        # Check MODEL.md freshness once shortly after boot (non-blocking for voice startup)
+        if not self.stop_event.wait(30.0):
+            try:
+                self.maybe_refresh_model()
+            except Exception as e:
+                print(f"[cos] startup model refresh err: {e}", file=sys.stderr, flush=True)
         if self.stop_event.wait(SYNTHESIS_INTERVAL_S):
             return
         while not self.stop_event.is_set():
             try:
+                self.maybe_refresh_model()
                 if self.proactive and not self.muted and not self.is_phone_call_active:
                     recent = self.signal_bus.recent(since_s=SYNTHESIS_INTERVAL_S, limit=15)
                     # Exclude routine filed noise from triggering ambient synthesis heartbeats
@@ -3064,11 +3520,14 @@ class EntityCosDaemon:
                 if barge and heard:
                     prefix += f' [INTERRUPTED; Aryan heard: "{heard}"]'
 
-                # Pi KV-cache optimization: only inject board/model blocks when changed!
+                # Pi KV-cache optimization: only inject board/pinned/model blocks when changed, plus fast local recall!
                 extra_blocks = []
                 b_blk = self._board_delta_block()
                 if b_blk:
                     extra_blocks.append(b_blk)
+                p_blk = self._pinned_delta_block()
+                if p_blk:
+                    extra_blocks.append(p_blk)
                 if MODEL_MD_PATH.exists():
                     mt = MODEL_MD_PATH.stat().st_mtime
                     if mt > self.last_model_mtime:
@@ -3077,6 +3536,9 @@ class EntityCosDaemon:
                             extra_blocks.append("[MODEL_UPDATE]\n" + _truncate_clean_markdown(MODEL_MD_PATH.read_text(encoding="utf-8").strip(), MODEL_MAX_CHARS))
                         except Exception:
                             pass
+                r_blk = self._auto_recall_block(utterance)
+                if r_blk:
+                    extra_blocks.append(r_blk)
                 with self.pending_proactive_lock:
                     if self.pending_proactive:
                         ev_lines = [
@@ -3158,12 +3620,31 @@ class EntityCosDaemon:
         self.voice_state = "thinking"
         self._notify_lamp_voice("thinking")
 
-        # Subtle warm non-verbal chime (no robotic "One sec." spam) if a turn takes >1.1s
+        # Subtle warm non-verbal chime at >1.1s + JARVIS-style 1s spoken progress cue at >5.5s (barge-in safe)
         if not is_proactive:
-            def _slow_chime() -> None:
-                if not done_ev.wait(1.1) and not spoken_any and not cancel.is_set():
+            chime_s = float(getattr(self, "_progress_chime_s", PROGRESS_CHIME_S))
+            ack_s = float(getattr(self, "_progress_ack_s", PROGRESS_ACK_S))
+            followup_s = float(getattr(self, "_progress_followup_s", PROGRESS_FOLLOWUP_S))
+
+            def _progress_monitor() -> None:
+                if chime_s > 0:
+                    if done_ev.wait(chime_s) or spoken_any or cancel.is_set():
+                        return
                     self.send_face({"chime": "think"})
-            threading.Thread(target=_slow_chime, daemon=True).start()
+                wait_ack = max(0.0, ack_s - max(0.0, chime_s))
+                if ack_s > 0:
+                    if done_ev.wait(wait_ack) or spoken_any or cancel.is_set():
+                        return
+                    idx = int(getattr(self, "_progress_ack_idx", 0))
+                    cue = PROGRESS_ACK_PHRASES[idx % len(PROGRESS_ACK_PHRASES)]
+                    self._progress_ack_idx = idx + 1
+                    self._speak_progress_cue(cue)
+                if followup_s > ack_s > 0:
+                    if done_ev.wait(followup_s - ack_s) or spoken_any or cancel.is_set():
+                        return
+                    self._speak_progress_cue("Still working on that.")
+
+            threading.Thread(target=_progress_monitor, daemon=True).start()
 
         self._maybe_rotate_if_idle()
 
@@ -3197,11 +3678,13 @@ class EntityCosDaemon:
                     self.inbox.mark_status(int(inbox_id), "unread")
             if not is_proactive and user_utterance and reply:
                 # Synchronous atomic SQLite WAL write (<1 ms) BEFORE rotation so turn N is never lost across rotations
+                clean_reply, _ = extract_and_strip_scene(reply)
                 append_voice_memory(
                     user_utterance,
-                    reply,
+                    clean_reply.strip() or reply,
                     thread_id=self.cos.thread_id if self.cos else "",
                     channel="room",
+                    turn_log=getattr(self, "turn_log", None),
                 )
             self._record_cos_turn()
         except Exception as e:
@@ -3511,8 +3994,16 @@ class EntityCosDaemon:
                             return
                         daemon._record("you_phone", heard)
                         daemon._maybe_rotate_if_idle()
-                        b_blk = daemon._board_delta_block()
-                        ctx_str = f"{b_blk}\n\n" if b_blk else ""
+                        extra_phone = [
+                            blk
+                            for blk in (
+                                daemon._board_delta_block(),
+                                daemon._pinned_delta_block(),
+                                daemon._auto_recall_block(heard),
+                            )
+                            if blk
+                        ]
+                        ctx_str = ("\n\n".join(extra_phone) + "\n\n") if extra_phone else ""
                         prompt = f"[VOICE] [PHONE_CALL]\n{ctx_str}Aryan: {heard}"
                         t_llm0 = time.monotonic()
                         reply = daemon.cos.send_and_stream(prompt, on_sentence=lambda _s: None, cancel_event=threading.Event(), timeout_s=45.0)
@@ -3579,8 +4070,16 @@ class EntityCosDaemon:
                         return
                     daemon._record("you_text", txt)
                     daemon._maybe_rotate_if_idle()
-                    b_blk = daemon._board_delta_block()
-                    ctx_str = f"{b_blk}\n\n" if b_blk else ""
+                    extra_text = [
+                        blk
+                        for blk in (
+                            daemon._board_delta_block(),
+                            daemon._pinned_delta_block(),
+                            daemon._auto_recall_block(txt),
+                        )
+                        if blk
+                    ]
+                    ctx_str = ("\n\n".join(extra_text) + "\n\n") if extra_text else ""
                     prompt = f"[VOICE] [SIP_TEXT]\n{ctx_str}Aryan: {txt}"
                     reply = daemon.cos.send_and_stream(prompt, on_sentence=lambda _s: None, cancel_event=threading.Event(), timeout_s=45.0)
                     clean_reply = clean_for_speech(reply)
@@ -4058,6 +4557,37 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pin(args: argparse.Namespace) -> int:
+    pinned_path = Path(args.path) if getattr(args, "path", "") else PINNED_PATH
+    if args.remove:
+        res = remove_pinned_decision(args.remove, pinned_path=pinned_path)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Removed {res['removed']} line(s) from {res['path']} ({res['chars']} chars / ~{res['approx_tokens']} tokens).")
+        return 0
+    text = " ".join(args.text or []).strip()
+    if text and not args.list:
+        res = append_pinned_decision(text, pinned_path=pinned_path, section=args.section)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            warn = " [WARN: exceeds ~1,200 token budget!]" if res["over_budget"] else ""
+            print(f"Pinned: {res['entry']}\n({res['chars']} chars / ~{res['approx_tokens']} tokens){warn}")
+        return 0
+    txt = load_pinned_state(pinned_path=pinned_path, max_chars=PINNED_MAX_CHARS * 4)
+    chars = len(txt)
+    if args.json:
+        print(json.dumps({"path": str(pinned_path), "chars": chars, "approx_tokens": chars // 4, "content": txt}, indent=2, ensure_ascii=False))
+        return 0
+    if not txt:
+        print(f"(no pinned state at {pinned_path})")
+        return 0
+    print(txt)
+    print(f"\n--- {pinned_path} ({chars} chars / ~{chars // 4} tokens, budget <= {PINNED_MAX_CHARS} chars / ~{PINNED_MAX_CHARS // 4} tokens) ---")
+    return 0
+
+
 def cmd_history(args: argparse.Namespace) -> int:
     tl = CosTurnLog()
     if args.sql:
@@ -4123,6 +4653,15 @@ def main() -> int:
     pinb.add_argument("--sql", default="", help="Read-only SQL query against inbox_events")
     pinb.add_argument("--json", action="store_true")
     pinb.set_defaults(func=cmd_inbox)
+
+    ppin = sub.add_parser("pin", help="View, add, or remove durable pinned decisions (~/.entity/cos/pinned.md)")
+    ppin.add_argument("text", nargs="*", help="Decision/standard to pin (omit to list current pinned.md)")
+    ppin.add_argument("--list", action="store_true", help="Print current pinned.md with token budget")
+    ppin.add_argument("--remove", default="", help="Remove bullet line(s) matching substring")
+    ppin.add_argument("--section", default="Pinned Decisions", help="Target ## section header (default: Pinned Decisions)")
+    ppin.add_argument("--path", default="", help="Optional override path for pinned.md")
+    ppin.add_argument("--json", action="store_true")
+    ppin.set_defaults(func=cmd_pin)
 
     phist = sub.add_parser("history", help="Query immutable verbatim Chief-of-Staff turn log (recent, FTS5 search, or read-only SQL)")
     phist.add_argument("-n", "--limit", type=int, default=12)

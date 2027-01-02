@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """
-entity-vision — Minimal, ultra-low-compute local vision-to-text daemon for Entity.
+entity-vision — Dual-Plane Live Phone + Mac Vision Scanner & Ambient Daemon for Entity.
 
-Core invariant: ZERO continuous image tokens sent to the cloud.
-  1. Samples ~1 low-res frame/sec from MacBook webcam (or iPhone/RTSP/file).
-  2. Cheap CPU pixel-diff gate (160x90 grayscale + blur) drops static frames (~0 CPU/GPU).
-  3. Wakes a tiny on-device MLX VLM only on real scene changes.
-  4. Appends compact timestamped 1-line JSONL events to ~/.entity/vision/events.jsonl,
-     updates rolling ~/.entity/vision/state.txt, and keeps an atomic on-demand latest.jpg.
+Core modes:
+  1. entity-vision phone-server  — Zero-app-install iPhone Scanner over Tailscale HTTPS
+                                   (live 4x4 room scan, instant snap, sub-mm measure, upload).
+  2. entity-vision scan          — Webcam / Continuity Camera / video / image sweep ->
+                                   sharpness & novelty filter -> 4x4 contact sheet
+                                   (~/.entity/vision/latest_sheet.jpg) + full-res keyframes.
+  3. entity-vision snap          — Instant single crisp shot from MacBook or iPhone Continuity Cam.
+  4. entity-vision measure       — Sub-mm reference measure (credit card 85.60x53.98mm or
+                                   Canadian quarter 23.88mm) -> homography + mm JSON.
+  5. entity-vision latest        — Compact readout of ~/.entity/vision/state.json for Entity CoS.
+  6. entity-vision cameras       — List available AVFoundation cameras (Mac + Continuity Camera).
+  7. entity-vision run           — Ambient motion-gated local MLX VLM loop (zero cloud tokens).
 """
 from __future__ import annotations
 
@@ -15,8 +21,10 @@ import argparse
 import datetime
 import json
 import os
+import re
 import resource
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -24,15 +32,47 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+# Ensure sibling helper modules in scripts/ are importable even via ~/.local/bin symlink
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 import cv2
 import numpy as np
 from PIL import Image
 
+from entity_vision_cameras import (
+    CAMERAS_JSON,
+    capture_network_frame,
+    configure_network_camera,
+    list_all_cameras,
+    list_avfoundation_cameras,
+    resolve_network_camera,
+)
+from entity_vision_measure import measure_image
+from entity_vision_pack import (
+    EVENTS_JSONL,
+    LATEST_JPG,
+    LATEST_SHEET_JPG,
+    STATE_JSON,
+    VISION_DIR,
+    LiveKeyframeFilter,
+    extract_frames_from_video,
+    save_scan_bundle,
+    select_best_keyframes,
+)
+from entity_vision_phone import DEFAULT_PHONE_PORT, run_phone_server
+from entity_vision_room import (
+    ROOM_MAP_JSON,
+    evaluate_room_delta,
+    ingest_room,
+    load_room_map,
+    set_room_anchor,
+    watch_room_delta,
+)
+
 HOME = Path.home()
-VISION_DIR = HOME / ".entity" / "vision"
-EVENTS_JSONL = VISION_DIR / "events.jsonl"
 STATE_TXT = VISION_DIR / "state.txt"
-LATEST_JPG = VISION_DIR / "latest.jpg"
 
 DEFAULT_MODEL = "mlx-community/Qwen2.5-VL-3B-Instruct-4bit"
 INITIAL_PROMPT = (
@@ -53,6 +93,83 @@ DELTA_PROMPT_TEMPLATE = (
 )
 DEFAULT_PROMPT = INITIAL_PROMPT
 
+
+# --------------------------------------------------------------------------- camera discovery
+
+def resolve_camera_source(source: str) -> tuple[Any, str]:
+    """Resolve 'auto', 'mac', 'iphone', numeric index, or path/URL to (cv2_source, human_label)."""
+    low = source.strip().lower()
+    if low in ("auto", "mac", "iphone", "continuity"):
+        cams = list_avfoundation_cameras()
+        if low in ("iphone", "continuity"):
+            for c in cams:
+                if c["kind"] == "continuity_iphone" and not c["desk_view"]:
+                    return c["index"], f"avfoundation:{c['index']}:{c['name']}"
+            for c in cams:
+                if c["kind"] == "continuity_iphone":
+                    return c["index"], f"avfoundation:{c['index']}:{c['name']}"
+            raise RuntimeError("No iPhone Continuity Camera detected. Unlock iPhone nearby or use phone-server.")
+        # 'mac' or 'auto': prefer MacBook Pro Camera (non-desk-view)
+        for c in cams:
+            if c["kind"] == "mac" and not c["desk_view"]:
+                return c["index"], f"avfoundation:{c['index']}:{c['name']}"
+        if cams:
+            c = cams[0]
+            return c["index"], f"avfoundation:{c['index']}:{c['name']}"
+        return 0, "camera:0"
+
+    if source.isdigit():
+        idx = int(source)
+        cams = list_avfoundation_cameras()
+        for c in cams:
+            if c["index"] == idx:
+                return idx, f"avfoundation:{idx}:{c['name']}"
+        return idx, f"camera:{idx}"
+
+    return source, source
+
+
+def grab_single_frame(source: str, width: int = 1280, height: int = 720) -> tuple[np.ndarray, str]:
+    """Unified single-frame grabber across MacBook, Continuity Camera, and network cameras ('printer')."""
+    net = resolve_network_camera(source)
+    if net is not None:
+        return capture_network_frame(net[0], net[1])
+
+    cap, src_label = open_source(source, width=width, height=height)
+    try:
+        best_frame = None
+        best_sharp = -1.0
+        for _ in range(3):
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                if sharp > best_sharp:
+                    best_sharp = sharp
+                    best_frame = frame
+            time.sleep(0.05)
+        if best_frame is None:
+            raise RuntimeError(f"Failed to capture frame from camera: {source!r}")
+        return best_frame, src_label
+    finally:
+        cap.release()
+
+
+def open_source(source: str, width: int = 1280, height: int = 720) -> tuple[cv2.VideoCapture, str]:
+    src, label = resolve_camera_source(source)
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video source: {source!r} ({label})")
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    # Warm up frames for camera auto-exposure & white balance
+    for _ in range(5):
+        cap.read()
+        time.sleep(0.08)
+    return cap, label
+
+
+# --------------------------------------------------------------------------- existing ambient MLX VLM daemon
 
 @dataclass
 class GateResult:
@@ -183,7 +300,7 @@ def jaccard_similarity(a: str, b: str) -> float:
 
 
 class VisionSink:
-    """Writes compact JSONL events, rolling state.txt, and atomic latest.jpg."""
+    """Writes compact JSONL events, rolling state.txt, state.json, and atomic latest.jpg."""
 
     def __init__(
         self,
@@ -194,6 +311,7 @@ class VisionSink:
         self.vision_dir = vision_dir
         self.events_path = vision_dir / "events.jsonl"
         self.state_path = vision_dir / "state.txt"
+        self.state_json_path = vision_dir / "state.json"
         self.latest_jpg = vision_dir / "latest.jpg"
         self.window_size = window_size
         self.dedupe_threshold = dedupe_threshold
@@ -248,25 +366,386 @@ class VisionSink:
         tmp_state = self.state_path.with_suffix(".tmp")
         tmp_state.write_text("\n".join(self._recent) + "\n", encoding="utf-8")
         os.replace(tmp_state, self.state_path)
+
+        # Keep state.json in sync for Entity CoS
+        state_payload = {
+            "schema": "entity.vision.state.v1",
+            "updated_at": round(now, 3),
+            "iso": iso,
+            "mode": "ambient",
+            "source": str(source),
+            "latest_frame": str(self.latest_jpg),
+            "latest_sheet": str(self.vision_dir / "latest_sheet.jpg"),
+            "frame_count": 1,
+            "summary": text[:500],
+        }
+        tmp_json = self.state_json_path.with_suffix(".tmp.json")
+        tmp_json.write_text(json.dumps(state_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp_json, self.state_json_path)
         return True
-
-
-def open_source(source: str, width: int = 640, height: int = 360) -> cv2.VideoCapture:
-    src: Any = int(source) if source.isdigit() else source
-    cap = cv2.VideoCapture(src)
-    if not cap.isOpened():
-        raise RuntimeError(f"Failed to open video source: {source!r}")
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    # Warm up 3 frames for camera auto-exposure
-    for _ in range(3):
-        cap.read()
-        time.sleep(0.1)
-    return cap
 
 
 def rss_mb() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+
+
+# --------------------------------------------------------------------------- CLI subcommands
+
+def cmd_cameras(args: argparse.Namespace) -> int:
+    if args.cameras_cmd == "set":
+        entry = configure_network_camera(
+            args.name,
+            args.target,
+            protocol=args.protocol,
+            access_code=args.access_code,
+            kind=args.kind,
+        )
+        if args.json:
+            print(json.dumps({args.name: entry}, indent=2))
+        else:
+            print(f"[vision] configured camera '{args.name}' -> {entry.get('url') or entry.get('ip')} ({entry['protocol']})")
+            print(f"[vision] saved to: {CAMERAS_JSON}")
+        return 0
+
+    cams = list_all_cameras()
+    if args.json:
+        print(json.dumps(cams, indent=2))
+        return 0
+    if not cams:
+        print("No cameras found.")
+        return 1
+    for c in cams:
+        if c["transport"] == "avfoundation":
+            tag = "Mac" if c["kind"] == "mac" else "iPhone Continuity"
+            desk = " (Desk View)" if c["desk_view"] else ""
+            print(f"  [{c['index']}] {c['name']}  — {tag}{desk}")
+        else:
+            status = "ready" if c["enabled"] else "unconfigured"
+            print(f"  [{c['id']}] {c['name']}  — {c['kind']} ({status})")
+    print(f"  Config: {CAMERAS_JSON}")
+    return 0
+
+
+def cmd_snap(args: argparse.Namespace) -> int:
+    try:
+        best_frame, src_label = grab_single_frame(args.source, width=args.width, height=args.height)
+    except RuntimeError as exc:
+        print(f"[vision] {exc}", file=sys.stderr)
+        return 2
+
+    gray = cv2.cvtColor(best_frame, cv2.COLOR_BGR2GRAY)
+    best_sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+    filt = LiveKeyframeFilter(max_frames=1, min_sharpness=0.0)
+    filt.consider(best_frame, ts_offset_s=0.0, force=True)
+    manifest = save_scan_bundle(
+        filt.finalized_frames(),
+        source=src_label,
+        mode="snap",
+        label=args.label,
+    )
+    if args.json:
+        print(json.dumps(manifest, indent=2))
+    else:
+        print(f"[vision] snap saved: {manifest['latest_frame']} (sharpness={best_sharp:.1f}, source={src_label})")
+        print(f"[vision] sheet:      {manifest['latest_sheet']}")
+        print(f"[vision] state:      {STATE_JSON}")
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    raw_frames: list[tuple[np.ndarray, float]] = []
+    source_name = args.source
+
+    if args.video:
+        vpath = Path(args.video).expanduser().resolve()
+        raw_frames = extract_frames_from_video(vpath, sample_fps=args.sample_fps)
+        source_name = f"video:{vpath.name}"
+        selected, drop_b, drop_d = select_best_keyframes(
+            raw_frames,
+            max_frames=args.max_frames,
+            min_sharpness=args.min_sharpness,
+            novelty_threshold=args.novelty,
+        )
+    elif args.images:
+        for idx, p in enumerate(args.images):
+            ipath = Path(p).expanduser().resolve()
+            img = cv2.imread(str(ipath))
+            if img is None:
+                raise RuntimeError(f"Could not read image: {ipath}")
+            raw_frames.append((img, float(idx)))
+        source_name = f"images:{len(raw_frames)}"
+        selected, drop_b, drop_d = select_best_keyframes(
+            raw_frames,
+            max_frames=args.max_frames,
+            min_sharpness=args.min_sharpness,
+            novelty_threshold=args.novelty,
+        )
+    else:
+        stop = False
+
+        def _handle(_sig: int, _frame: Any) -> None:
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, _handle)
+        signal.signal(signal.SIGTERM, _handle)
+
+        cap, source_name = open_source(args.source, width=args.width, height=args.height)
+        filt = LiveKeyframeFilter(
+            max_frames=args.max_frames,
+            min_sharpness=args.min_sharpness,
+            novelty_threshold=args.novelty,
+        )
+        t0 = time.monotonic()
+        print(
+            f"[vision] scanning from {source_name} for {args.duration:.1f}s "
+            f"(max {args.max_frames} frames, Ctrl-C to finish early)…",
+            flush=True,
+        )
+        try:
+            while not stop and (time.monotonic() - t0) < args.duration:
+                loop_t = time.monotonic()
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                accepted, reason, sharp, nov = filt.consider(frame, ts_offset_s=loop_t - t0)
+                if not args.json:
+                    tag = "KEEP" if accepted else "DROP"
+                    print(
+                        f"  [{tag}] t={loop_t - t0:4.1f}s reason={reason:<15s} "
+                        f"sharp={sharp:6.1f} nov={nov:.2f} kept={len(filt.kept)}/{args.max_frames}",
+                        flush=True,
+                    )
+                if len(filt.kept) >= args.max_frames:
+                    break
+                sleep_s = args.interval - (time.monotonic() - loop_t)
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+        finally:
+            cap.release()
+        selected = filt.finalized_frames()
+        drop_b = filt.dropped_blurry
+        drop_d = filt.dropped_duplicate
+
+    manifest = save_scan_bundle(
+        selected,
+        source=source_name,
+        mode="scan",
+        label=args.label,
+        dropped_blurry=drop_b,
+        dropped_duplicate=drop_d,
+        force_4x4=args.force_4x4,
+    )
+    if args.json:
+        print(json.dumps(manifest, indent=2))
+    else:
+        print(
+            f"[vision] packed {manifest['frame_count']} frames into {manifest['grid']} sheet "
+            f"(~{manifest['approx_sheet_tokens']} tok total, ~{manifest['tokens_per_frame']} tok/frame; "
+            f"dropped blur={drop_b} dup={drop_d})"
+        )
+        print(f"[vision] sheet: {manifest['latest_sheet']}")
+        print(f"[vision] dir:   {manifest['scan_dir']}")
+    return 0
+
+
+def cmd_measure(args: argparse.Namespace) -> int:
+    if args.image:
+        ipath = Path(args.image).expanduser().resolve()
+        frame = cv2.imread(str(ipath))
+        if frame is None:
+            raise RuntimeError(f"Could not read image: {ipath}")
+        src = f"file:{ipath.name}"
+    else:
+        try:
+            frame, src = grab_single_frame(args.source, width=args.width, height=args.height)
+        except RuntimeError as exc:
+            print(f"[vision] {exc}", file=sys.stderr)
+            return 2
+
+    res = measure_image(frame, ref_mode=args.ref, label=args.label, source=src)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        ref = res["reference"]
+        print(
+            f"[vision] measure ok | ref={ref['kind']} ({ref['px_per_mm']} px/mm, "
+            f"{ref['mm_per_px']} mm/px)"
+        )
+        for p in res["parts"]:
+            hole_s = ""
+            if p["holes"]:
+                hole_s = " | holes: " + ", ".join(f"{h['length_mm']}x{h['width_mm']}mm" for h in p["holes"])
+            print(f"  {p['id']}: {p['length_mm']:.2f} x {p['width_mm']:.2f} mm (area={p['area_mm2']:.1f} mm^2){hole_s}")
+        print(f"[vision] annotated: {res['latest_measure']}")
+        print(f"[vision] json:      {VISION_DIR / 'latest_measure.json'}")
+    return 0
+
+
+def cmd_room(args: argparse.Namespace) -> int:
+    if args.room_cmd == "ingest":
+        rmap = ingest_room(
+            Path(args.file),
+            wall_m=args.wall_m,
+            room_id=args.room_id,
+            label=args.label,
+        )
+        if args.json:
+            print(json.dumps(rmap, indent=2))
+        else:
+            dims = rmap.get("dimensions_m") or {}
+            dim_s = (
+                f"{dims.get('width')}x{dims.get('depth')}x{dims.get('height')}m ({dims.get('floor_area_m2')} m^2)"
+                if dims.get("width")
+                else (f"ref_wall={dims.get('reference_wall_m')}m" if dims.get("reference_wall_m") else "uncalibrated")
+            )
+            print(f"[vision] room_map compiled: {ROOM_MAP_JSON}")
+            print(f"  source={rmap['source']['kind']} | dims={dim_s} | anchors={len(rmap.get('anchors') or [])}")
+            if rmap.get("sheet_path"):
+                print(f"  sheet={rmap['sheet_path']}")
+        return 0
+
+    if args.room_cmd == "show":
+        rmap = load_room_map(ROOM_MAP_JSON)
+        if rmap is None:
+            if args.json:
+                print(json.dumps({"status": "empty", "path": str(ROOM_MAP_JSON)}))
+            else:
+                print(f"No room_map.json yet. Run: entity-vision room ingest <file.usdz|obj|ply|mov|mp4>")
+            return 1
+        if args.json:
+            print(json.dumps(rmap, indent=2))
+        else:
+            dims = rmap.get("dimensions_m") or {}
+            print(f"room={rmap.get('room_id')} | source={rmap.get('source', {}).get('kind')} | iso={rmap.get('iso')}")
+            if dims:
+                print(f"dims_m={dims}")
+            print(f"anchors={len(rmap.get('anchors') or [])} | recent_deltas={len(rmap.get('recent_deltas') or [])}")
+            if rmap.get("sheet_path"):
+                print(f"sheet={rmap['sheet_path']}")
+        return 0
+
+    if args.room_cmd == "anchor":
+        pos = [float(x) for x in args.pos.split(",")] if args.pos else None
+        size = [float(x) for x in args.size.split(",")] if args.size else None
+        rmap = set_room_anchor(args.id, kind=args.kind, pos_m=pos, size_m=size, note=args.note)
+        if args.json:
+            print(json.dumps(rmap, indent=2))
+        else:
+            print(f"[vision] pinned anchor '{args.id}' ({args.kind}) in {ROOM_MAP_JSON}")
+        return 0
+
+    if args.room_cmd == "delta":
+        if args.image:
+            ipath = Path(args.image).expanduser().resolve()
+            frame = cv2.imread(str(ipath))
+            if frame is None:
+                raise RuntimeError(f"Could not read image: {ipath}")
+            res = evaluate_room_delta(
+                args.source,
+                frame,
+                mad_threshold=args.mad_threshold,
+                ratio_threshold=args.ratio_threshold,
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"[room-delta] {res['camera']} status={res['status']} changed={res['changed']} mad={res.get('mad', 0)} crop={res.get('crop', '-')}")
+            return 0
+
+        if args.watch:
+            def _grab() -> np.ndarray:
+                fr, _ = grab_single_frame(args.source, width=args.width, height=args.height)
+                return fr
+
+            return watch_room_delta(
+                args.source,
+                _grab,
+                interval_s=args.interval,
+                settle_s=args.settle_s,
+                mad_threshold=args.mad_threshold,
+                ratio_threshold=args.ratio_threshold,
+                max_checks=args.max_checks,
+            )
+
+        try:
+            frame, _src = grab_single_frame(args.source, width=args.width, height=args.height)
+        except RuntimeError as exc:
+            print(f"[vision] {exc}", file=sys.stderr)
+            return 2
+        res = evaluate_room_delta(
+            args.source,
+            frame,
+            mad_threshold=args.mad_threshold,
+            ratio_threshold=args.ratio_threshold,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"[room-delta] {res['camera']} status={res['status']} changed={res['changed']} "
+                f"mad={res.get('mad', 0)} ratio={res.get('changed_ratio', 0):.2%} "
+                f"diff={res.get('diff_ms', 0)}ms crop={res.get('crop', '-')}"
+            )
+        return 0
+
+    return 1
+
+
+def cmd_phone_server(args: argparse.Namespace) -> int:
+    return run_phone_server(
+        host=args.host,
+        port=args.port,
+        configure_tailscale=not args.no_tailscale,
+    )
+
+
+def cmd_latest(args: argparse.Namespace) -> int:
+    if not STATE_JSON.exists():
+        if args.json:
+            print(json.dumps({"status": "empty", "vision_dir": str(VISION_DIR)}))
+        else:
+            print(f"No vision state yet in {VISION_DIR}")
+        return 1
+
+    data = json.loads(STATE_JSON.read_text(encoding="utf-8"))
+    age_s = max(0.0, time.time() - float(data.get("updated_at", 0.0)))
+    data["age_seconds"] = round(age_s, 1)
+
+    if args.frame:
+        frames = data.get("frames") or []
+        idx = args.frame - 1
+        if 0 <= idx < len(frames):
+            finfo = frames[idx]
+            if args.json:
+                print(json.dumps(finfo, indent=2))
+            else:
+                print(finfo["file"])
+            return 0
+        print(f"Frame {args.frame} not found (have {len(frames)} frames)", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    print(
+        f"mode={data.get('mode')} | source={data.get('source')} | "
+        f"iso={data.get('iso')} ({age_s:.0f}s ago) | frames={data.get('frame_count', 0)} ({data.get('grid', '-')})"
+    )
+    if data.get("label"):
+        print(f"label: {data['label']}")
+    print(f"sheet: {data.get('latest_sheet', LATEST_SHEET_JPG)}")
+    print(f"frame: {data.get('latest_frame', LATEST_JPG)}")
+    if data.get("mode") == "measure":
+        ref = data.get("reference") or {}
+        print(f"ref:   {ref.get('kind')} @ {ref.get('px_per_mm')} px/mm")
+        for p in data.get("parts") or []:
+            print(f"  {p['id']}: {p['length_mm']} x {p['width_mm']} mm")
+    elif data.get("scan_dir"):
+        print(f"dir:   {data['scan_dir']}")
+    return 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -279,7 +758,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _handle)
     signal.signal(signal.SIGTERM, _handle)
 
-    cap = open_source(args.source, width=args.width, height=args.height)
+    cap, src_label = open_source(args.source, width=args.width, height=args.height)
     gate = SceneChangeGate(
         mad_threshold=args.mad_threshold,
         ratio_threshold=args.ratio_threshold,
@@ -322,7 +801,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if desc.strip().rstrip(".").lower() == "no change":
                     emitted = False
                 else:
-                    emitted = sink.record(desc, args.source, res, frame_bgr=frame)
+                    emitted = sink.record(desc, src_label, res, frame_bgr=frame)
                 tag = "EMIT" if emitted else "DEDUP"
                 print(
                     f"[vision] {tag} frame={frames} reason={res.reason} "
@@ -349,10 +828,117 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="entity-vision", description="Minimal local vision-to-text daemon for Entity.")
+    p = argparse.ArgumentParser(
+        prog="entity-vision",
+        description="Live Phone + Mac Vision Scanner, 4x4 Contact Sheet Packer, & Sub-mm Measure for Entity.",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pr = sub.add_parser("run", help="Run local webcam capture + pixel-diff gate + MLX VLM loop")
+    # cameras
+    pc = sub.add_parser("cameras", help="List or configure Mac, Continuity, & 3D printer cameras")
+    pc.add_argument("--json", action="store_true", help="JSON output")
+    pc_sub = pc.add_subparsers(dest="cameras_cmd")
+    pc_set = pc_sub.add_parser("set", help="Configure a network camera (e.g. 'printer') in cameras.json")
+    pc_set.add_argument("name", help="Camera name (e.g. 'printer')")
+    pc_set.add_argument("target", help="HTTP snapshot URL, RTSP/RTSPS URL, or LAN/Tailscale IP")
+    pc_set.add_argument("--protocol", default="auto", choices=["auto", "http", "rtsp", "bambu_p1"])
+    pc_set.add_argument("--access-code", default="", help="Bambu LAN access code (if applicable)")
+    pc_set.add_argument("--kind", default="3d_printer")
+    pc_set.add_argument("--json", action="store_true")
+    pc.set_defaults(func=cmd_cameras, cameras_cmd="list")
+
+    # room (2-layer room map + low-energy delta)
+    proom = sub.add_parser("room", help="2-layer persistent room map (LiDAR/video ingest + zero-token delta)")
+    rsub = proom.add_subparsers(dest="room_cmd", required=True)
+
+    ri = rsub.add_parser("ingest", help="Compile LiDAR (.usdz/.obj/.ply) or walkthrough video into room_map.json")
+    ri.add_argument("file", help="Path to .usdz, .usda, .obj, .ply, .mov, or .mp4")
+    ri.add_argument("--wall-m", type=float, default=None, help="Optional reference wall length in meters (for videos)")
+    ri.add_argument("--room-id", default="main_room")
+    ri.add_argument("--label", default="")
+    ri.add_argument("--json", action="store_true")
+    ri.set_defaults(func=cmd_room)
+
+    rs = rsub.add_parser("show", help="Show current ~/.entity/vision/room_map.json")
+    rs.add_argument("--json", action="store_true")
+    rs.set_defaults(func=cmd_room)
+
+    ra = rsub.add_parser("anchor", help="Pin or update a semantic anchor (desk, projector_wall, speaker_l, etc.)")
+    ra.add_argument("id", help="Anchor ID (e.g. 'projector_wall', 'speaker_l', 'desk')")
+    ra.add_argument("--kind", default="furniture", help="furniture|speaker|projector|wall|opening|camera")
+    ra.add_argument("--pos", default="", help="x,y,z position in meters")
+    ra.add_argument("--size", default="", help="w,d,h size in meters")
+    ra.add_argument("--note", default="")
+    ra.add_argument("--json", action="store_true")
+    ra.set_defaults(func=cmd_room)
+
+    rd = rsub.add_parser("delta", help="Zero-token pixel-diff delta check/watch against settled baseline")
+    rd.add_argument("--source", default="mac", help="Camera ID: mac|printer|iphone|<index>")
+    rd.add_argument("--image", default="", help="Evaluate a single image file instead of live camera")
+    rd.add_argument("--watch", action="store_true", help="Run low-energy watch loop waiting for changes to settle")
+    rd.add_argument("--interval", type=float, default=2.0, help="Watch sample interval in seconds")
+    rd.add_argument("--settle-s", type=float, default=4.0, help="Seconds scene must stay still before emitting delta")
+    rd.add_argument("--mad-threshold", type=float, default=5.5)
+    rd.add_argument("--ratio-threshold", type=float, default=0.025)
+    rd.add_argument("--max-checks", type=int, default=0, help="Stop watch after N checks (0=forever)")
+    rd.add_argument("--width", type=int, default=1280)
+    rd.add_argument("--height", type=int, default=720)
+    rd.add_argument("--json", action="store_true")
+    rd.set_defaults(func=cmd_room)
+
+    # snap
+    ps = sub.add_parser("snap", help="Capture a single crisp shot from MacBook or Continuity Camera")
+    ps.add_argument("--source", default="auto", help="auto|mac|iphone|<index>|<path>")
+    ps.add_argument("--width", type=int, default=1280)
+    ps.add_argument("--height", type=int, default=720)
+    ps.add_argument("--label", default="", help="Optional context tag (e.g. 'desk', 'part')")
+    ps.add_argument("--json", action="store_true")
+    ps.set_defaults(func=cmd_snap)
+
+    # scan
+    psc = sub.add_parser("scan", help="Sweep room/object -> filter blur/dupes -> pack 4x4 contact sheet")
+    psc.add_argument("--source", default="auto", help="auto|mac|iphone|<index>")
+    psc.add_argument("--duration", type=float, default=12.0, help="Live scan duration in seconds")
+    psc.add_argument("--interval", type=float, default=0.5, help="Sample interval in seconds")
+    psc.add_argument("--width", type=int, default=1280)
+    psc.add_argument("--height", type=int, default=720)
+    psc.add_argument("--max-frames", type=int, default=16, help="Max keyframes in contact sheet (up to 16)")
+    psc.add_argument("--min-sharpness", type=float, default=30.0, help="Laplacian variance blur threshold")
+    psc.add_argument("--novelty", type=float, default=0.14, help="Perceptual novelty delta threshold (0..1)")
+    psc.add_argument("--force-4x4", action="store_true", help="Always render 4x4 grid")
+    psc.add_argument("--label", default="", help="Optional context tag (e.g. 'room layout')")
+    psc.add_argument("--video", default="", help="Pack an existing video file (.mov/.mp4) instead of live capture")
+    psc.add_argument("--sample-fps", type=float, default=2.0, help="Frame sampling rate for --video")
+    psc.add_argument("--images", nargs="*", help="Pack existing image files instead of live capture")
+    psc.add_argument("--json", action="store_true")
+    psc.set_defaults(func=cmd_scan)
+
+    # measure
+    pm = sub.add_parser("measure", help="Sub-mm reference measurement (credit card or Canadian quarter)")
+    pm.add_argument("image", nargs="?", default="", help="Image file to measure (omit to snap from camera)")
+    pm.add_argument("--source", default="auto", help="Camera source if no image path is given")
+    pm.add_argument("--width", type=int, default=1920)
+    pm.add_argument("--height", type=int, default=1080)
+    pm.add_argument("--ref", default="auto", choices=["auto", "card", "quarter"], help="Reference object")
+    pm.add_argument("--label", default="", help="Optional part label (e.g. 'hoodie zipper')")
+    pm.add_argument("--json", action="store_true")
+    pm.set_defaults(func=cmd_measure)
+
+    # phone-server
+    pp = sub.add_parser("phone-server", help="Start zero-app-install iPhone Vision Scanner web server")
+    pp.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; Tailscale Serve proxies :8791)")
+    pp.add_argument("--port", type=int, default=DEFAULT_PHONE_PORT, help=f"Port (default: {DEFAULT_PHONE_PORT})")
+    pp.add_argument("--no-tailscale", action="store_true", help="Skip auto-configuring tailscale serve HTTPS")
+    pp.set_defaults(func=cmd_phone_server)
+
+    # latest
+    pl = sub.add_parser("latest", help="Inspect latest ~/.entity/vision/state.json & contact sheet path")
+    pl.add_argument("--frame", type=int, default=0, help="Print full-res path of specific 1-based frame index")
+    pl.add_argument("--json", action="store_true")
+    pl.set_defaults(func=cmd_latest)
+
+    # run (existing ambient MLX VLM daemon)
+    pr = sub.add_parser("run", help="Run ambient webcam capture + pixel-diff gate + local MLX VLM loop")
     pr.add_argument("--source", default="0", help="Camera index (0=MacBook Pro Camera) or RTSP/file")
     pr.add_argument("--fps", type=float, default=1.0, help="Capture rate in frames/sec (default: 1.0)")
     pr.add_argument("--width", type=int, default=640, help="Capture width (default: 640)")
@@ -366,6 +952,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--no-vlm", action="store_true", help="Gate-only dry run (no VLM)")
     pr.add_argument("--max-frames", type=int, default=0, help="Stop after N frames (0=run forever)")
     pr.set_defaults(func=cmd_run)
+
     return p
 
 

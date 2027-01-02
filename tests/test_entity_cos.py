@@ -769,6 +769,205 @@ class TestEntityCos(unittest.TestCase):
             self.assertEqual(watcher.parse_imsg_chats([chat_32c], seed_only=False), [])
             self.assertEqual(watcher.parse_imsg_chats([dict(chat_33, last_message_at="2027-01-01T01:23:00.000Z")], seed_only=False), [])
 
+    def test_pinned_state_cli_and_bootstrap_injection(self):
+        from unittest import mock
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pinned_file = tmp / "pinned.md"
+            model_file = tmp / "MODEL.md"
+            model_file.write_text("# Living Model\nActive work on Entity.\n", encoding="utf-8")
+            tl = entity_cos.CosTurnLog(
+                db_path=tmp / "turns.sqlite",
+                jsonl_path=tmp / "turns.jsonl",
+                memory_md_path=tmp / "memory.md",
+            )
+            tl.record_turn("Lock in State Loop Ports", "Locked in.", thread_id="t1", channel="room")
+
+            r1 = entity_cos.append_pinned_decision("Cybernetic triad: State, Loop, Ports.", pinned_path=pinned_file)
+            self.assertIn("Cybernetic triad: State, Loop, Ports.", r1["entry"])
+            self.assertFalse(r1["over_budget"])
+            self.assertTrue(pinned_file.exists())
+
+            r2 = entity_cos.append_pinned_decision("Ban SaaS card dashboards.", pinned_path=pinned_file)
+            self.assertIn("Ban SaaS card dashboards.", pinned_file.read_text(encoding="utf-8"))
+            self.assertGreater(r2["chars"], r1["chars"])
+
+            # Verify Static-First, Dynamic-Last order in load_living_context
+            with mock.patch.object(entity_cos, "MODEL_MD_PATH", model_file):
+                ctx = entity_cos.load_living_context(turn_log=tl, pinned_path=pinned_file)
+            self.assertIn("PINNED CANON & LOCKED DECISIONS", ctx)
+            self.assertIn("Cybernetic triad: State, Loop, Ports.", ctx)
+            self.assertLess(ctx.index("PINNED CANON"), ctx.index("LIVING MODEL:"))
+            self.assertLess(ctx.index("LIVING MODEL:"), ctx.index("RECENT VERBATIM CONVERSATION"))
+
+            # Verify _pinned_delta_block fires only on mtime advance
+            d = entity_cos.EntityCosDaemon.__new__(entity_cos.EntityCosDaemon)
+            d.last_pinned_mtime = pinned_file.stat().st_mtime
+            self.assertEqual(d._pinned_delta_block(pinned_path=pinned_file), "")
+            os.utime(pinned_file, (d.last_pinned_mtime + 5.0, d.last_pinned_mtime + 5.0))
+            delta = d._pinned_delta_block(pinned_path=pinned_file)
+            self.assertIn("[PINNED_UPDATE]", delta)
+            self.assertIn("Ban SaaS card dashboards.", delta)
+            self.assertEqual(d._pinned_delta_block(pinned_path=pinned_file), "")
+
+            # Remove pinned decision
+            rem = entity_cos.remove_pinned_decision("SaaS card", pinned_path=pinned_file)
+            self.assertEqual(rem["removed"], 1)
+            self.assertNotIn("Ban SaaS card dashboards.", pinned_file.read_text(encoding="utf-8"))
+
+    def test_fast_auto_recall_cross_thread_and_latency(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tl = entity_cos.CosTurnLog(
+                db_path=tmp / "turns.sqlite",
+                jsonl_path=tmp / "turns.jsonl",
+                memory_md_path=tmp / "memory.md",
+            )
+            tl.record_turn(
+                "Do adversarial reduction on the cybernetic architecture.",
+                "The organism collapses to State, Loop, and Ports with a thalamus attention filter.",
+                thread_id="t-old",
+                channel="room",
+            )
+            tl.record_turn(
+                "How do we measure my hoodie zipper for CAD?",
+                "Lay the zipper next to a credit card or Canadian quarter for sub-millimeter flattening.",
+                thread_id="t-old",
+                channel="room",
+            )
+            tl.record_turn(
+                "What's the current status of the cybernetic loop?",
+                "Running smoothly right now in the active thread.",
+                thread_id="t-new",
+                channel="room",
+            )
+
+            # Trivial utterance must NOT trigger recall
+            blk_triv, ms_triv = entity_cos.fast_auto_recall("Thanks!", turn_log=tl, current_thread_id="t-new")
+            self.assertEqual(blk_triv, "")
+            self.assertLess(ms_triv, 50.0)
+
+            # Past-work reference across thread rotation recalls t-old, excludes recent t-new, <50ms
+            blk, elapsed_ms = entity_cos.fast_auto_recall(
+                "Remember what we decided yesterday about cybernetic ports & architecture?",
+                turn_log=tl,
+                current_thread_id="t-new",
+            )
+            self.assertIn("[AUTO_RECALL turns.sqlite", blk)
+            self.assertIn("State, Loop, and Ports", blk)
+            self.assertNotIn("Running smoothly right now", blk)
+            self.assertLess(elapsed_ms, 50.0)
+
+            # Hyphens/quotes in query must never raise FTS5 syntax error
+            blk_zip, elapsed_zip = entity_cos.fast_auto_recall(
+                'What was that "sub-millimeter" hoodie-zipper trick?',
+                turn_log=tl,
+                current_thread_id="t-new",
+            )
+            self.assertIn("Canadian quarter", blk_zip)
+            self.assertLess(elapsed_zip, 50.0)
+
+    def test_periodic_model_refresh_staleness_and_debounce(self):
+        import os
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / "MODEL.md"
+            model_file.write_text("# Living Model\n", encoding="utf-8")
+            d = entity_cos.EntityCosDaemon.__new__(entity_cos.EntityCosDaemon)
+            d.last_model_refresh_attempt = 0.0
+
+            calls = []
+
+            class _Ok:
+                returncode = 0
+                stdout = "updated"
+                stderr = ""
+
+            def fake_run(cmd, **_kw):
+                calls.append(cmd)
+                return _Ok()
+
+            now = time.time()
+            # Fresh MODEL.md (< 6h old) -> must NOT run entity-dream
+            self.assertFalse(d.maybe_refresh_model(now_ts=now, model_path=model_file, interval_s=3600.0, run_cmd=fake_run))
+            self.assertEqual(len(calls), 0)
+
+            # Stale MODEL.md (> 6h old) -> runs entity-dream once
+            stale_ts = now - 7200.0
+            os.utime(model_file, (stale_ts, stale_ts))
+            self.assertTrue(d.maybe_refresh_model(now_ts=now, model_path=model_file, interval_s=3600.0, run_cmd=fake_run))
+            self.assertEqual(len(calls), 1)
+
+            # Immediate repeat -> debounced
+            self.assertFalse(d.maybe_refresh_model(now_ts=now + 60.0, model_path=model_file, interval_s=3600.0, run_cmd=fake_run))
+            self.assertEqual(len(calls), 1)
+
+    def test_jarvis_progress_cues_and_barge_in_safety(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            board = entity_cos.T3Board(t3_db=tmp / "missing_t3.sqlite", board_db=tmp / "board.sqlite")
+
+            class SlowCos:
+                thread_id = "mcp:test-slow"
+                def __init__(self, delay_s: float, cancel_midway: bool = False):
+                    self.delay_s = delay_s
+                    self.cancel_midway = cancel_midway
+                def send_and_stream(self, prompt, on_sentence=None, cancel_event=None, timeout_s=90.0):
+                    t0 = time.monotonic()
+                    while time.monotonic() - t0 < self.delay_s:
+                        if self.cancel_midway and cancel_event is not None and time.monotonic() - t0 > 0.02:
+                            cancel_event.set()
+                            return ""
+                        if cancel_event is not None and cancel_event.is_set():
+                            return ""
+                        time.sleep(0.01)
+                    if on_sentence:
+                        on_sentence("Here is the full answer.")
+                    return "Here is the full answer."
+
+            # 1. Slow turn (> ack threshold) emits chime + 1s spoken cue + real reply
+            daemon = entity_cos.EntityCosDaemon(cos=SlowCos(0.14), board=board, face_bin="/bin/true")
+            daemon.turn_log = entity_cos.CosTurnLog(
+                db_path=tmp / "turns.sqlite",
+                jsonl_path=tmp / "turns.jsonl",
+                memory_md_path=tmp / "memory.md",
+            )
+            daemon._progress_chime_s = 0.03
+            daemon._progress_ack_s = 0.07
+            daemon._progress_followup_s = 5.0
+            daemon._record_cos_turn = lambda: None
+            daemon._maybe_rotate_if_idle = lambda: None
+            face_events = []
+            daemon.send_face = lambda obj: face_events.append(obj)
+
+            daemon._run_cos_turn("[VOICE]\nAryan: Check my threads", is_proactive=False, user_utterance="Check my threads")
+            chimes = [e for e in face_events if "chime" in e]
+            says = [e["say"] for e in face_events if "say" in e]
+            self.assertEqual(len(chimes), 1)
+            self.assertEqual(chimes[0]["chime"], "think")
+            self.assertGreaterEqual(len(says), 2)
+            self.assertIn(says[0], entity_cos.PROGRESS_ACK_PHRASES)
+            self.assertEqual(says[-1], "Here is the full answer.")
+
+            # 2. Barge-in before ack threshold suppresses spoken progress cue
+            daemon2 = entity_cos.EntityCosDaemon(cos=SlowCos(0.14, cancel_midway=True), board=board, face_bin="/bin/true")
+            daemon2._progress_chime_s = 0.05
+            daemon2._progress_ack_s = 0.09
+            daemon2._progress_followup_s = 5.0
+            daemon2._record_cos_turn = lambda: None
+            daemon2._maybe_rotate_if_idle = lambda: None
+            face_events2 = []
+            daemon2.send_face = lambda obj: face_events2.append(obj)
+
+            daemon2._run_cos_turn("[VOICE]\nAryan: Check my threads", is_proactive=False, user_utterance="Check my threads")
+            time.sleep(0.11)
+            self.assertEqual([e for e in face_events2 if "say" in e], [])
+
 
 if __name__ == "__main__":
     unittest.main()

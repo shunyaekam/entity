@@ -82,6 +82,8 @@ public final class Turns {
     public let smartThreshold: Float
 
     public private(set) var speaking = false
+    /// Read-only snapshot of buffered speech audio while user is actively speaking (for non-blocking partial STT).
+    public var currentAudio: [Float] { speaking ? utt : [] }
     private var run = 0, dipRun = 0, nextCheck = 0, voicedBlocks = 0
     private var pre: [[Float]] = []
     private var utt: [Float] = []

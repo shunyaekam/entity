@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+"""entity-health — Closed-loop cybernetic health protocol CLI (State -> Loop -> Ports).
+
+Reads and updates ~/Cloud/Documents/05_Personal/Health/plan/protocol_state.json,
+shifts all wake-relative windows dynamically from today's actual wake time, logs vitals
+to daily-log.csv + health-log.log, and emits/silences proactive voice alerts in
+Entity CoS's SQLite inbox (~/.entity/cos/inbox.db).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+DEFAULT_STATE_PATH = Path(
+    os.environ.get(
+        "ENTITY_HEALTH_STATE",
+        str(HOME / "Cloud/Documents/05_Personal/Health/plan/protocol_state.json"),
+    )
+)
+DEFAULT_INBOX_DB = Path(
+    os.environ.get("ENTITY_COS_INBOX_DB", str(HOME / ".entity/cos/inbox.db"))
+)
+DEFAULT_BOARD_DB = Path(
+    os.environ.get("ENTITY_COS_BOARD_DB", str(HOME / ".entity/cos/board.sqlite"))
+)
+DEFAULT_DAILY_CSV = HOME / "Cloud/Documents/05_Personal/Health/data/daily-log.csv"
+DEFAULT_HEALTH_LOG = HOME / "Cloud/Documents/05_Personal/Health/data/ledger/health-log.log"
+
+BLOCK_ALIASES: dict[str, str] = {
+    "t4": "wake_t4",
+    "wake": "wake_t4",
+    "breakfast": "breakfast_t3",
+    "t3_1": "breakfast_t3",
+    "t3-1": "breakfast_t3",
+    "b1": "breakfast_t3",
+    "midmorning": "midmorning_check",
+    "check": "midmorning_check",
+    "work": "deep_work_speransky",
+    "deepwork": "deep_work_speransky",
+    "speransky": "deep_work_speransky",
+    "lunch": "lunch_stack",
+    "t3_2": "lunch_stack",
+    "t3-2": "lunch_stack",
+    "d3": "lunch_stack",
+    "caffeine": "caffeine_cutoff",
+    "coffee": "caffeine_cutoff",
+    "afternoon": "afternoon_t3",
+    "t3_3": "afternoon_t3",
+    "t3-3": "afternoon_t3",
+    "outdoors": "outdoors_eyes",
+    "eyes": "outdoors_eyes",
+    "walk": "outdoors_eyes",
+    "iron": "iron_window",
+    "body": "body_mvp",
+    "mvp": "body_mvp",
+    "ankle": "body_mvp",
+    "hand": "body_mvp",
+    "brain": "brain_rft",
+    "rft": "brain_rft",
+    "hair": "hair_scalp",
+    "scalp": "hair_scalp",
+    "shower": "hair_scalp",
+    "dinner": "dinner_minerals",
+    "magnesium": "dinner_minerals",
+    "zinc": "dinner_minerals",
+    "dental": "dental_night",
+    "teeth": "dental_night",
+    "floss": "dental_night",
+    "bedtime": "bedtime_clamp",
+    "bed": "bedtime_clamp",
+    "sleep": "bedtime_clamp",
+    "glycine": "bedtime_clamp",
+}
+
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def parse_hhmm(hhmm: str, base_date: dt.date) -> dt.datetime:
+    parts = hhmm.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid HH:MM time: {hhmm!r}")
+    hr, mn = int(parts[0]), int(parts[1])
+    if not (0 <= hr <= 23 and 0 <= mn <= 59):
+        raise ValueError(f"Out-of-range HH:MM time: {hhmm!r}")
+    return dt.datetime(base_date.year, base_date.month, base_date.day, hr, mn)
+
+
+def parse_now(now_arg: str | None, date_arg: str | None = None) -> dt.datetime:
+    base = dt.datetime.now()
+    if date_arg:
+        d = dt.date.fromisoformat(date_arg)
+        base = base.replace(year=d.year, month=d.month, day=d.day)
+    if now_arg:
+        t = parse_hhmm(now_arg, base.date())
+        return t
+    return base
+
+
+def fmt_hm(d: dt.datetime | None) -> str:
+    return d.strftime("%H:%M") if d else "--:--"
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise SystemExit(f"State file not found: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".protocol_state.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def ensure_today(state: dict[str, Any], now_dt: dt.datetime) -> bool:
+    """Roll `today` forward if date changed. Returns True if state mutated."""
+    today_iso = now_dt.date().isoformat()
+    cur = state.get("today")
+    if isinstance(cur, dict) and cur.get("date") == today_iso:
+        return False
+    if isinstance(cur, dict) and cur.get("date"):
+        hist = state.setdefault("history", [])
+        hist.append(
+            {
+                "date": cur.get("date"),
+                "wake_time": cur.get("wake_time"),
+                "completed": sorted(cur.get("completed", {}).keys()),
+                "skipped": sorted(cur.get("skipped", {}).keys()),
+                "metrics": cur.get("metrics", {}),
+            }
+        )
+        state["history"] = hist[-30:]
+    state["today"] = {
+        "date": today_iso,
+        "wake_time": None,
+        "wake_source": "default",
+        "completed": {},
+        "skipped": {},
+        "metrics": {},
+        "emitted_alerts": {},
+    }
+    return True
+
+
+def effective_wake(state: dict[str, Any], today_date: dt.date) -> tuple[dt.datetime, bool]:
+    today = state.get("today", {})
+    wt = today.get("wake_time")
+    if wt:
+        return parse_hhmm(wt, today_date), True
+    default_wt = state.get("defaults", {}).get("default_wake_time", "08:00")
+    return parse_hhmm(default_wt, today_date), False
+
+
+def active_day_tags(state: dict[str, Any], today_date: dt.date) -> list[str]:
+    dow = DAY_NAMES[today_date.weekday()]
+    modes = state.get("active_modes", {})
+    tags: list[str] = [f"Thyroid:{modes.get('thyroid_mode', 'standard')}"]
+    if modes.get("right_hand_guard"):
+        tags.append("RightHandGuard")
+    if modes.get("left_ankle_guard"):
+        tags.append("LeftAnkleGuard")
+    if dow in modes.get("iron_days", []):
+        tags.append("IronDay(17:00)")
+    if dow in modes.get("vit_e_days", []):
+        tags.append("VitEDay(Lunch)")
+    parity = modes.get("zinc_day_parity", "odd")
+    if (today_date.day % 2 == 1 and parity == "odd") or (today_date.day % 2 == 0 and parity == "even"):
+        tags.append("ZincDay(Dinner)")
+    if dow in modes.get("addon_a_days", []):
+        tags.append("Body:AddOnA")
+    if dow in modes.get("addon_b_days", []):
+        tags.append("Body:AddOnB(HandSafe)")
+    if dow in modes.get("tsal_days", []):
+        tags.append("Scalp:T/Sal")
+    return tags
+
+
+def evaluate_blocks(state: dict[str, Any], now_dt: dt.datetime) -> list[dict[str, Any]]:
+    today_date = now_dt.date()
+    dow = DAY_NAMES[today_date.weekday()]
+    wake_dt, wake_confirmed = effective_wake(state, today_date)
+    closing_min = int(state.get("defaults", {}).get("closing_soon_minutes", 25))
+    today = state.get("today", {})
+    completed = today.get("completed", {})
+    skipped = today.get("skipped", {})
+
+    results: list[dict[str, Any]] = []
+    for blk in state.get("blocks", []):
+        days = blk.get("days")
+        if days and dow not in days:
+            continue
+
+        bid = blk["id"]
+        ttype = blk.get("timing_type", "wake_relative")
+        suppressed_reason: str | None = None
+
+        if ttype == "wake_relative":
+            open_dt = wake_dt + dt.timedelta(minutes=int(blk["open_offset_min"]))
+            close_dt = wake_dt + dt.timedelta(minutes=int(blk["close_offset_min"]))
+            hard_cut = blk.get("hard_cutoff_hhmm")
+            if hard_cut:
+                cut_dt = parse_hhmm(hard_cut, today_date)
+                if open_dt >= cut_dt:
+                    suppressed_reason = f"past_hard_cutoff_{hard_cut}"
+                elif close_dt > cut_dt:
+                    close_dt = cut_dt
+        elif ttype == "clock_window":
+            open_dt = parse_hhmm(blk["open_hhmm"], today_date)
+            close_dt = parse_hhmm(blk["close_hhmm"], today_date)
+        else:
+            open_dt = wake_dt
+            close_dt = wake_dt + dt.timedelta(hours=16)
+
+        if bid in completed:
+            status = "DONE"
+        elif bid in skipped:
+            status = "SKIPPED"
+        elif suppressed_reason:
+            status = "SUPPRESSED"
+        elif now_dt < open_dt:
+            status = "UPCOMING"
+        elif open_dt <= now_dt <= close_dt:
+            mins_left = (close_dt - now_dt).total_seconds() / 60.0
+            status = "CLOSING" if mins_left <= closing_min else "OPEN"
+        else:
+            status = "CLOSED"
+
+        mins_to_open = round((open_dt - now_dt).total_seconds() / 60.0, 1)
+        mins_to_close = round((close_dt - now_dt).total_seconds() / 60.0, 1)
+
+        results.append(
+            {
+                "id": bid,
+                "name": blk["name"],
+                "domain": blk.get("domain", "health"),
+                "status": status,
+                "open_at": fmt_hm(open_dt),
+                "close_at": fmt_hm(close_dt),
+                "open_dt": open_dt,
+                "close_dt": close_dt,
+                "mins_to_open": mins_to_open,
+                "mins_to_close": mins_to_close,
+                "priority": float(blk.get("priority", 0.7)),
+                "proactive_alert": bool(blk.get("proactive_alert", False)),
+                "voice_open_prompt": blk.get("voice_open_prompt", blk["name"]),
+                "voice_closing_prompt": blk.get("voice_closing_prompt", blk["name"]),
+                "steps": blk.get("steps", []),
+                "cautions": blk.get("cautions", []),
+                "suppressed_reason": suppressed_reason,
+                "wake_confirmed": wake_confirmed,
+                "completed_meta": completed.get(bid),
+            }
+        )
+    return results
+
+
+def resolve_block_id(state: dict[str, Any], raw: str, now_dt: dt.datetime) -> str:
+    key = raw.strip().lower().replace(" ", "_")
+    valid_ids = [b["id"] for b in state.get("blocks", [])]
+    if key in valid_ids:
+        return key
+    if key == "t3":
+        # Pick currently open/closing T3 block, else next upcoming T3 block
+        t3_ids = ["breakfast_t3", "lunch_stack", "afternoon_t3"]
+        ev = {e["id"]: e for e in evaluate_blocks(state, now_dt)}
+        for tid in t3_ids:
+            if tid in ev and ev[tid]["status"] in ("OPEN", "CLOSING"):
+                return tid
+        for tid in t3_ids:
+            if tid in ev and ev[tid]["status"] == "UPCOMING":
+                return tid
+        return "afternoon_t3"
+    if key in BLOCK_ALIASES:
+        return BLOCK_ALIASES[key]
+    matches = [bid for bid in valid_ids if key in bid]
+    if len(matches) == 1:
+        return matches[0]
+    raise SystemExit(f"Unknown protocol item {raw!r}. Valid slugs: {', '.join(valid_ids)}")
+
+
+def _ensure_inbox_schema(con: sqlite3.Connection) -> None:
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inbox_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            dedupe_key TEXT UNIQUE,
+            source TEXT NOT NULL,
+            sender TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT 'general',
+            priority REAL NOT NULL DEFAULT 0.5,
+            status TEXT NOT NULL DEFAULT 'unread',
+            decision_reason TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+
+
+def silence_item_alerts(
+    inbox_db: Path,
+    board_db: Path,
+    date_iso: str,
+    block_id: str | None = None,
+    reason: str = "completed_via_entity_health",
+) -> int:
+    """Mark pending/unread alerts for this item (or all today's items if block_id is None) as handled."""
+    prefix = f"hproto:{date_iso}:{block_id}:%" if block_id else f"hproto:{date_iso}:%"
+    silenced = 0
+    if inbox_db.exists():
+        try:
+            with sqlite3.connect(inbox_db, timeout=5) as con:
+                cur = con.execute(
+                    """
+                    UPDATE inbox_events
+                    SET status = 'handled', decision_reason = ?
+                    WHERE dedupe_key LIKE ? AND status IN ('unread', 'push_pending')
+                    """,
+                    (reason, prefix),
+                )
+                silenced += cur.rowcount or 0
+        except sqlite3.Error:
+            pass
+    if board_db.exists():
+        try:
+            with sqlite3.connect(board_db, timeout=5) as con:
+                con.execute(
+                    "UPDATE signals SET consumed = 1 WHERE dedupe_key LIKE ? AND consumed = 0",
+                    (prefix,),
+                )
+        except sqlite3.Error:
+            pass
+    return silenced
+
+
+def enqueue_inbox_event(inbox_db: Path, ev: dict[str, Any]) -> bool:
+    """Insert event into ~/.entity/cos/inbox.db (deduped via UNIQUE dedupe_key)."""
+    inbox_db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(inbox_db, timeout=5) as con:
+        _ensure_inbox_schema(con)
+        cur = con.execute(
+            """
+            INSERT OR IGNORE INTO inbox_events
+            (ts, dedupe_key, source, sender, title, body, category, priority, status, decision_reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                time.time(),
+                ev["dedupe_key"],
+                ev["source"],
+                ev["sender"],
+                ev["title"],
+                ev["body"],
+                ev["category"],
+                ev["priority"],
+                "push_pending",
+                ev["decision_reason"],
+            ),
+        )
+        return (cur.rowcount or 0) > 0
+
+
+def cmd_wake(args: argparse.Namespace) -> int:
+    now_dt = parse_now(args.now, args.date)
+    state = load_state(args.state)
+    ensure_today(state, now_dt)
+    wake_str = args.time if args.time else now_dt.strftime("%H:%M")
+    # Validate HH:MM
+    parse_hhmm(wake_str, now_dt.date())
+    state["today"]["wake_time"] = wake_str
+    state["today"]["wake_source"] = "user"
+    # Reset emitted alerts for non-completed items since windows shifted
+    completed = state["today"].get("completed", {})
+    old_emitted = state["today"].get("emitted_alerts", {})
+    state["today"]["emitted_alerts"] = {
+        k: v for k, v in old_emitted.items() if any(f":{cid}:" in k for cid in completed)
+    }
+    save_state(args.state, state)
+
+    silenced = 0
+    if not args.dry_run:
+        silenced = silence_item_alerts(
+            args.inbox_db,
+            args.board_db,
+            now_dt.date().isoformat(),
+            block_id=None,
+            reason=f"rescheduled_wake_{wake_str}",
+        )
+
+    evaluated = evaluate_blocks(state, now_dt)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "date": now_dt.date().isoformat(),
+                    "wake_time": wake_str,
+                    "silenced_stale_alerts": silenced,
+                    "blocks": [
+                        {k: v for k, v in e.items() if k not in ("open_dt", "close_dt")}
+                        for e in evaluated
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(f"Wake time set to {wake_str} ({now_dt.date().isoformat()}). All T+ windows shifted.")
+    if silenced:
+        print(f"Silenced {silenced} stale pending alert(s) in inbox.db.")
+    for e in evaluated:
+        if e["status"] in ("OPEN", "CLOSING", "UPCOMING"):
+            print(f"  {e['status']:<8} {e['open_at']}-{e['close_at']}  {e['id']:<20} {e['name']}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    now_dt = parse_now(args.now, args.date)
+    state = load_state(args.state)
+    if ensure_today(state, now_dt) and not args.dry_run:
+        save_state(args.state, state)
+    wake_dt, wake_confirmed = effective_wake(state, now_dt.date())
+    evaluated = evaluate_blocks(state, now_dt)
+    tags = active_day_tags(state, now_dt.date())
+    metrics = state["today"].get("metrics", {})
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "date": now_dt.date().isoformat(),
+                    "now": fmt_hm(now_dt),
+                    "wake_time": fmt_hm(wake_dt),
+                    "wake_confirmed": wake_confirmed,
+                    "active_tags": tags,
+                    "metrics": metrics,
+                    "blocks": [
+                        {k: v for k, v in e.items() if k not in ("open_dt", "close_dt")}
+                        for e in evaluated
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    wake_label = f"{fmt_hm(wake_dt)} ({'logged' if wake_confirmed else 'default — run `entity-health wake HH:MM`'})"
+    print(f"Health Protocol Status — {now_dt.strftime('%a %Y-%m-%d %H:%M')}")
+    print(f"Wake:  {wake_label}")
+    print(f"Modes: {' · '.join(tags)}")
+    if metrics:
+        m_str = ", ".join(f"{k}={v}" for k, v in metrics.items())
+        print(f"Logs:  {m_str}")
+    print("")
+    print(f"{'STATUS':<10} {'WINDOW':<13} {'SLUG':<20} {'BLOCK'}")
+    print("-" * 82)
+    for e in evaluated:
+        win = f"{e['open_at']}-{e['close_at']}"
+        extra = ""
+        if e["status"] == "CLOSING":
+            extra = f"  [{int(e['mins_to_close'])}m left!]"
+        elif e["status"] == "SUPPRESSED":
+            extra = f"  [{e['suppressed_reason']}]"
+        print(f"{e['status']:<10} {win:<13} {e['id']:<20} {e['name']}{extra}")
+    return 0
+
+
+def cmd_now(args: argparse.Namespace) -> int:
+    now_dt = parse_now(args.now, args.date)
+    state = load_state(args.state)
+    if ensure_today(state, now_dt) and not args.dry_run:
+        save_state(args.state, state)
+    evaluated = evaluate_blocks(state, now_dt)
+    active = [e for e in evaluated if e["status"] in ("CLOSING", "OPEN")]
+    upcoming = [e for e in evaluated if e["status"] == "UPCOMING"]
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "date": now_dt.date().isoformat(),
+                    "now": fmt_hm(now_dt),
+                    "active": [
+                        {k: v for k, v in e.items() if k not in ("open_dt", "close_dt")}
+                        for e in active
+                    ],
+                    "next_up": [
+                        {k: v for k, v in e.items() if k not in ("open_dt", "close_dt")}
+                        for e in upcoming[:2]
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(f"NOW ({now_dt.strftime('%a %H:%M')}):")
+    if not active:
+        print("  No protocol windows open right now.")
+    else:
+        for e in active:
+            rem = int(max(0, e["mins_to_close"]))
+            print(f"\n[{e['status']} · {rem}m left] {e['id']} — {e['name']} ({e['open_at']}-{e['close_at']})")
+            for s in e["steps"]:
+                print(f"  - {s}")
+            for c in e["cautions"]:
+                print(f"  ! {c}")
+    if upcoming:
+        nxt = upcoming[0]
+        print(f"\nNEXT UP: {nxt['id']} at {nxt['open_at']} (in {int(nxt['mins_to_open'])}m) — {nxt['name']}")
+    return 0
+
+
+def cmd_done(args: argparse.Namespace) -> int:
+    now_dt = parse_now(args.now, args.date)
+    state = load_state(args.state)
+    ensure_today(state, now_dt)
+    bid = resolve_block_id(state, args.item, now_dt)
+    state["today"].setdefault("completed", {})[bid] = {
+        "ts": now_dt.isoformat(timespec="seconds"),
+        "note": args.note or "",
+    }
+    state["today"].get("skipped", {}).pop(bid, None)
+    save_state(args.state, state)
+
+    silenced = 0
+    if not args.dry_run:
+        silenced = silence_item_alerts(
+            args.inbox_db,
+            args.board_db,
+            now_dt.date().isoformat(),
+            block_id=bid,
+            reason="completed_via_entity_health",
+        )
+
+    if args.json:
+        print(json.dumps({"ok": True, "item": bid, "silenced_alerts": silenced}))
+        return 0
+    print(f"Marked DONE: {bid} at {fmt_hm(now_dt)} (silenced {silenced} pending alert(s)).")
+    return 0
+
+
+def cmd_skip(args: argparse.Namespace) -> int:
+    now_dt = parse_now(args.now, args.date)
+    state = load_state(args.state)
+    ensure_today(state, now_dt)
+    bid = resolve_block_id(state, args.item, now_dt)
+    state["today"].setdefault("skipped", {})[bid] = {
+        "ts": now_dt.isoformat(timespec="seconds"),
+        "reason": args.reason or "",
+    }
+    save_state(args.state, state)
+
+    silenced = 0
+    if not args.dry_run:
+        silenced = silence_item_alerts(
+            args.inbox_db,
+            args.board_db,
+            now_dt.date().isoformat(),
+            block_id=bid,
+            reason="skipped_via_entity_health",
+        )
+    print(f"Marked SKIPPED: {bid} (silenced {silenced} pending alert(s)).")
+    return 0
+
+
+def _append_daily_csv(csv_path: Path, date_iso: str, wake_str: str, metrics: dict[str, Any]) -> None:
+    headers = [
+        "date",
+        "wake_time",
+        "temp_waking_F",
+        "pulse_waking",
+        "T4_ug",
+        "T4_time",
+        "T3_dose1_ug",
+        "T3_time1",
+        "T3_dose2_ug",
+        "T3_time2",
+        "T3_dose3_ug",
+        "T3_time3",
+        "temp_midday_F",
+        "pulse_midday",
+        "pulse_after_breakfast",
+        "sleep_quality_1to5",
+        "energy_1to5",
+        "anxiety_1to5",
+        "cold_hands_feet_yn",
+        "palpitations_yn",
+        "meals_notes",
+        "notes",
+    ]
+    rows: list[dict[str, str]] = []
+    if csv_path.exists():
+        with csv_path.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            rows = list(reader)
+    target_row = next((r for r in rows if r.get("date") == date_iso), None)
+    if target_row is None:
+        target_row = {h: "" for h in headers}
+        target_row["date"] = date_iso
+        rows.append(target_row)
+    target_row["wake_time"] = wake_str
+    if "temp_waking_F" in metrics:
+        target_row["temp_waking_F"] = str(metrics["temp_waking_F"])
+    if "pulse_waking" in metrics:
+        target_row["pulse_waking"] = str(metrics["pulse_waking"])
+    if "temp_midmorning_F" in metrics:
+        target_row["temp_midday_F"] = str(metrics["temp_midmorning_F"])
+    if "pulse_midmorning" in metrics:
+        target_row["pulse_after_breakfast"] = str(metrics["pulse_midmorning"])
+    if "temp_afternoon_F" in metrics:
+        target_row["temp_midday_F"] = str(metrics["temp_afternoon_F"])
+    if "pulse_afternoon" in metrics:
+        target_row["pulse_midday"] = str(metrics["pulse_afternoon"])
+    if "sleep_1_5" in metrics:
+        target_row["sleep_quality_1to5"] = str(metrics["sleep_1_5"])
+    if "energy_1_5" in metrics:
+        target_row["energy_1to5"] = str(metrics["energy_1_5"])
+    if "anxiety_1_5" in metrics:
+        target_row["anxiety_1to5"] = str(metrics["anxiety_1_5"])
+    if "note" in metrics:
+        target_row["notes"] = str(metrics["note"])
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    with csv_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=headers)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({h: r.get(h, "") for h in headers})
+
+
+def cmd_log(args: argparse.Namespace) -> int:
+    now_dt = parse_now(args.now, args.date)
+    state = load_state(args.state)
+    ensure_today(state, now_dt)
+    wake_dt, _ = effective_wake(state, now_dt.date())
+    metrics = state["today"].setdefault("metrics", {})
+
+    slot = args.slot
+    if slot == "auto":
+        mins_since_wake = (now_dt - wake_dt).total_seconds() / 60.0
+        if mins_since_wake < 60:
+            slot = "waking"
+        elif mins_since_wake < 240:
+            slot = "midmorning"
+        else:
+            slot = "afternoon"
+
+    logged: dict[str, Any] = {}
+    if args.temp is not None:
+        metrics[f"temp_{slot}_F"] = args.temp
+        logged[f"temp_{slot}_F"] = args.temp
+    if args.pulse is not None:
+        metrics[f"pulse_{slot}"] = args.pulse
+        logged[f"pulse_{slot}"] = args.pulse
+    if args.ankle is not None:
+        metrics["ankle_pain_0_10"] = args.ankle
+        logged["ankle_pain_0_10"] = args.ankle
+    if args.hand is not None:
+        metrics["hand_pain_0_10"] = args.hand
+        logged["hand_pain_0_10"] = args.hand
+    if args.sleep is not None:
+        metrics["sleep_1_5"] = args.sleep
+        logged["sleep_1_5"] = args.sleep
+    if args.energy is not None:
+        metrics["energy_1_5"] = args.energy
+        logged["energy_1_5"] = args.energy
+    if args.anxiety is not None:
+        metrics["anxiety_1_5"] = args.anxiety
+        logged["anxiety_1_5"] = args.anxiety
+    if args.note:
+        metrics["note"] = args.note
+        logged["note"] = args.note
+
+    if not logged:
+        raise SystemExit("Nothing to log. Pass --temp, --pulse, --ankle, --hand, --sleep, --energy, --anxiety, or --note.")
+
+    save_state(args.state, state)
+
+    if not args.dry_run:
+        _append_daily_csv(DEFAULT_DAILY_CSV, now_dt.date().isoformat(), fmt_hm(wake_dt), metrics)
+        if DEFAULT_HEALTH_LOG.exists():
+            summary = ", ".join(f"{k}={v}" for k, v in logged.items())
+            line = f"{now_dt.strftime('%Y-%m-%d %H:%M')}|T-thyroid||fact|entity-health log ({slot}): {summary}\n"
+            with DEFAULT_HEALTH_LOG.open("a", encoding="utf-8") as f:
+                f.write(line)
+
+    warnings: list[str] = []
+    if args.pulse is not None and args.pulse > 110:
+        warnings.append("SAFETY WARNING: Resting pulse >110 bpm. Do NOT take more T3 today; contact physician.")
+    if args.ankle is not None and args.ankle > 2:
+        warnings.append("ANKLE TRAFFIC LIGHT: Pain >2/10. Stop loading exercises and protect in Aircast + laced sneaker.")
+    if args.hand is not None and args.hand > 2:
+        warnings.append("HAND GUARD: Pain >2/10. Keep right hand unloaded and stop tendon glides short of pain.")
+
+    if args.json:
+        print(json.dumps({"ok": True, "slot": slot, "logged": logged, "warnings": warnings}, indent=2))
+        return 0
+
+    print(f"Logged ({slot}): " + ", ".join(f"{k}={v}" for k, v in logged.items()))
+    for w in warnings:
+        print(f"  ! {w}")
+    return 0
+
+
+def cmd_tick(args: argparse.Namespace) -> int:
+    now_dt = parse_now(args.now, args.date)
+    state = load_state(args.state)
+    mutated = ensure_today(state, now_dt)
+    evaluated = evaluate_blocks(state, now_dt)
+    emitted_map = state["today"].setdefault("emitted_alerts", {})
+    date_iso = now_dt.date().isoformat()
+
+    emitted_events: list[dict[str, Any]] = []
+    for e in evaluated:
+        if not e["proactive_alert"]:
+            continue
+        if e["status"] not in ("OPEN", "CLOSING"):
+            continue
+        phase = "closing" if e["status"] == "CLOSING" else "open"
+        dedupe_key = f"hproto:{date_iso}:{e['id']}:{phase}"
+        if dedupe_key in emitted_map:
+            continue
+
+        prompt = e["voice_closing_prompt"] if phase == "closing" else e["voice_open_prompt"]
+        rem = int(max(0, e["mins_to_close"]))
+        title = (
+            f"Health closing ({rem}m): {e['name']}"
+            if phase == "closing"
+            else f"Health window: {e['name']}"
+        )
+        priority = min(0.95, e["priority"] + (0.05 if phase == "closing" else 0.0))
+        ev = {
+            "source": "health",
+            "kind": "health_milestone",
+            "sender": "entity-health",
+            "dedupe_key": dedupe_key,
+            "title": title[:120],
+            "summary": prompt[:280],
+            "body": prompt[:280],
+            "category": "health_protocol",
+            "priority": round(priority, 2),
+            "decision_reason": f"push:health_window_{phase}",
+            "meta": {
+                "block_id": e["id"],
+                "domain": e["domain"],
+                "phase": phase,
+                "open_at": e["open_at"],
+                "close_at": e["close_at"],
+                "mins_left": rem,
+            },
+        }
+
+        if args.dry_run:
+            emitted_events.append(ev)
+        elif args.for_cos:
+            # Entity CoS owns inbox.db insertion via SignalBus -> triage_event -> inbox.enqueue
+            emitted_map[dedupe_key] = now_dt.isoformat(timespec="seconds")
+            mutated = True
+            emitted_events.append(ev)
+        else:
+            inserted = enqueue_inbox_event(args.inbox_db, ev)
+            emitted_map[dedupe_key] = now_dt.isoformat(timespec="seconds")
+            mutated = True
+            if inserted:
+                emitted_events.append(ev)
+
+    if mutated and not args.dry_run:
+        save_state(args.state, state)
+
+    if args.json:
+        print(json.dumps({"date": date_iso, "now": fmt_hm(now_dt), "dry_run": args.dry_run, "events": emitted_events}, indent=2))
+        return 0
+
+    mode = "DRY-RUN " if args.dry_run else ""
+    if not emitted_events:
+        print(f"{mode}tick ({fmt_hm(now_dt)}): 0 alerts emitted (all open windows already alerted or completed).")
+    else:
+        print(f"{mode}tick ({fmt_hm(now_dt)}): {len(emitted_events)} alert(s) {'would emit' if args.dry_run else 'enqueued'}:")
+        for ev in emitted_events:
+            print(f"  [{ev['priority']:.2f}] {ev['dedupe_key']} — {ev['title']}")
+            print(f"         {ev['body']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="entity-health", description="Closed-loop Health OS CLI (State -> Loop -> Ports)")
+    p.add_argument("--state", type=Path, default=DEFAULT_STATE_PATH, help="Path to protocol_state.json")
+    p.add_argument("--inbox-db", type=Path, default=DEFAULT_INBOX_DB, help="Path to Entity CoS inbox.db")
+    p.add_argument("--board-db", type=Path, default=DEFAULT_BOARD_DB, help="Path to Entity CoS board.sqlite")
+    p.add_argument("--now", default=None, help="Override current time HH:MM (for testing)")
+    p.add_argument("--date", default=None, help="Override current date YYYY-MM-DD (for testing)")
+    p.add_argument("--dry-run", action="store_true", help="Do not mutate inbox.db or CSV/log files")
+    p.add_argument("--json", action="store_true", help="Output JSON")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pw = sub.add_parser("wake", help="Set today's actual wake time (shifts all T+ windows)")
+    pw.add_argument("time", nargs="?", default=None, help="Wake time HH:MM (default: now)")
+    pw.set_defaults(func=cmd_wake)
+
+    ps = sub.add_parser("status", help="Show full protocol status for today")
+    ps.set_defaults(func=cmd_status)
+
+    pn = sub.add_parser("now", help="Show currently open/closing windows and next up")
+    pn.set_defaults(func=cmd_now)
+
+    pd = sub.add_parser("done", help="Mark a protocol item complete and silence pending alerts")
+    pd.add_argument("item", help="Block slug or alias (e.g. wake_t4, lunch, body, dental, t3)")
+    pd.add_argument("--note", default="", help="Optional completion note")
+    pd.set_defaults(func=cmd_done)
+
+    pk = sub.add_parser("skip", help="Skip a protocol item today and silence pending alerts")
+    pk.add_argument("item", help="Block slug or alias")
+    pk.add_argument("--reason", default="", help="Optional skip reason")
+    pk.set_defaults(func=cmd_skip)
+
+    pl = sub.add_parser("log", help="Log temp, pulse, pain, or evening scores")
+    pl.add_argument("--temp", type=float, default=None, help="Oral temperature in deg F")
+    pl.add_argument("--pulse", type=int, default=None, help="Resting pulse (bpm)")
+    pl.add_argument("--slot", choices=["auto", "waking", "midmorning", "afternoon"], default="auto")
+    pl.add_argument("--ankle", type=int, default=None, help="Left ankle pain 0-10")
+    pl.add_argument("--hand", type=int, default=None, help="Right hand/wrist pain 0-10")
+    pl.add_argument("--sleep", type=int, default=None, help="Sleep quality 1-5")
+    pl.add_argument("--energy", type=int, default=None, help="Energy 1-5")
+    pl.add_argument("--anxiety", type=int, default=None, help="Anxiety 1-5")
+    pl.add_argument("--note", default="", help="Optional note")
+    pl.set_defaults(func=cmd_log)
+
+    pt = sub.add_parser("tick", help="Evaluate open/closing windows and emit deduped alerts to inbox.db")
+    pt.add_argument("--for-cos", action="store_true", help="Return events for entity-cos watcher without direct inbox write")
+    pt.set_defaults(func=cmd_tick)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

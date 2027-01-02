@@ -487,6 +487,32 @@ if !test, o.keepaliveS > 0, let io {
 
 // ---------------------------------------------------------------- ear
 
+// Live non-blocking partial user transcript writer (~/.entity/cos/user_partial.json).
+// Never blocks final STT: guarded by partialLock + sttPending == 0 + generation check.
+let partialQueue = DispatchQueue(label: "entity.user.partial", qos: .utility)
+let partialLock = NSLock()
+var partialBusy = false
+var partialGen = 0
+let userPartialPath = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent(".entity/cos/user_partial.json")
+
+func writeUserPartial(speaking: Bool, text: String) {
+    let payload: [String: Any] = [
+        "speaking": speaking,
+        "text": text,
+        "updated_at_ms": Int64(Date().timeIntervalSince1970 * 1000.0),
+    ]
+    partialQueue.async {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        let dir = userPartialPath.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appendingPathComponent(".user_partial.json.tmp")
+        if (try? data.write(to: tmp, options: .atomic)) != nil {
+            _ = rename(tmp.path, userPartialPath.path)
+        }
+    }
+}
+
 let (sttJobs, sttCont) = AsyncStream<(audio: [Float], tEnd: Double, tDetect: Double, barge: Bool, recentTts: Bool, heardBefore: String, prob: Float?)>.makeStream()
 Task.detached {
     for await j in sttJobs {
@@ -551,6 +577,7 @@ Task.detached {
                 }
                 if j.barge { body["barge_in"] = true; body["heard"] = j.heardBefore }
                 out.write(eventLine("you.said", body, node: o.node))
+                writeUserPartial(speaking: false, text: text)
                 state.with { $0.heard = t; $0.acked = false; $0.talkerText = nil; $0.lastActivity = t }
                 if let talker {
                     Task.detached {
@@ -561,6 +588,8 @@ Task.detached {
                         state.with { if !$0.acked { $0.talkerText = a } }
                     }
                 }
+            } else {
+                writeUserPartial(speaking: false, text: "")
             }
             stat("eos_to_text_ms", total); stat("stt_ms", compute)
             statsLock.lock(); said.append(text); statsLock.unlock()
@@ -615,7 +644,7 @@ if !test && (o.noMic || io == nil) { log("mic off: speaking only") } else if !te
 let turns = Turns(smart: smart, checkMs: o.checkMs, endMs: o.endMs, smartThreshold: o.smartThreshold)
 var vadMs: [Double] = []
 var tStart = 0.0, bargeHeard = "", barged = false, gateUntil = 0.0
-var wasTalking = false, speakStartedAt = 0.0, lastTtsEndAt = 0.0
+var wasTalking = false, speakStartedAt = 0.0, lastTtsEndAt = 0.0, lastPartialAt = 0.0
 for await b in blocks {
     let talking = speaker.speaking
     if talking && !wasTalking {
@@ -672,6 +701,9 @@ for await b in blocks {
     switch turns.push(b, p, on: vadOn, startNOverride: bargeN, minRms: bargeRms, suppressStart: aecArmingGrace) {
     case .start?:
         tStart = now()
+        lastPartialAt = tStart
+        partialLock.lock(); partialGen += 1; partialLock.unlock()
+        writeUserPartial(speaking: true, text: "")
         sttCont.yield(([], 0, 0, false, false, "", nil))  // empty job = wake the STT while they talk
         barged = false; bargeHeard = ""
         if talking {
@@ -688,11 +720,44 @@ for await b in blocks {
         }
     case .end(let audio, let n, let prob, _)?:
         let tn = now()
+        partialLock.lock(); partialGen += 1; partialLock.unlock()
         let tEnd = truth.end.flatMap { $0 > tStart ? $0 : nil } ?? tn - Double(n * BLOCK) / Double(SR)
         let recentTts = talking || (tn - lastTtsEndAt < 2.0)
         state.with { $0.sttPending += 1 }
         sttCont.yield((audio, tEnd, tn, barged, recentTts, bargeHeard, prob))
-    case nil: break
+    case nil:
+        if turns.speaking, !test {
+            let tn = now()
+            if tn - lastPartialAt >= 0.40 {
+                let buf = turns.currentAudio
+                if buf.count >= (SR * 35 / 100), state.with({ $0.sttPending == 0 }) {
+                    partialLock.lock()
+                    let canRun = !partialBusy
+                    let myGen = partialGen
+                    if canRun { partialBusy = true }
+                    partialLock.unlock()
+                    if canRun {
+                        lastPartialAt = tn
+                        let snap = Array(buf.suffix(SR * 10))
+                        Task.detached(priority: .utility) {
+                            defer {
+                                partialLock.lock()
+                                partialBusy = false
+                                partialLock.unlock()
+                            }
+                            if let txt = try? await stt.transcribe(snap), !txt.isEmpty {
+                                partialLock.lock()
+                                let stillLive = (myGen == partialGen)
+                                partialLock.unlock()
+                                if stillLive {
+                                    writeUserPartial(speaking: true, text: txt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

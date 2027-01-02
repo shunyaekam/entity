@@ -24,6 +24,11 @@ public final class AudioIO: Sink {
     private let fmt16 = AVAudioFormat(standardFormatWithSampleRate: Double(SR), channels: 1)!
     private let lock = NSLock()
     private var gen = 0, queued = 0, playedN = 0
+    private var bufLens: [Int] = []
+    private var anchorPlayerSample: AVAudioFramePosition? = nil
+    private var utteranceStartPlayed = 0
+    private var lastReportedPlayed = 0
+    private var cachedLatencySamples = 0
     private var acc: [Float] = []
     private let emitLock = NSLock()
     private var cont: AsyncStream<[Float]>.Continuation?
@@ -244,6 +249,9 @@ public final class AudioIO: Sink {
         outEngine.prepare()
         try outEngine.start()
         player.play()
+        // Cache hardware output latency ONCE at startup (strictly outside lock, never polled in ticker).
+        let outLatSec = max(0.0, outEngine.outputNode.presentationLatency + outEngine.outputNode.latency)
+        self.cachedLatencySamples = Int(outLatSec * Double(TTS_SR))
         if let inEng = self.inEngine {
             inEng.prepare()
             try inEng.start()
@@ -369,17 +377,48 @@ public final class AudioIO: Sink {
         }
         hpPrevIn = xPrev
         hpPrevOut = yPrev
-        lock.lock(); queued += 1; let g = gen; lock.unlock()
+        let snapBefore = currentPlayerSample()
+        lock.lock()
+        let wasIdle = (queued == 0)
+        queued += 1
+        bufLens.append(audio.count)
+        if wasIdle {
+            utteranceStartPlayed = playedN
+            lastReportedPlayed = playedN
+            anchorPlayerSample = snapBefore
+        }
+        let g = gen
+        lock.unlock()
         player.scheduleBuffer(b, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
+            // NEVER call player.lastRenderTime / playerTime inside AVAudioPlayerNode's
+            // completion handler: player.stop() synchronously drains this queue while
+            // holding AVAudioPlayerNode's mutex -> guaranteed AB/BA deadlock on barge-in.
             self.lock.lock()
-            if g == self.gen { self.queued -= 1; self.playedN += audio.count }
+            if g == self.gen {
+                self.queued = max(0, self.queued - 1)
+                self.playedN += audio.count
+                if !self.bufLens.isEmpty { self.bufLens.removeFirst() }
+                self.anchorPlayerSample = nil
+                if self.queued == 0 {
+                    self.lastReportedPlayed = max(self.lastReportedPlayed, self.playedN)
+                }
+            }
             self.lock.unlock()
         }
     }
 
     public func clear() {
-        lock.lock(); gen += 1; queued = 0; lock.unlock()
+        let frozen = self.played
+        lock.lock()
+        gen += 1
+        queued = 0
+        bufLens.removeAll()
+        anchorPlayerSample = nil
+        playedN = max(playedN, frozen)
+        lastReportedPlayed = playedN
+        utteranceStartPlayed = playedN
+        lock.unlock()
         player.stop()
         if outEngine.isRunning {
             player.play()
@@ -420,6 +459,40 @@ public final class AudioIO: Sink {
         player.scheduleBuffer(b)
     }
 
+    private func currentPlayerSample() -> AVAudioFramePosition? {
+        guard let nodeTime = player.lastRenderTime,
+              let pt = player.playerTime(forNodeTime: nodeTime),
+              pt.sampleTime >= 0 else { return nil }
+        return pt.sampleTime
+    }
+
+    private func outputLatencySamples() -> Int {
+        return cachedLatencySamples
+    }
+
     public var busy: Bool { lock.lock(); defer { lock.unlock() }; return queued > 0 }
-    public var played: Int { lock.lock(); defer { lock.unlock() }; return playedN }
+    public var played: Int {
+        let nowSample = currentPlayerSample()
+        let lat = outputLatencySamples()
+        lock.lock(); defer { lock.unlock() }
+        guard queued > 0 else {
+            lastReportedPlayed = max(lastReportedPlayed, playedN)
+            return playedN
+        }
+        var inBuf = 0
+        if let headLen = bufLens.first, let nowS = nowSample {
+            if anchorPlayerSample == nil {
+                anchorPlayerSample = nowS
+            }
+            if let anc = anchorPlayerSample {
+                inBuf = max(0, min(headLen, Int(nowS - anc)))
+            }
+        }
+        let rendered = playedN + inBuf
+        let speaker = max(utteranceStartPlayed, rendered - lat)
+        if speaker > lastReportedPlayed {
+            lastReportedPlayed = speaker
+        }
+        return lastReportedPlayed
+    }
 }

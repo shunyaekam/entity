@@ -113,6 +113,36 @@ def test_procedural_per_beat_escaped_js_and_streaming() -> None:
     assert sents == [] and cur == 0
 
 
+def test_artifact_mode_scene_strip_and_pin_preserve() -> None:
+    import json
+    import tempfile
+
+    payload = json.dumps({
+        "title": "ZAHA BLADE 3D",
+        "mode": "artifact",
+        "path": "/Users/shunyaekam/Documents/zipper-cad/zipper_viewer_3d.html",
+    })
+    raw = f"<scene>{payload}</scene>Pulling up the interactive three D Zaha Blade zipper viewer now."
+    _, scene = mod.extract_and_strip_scene(raw)
+    assert scene is not None
+    assert scene["mode"] == "artifact"
+    assert scene["path"].endswith("zipper_viewer_3d.html")
+    cleaned = mod.clean_for_speech(raw)
+    assert cleaned == "Pulling up the interactive three D Zaha Blade zipper viewer now."
+    assert "<scene" not in cleaned and "zipper_viewer_3d" not in cleaned
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "canvas_scene.json"
+        assert mod.write_canvas_scene_atomic(scene, path=p)
+        assert p.exists()
+        # Follow-up spoken turn without <scene> must keep artifact mounted
+        mod.clear_canvas_scene(path=p)
+        assert p.exists()
+        # Explicit clear unmounts it
+        assert mod.write_canvas_scene_atomic({"mode": "clear"}, path=p)
+        assert not p.exists()
+
+
 if __name__ == "__main__":
     test_valid_scene_stripped_before_tts()
     test_streaming_unclosed_scene_never_leaks()
@@ -121,4 +151,5 @@ if __name__ == "__main__":
     test_fenced_json_inside_scene()
     test_procedural_escaped_js_draw_scene_level()
     test_procedural_per_beat_escaped_js_and_streaming()
-    print("ALL <scene> STRIPPING UNIT TESTS PASSED (7/7).")
+    test_artifact_mode_scene_strip_and_pin_preserve()
+    print("ALL <scene> STRIPPING UNIT TESTS PASSED (8/8).")

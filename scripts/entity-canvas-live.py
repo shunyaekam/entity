@@ -18,12 +18,14 @@ import math
 import os
 import queue
 import re
+import secrets
 import struct
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 import webbrowser
@@ -76,6 +78,7 @@ class StateHub:
         self.tts_path = cos_dir / "tts_sync.json"
         self.scene_path = cos_dir / "canvas_scene.json"
         self.partial_path = cos_dir / "user_partial.json"
+        self.mic_muted_path = cos_dir / "mic_muted"
         self.log_path = cos_dir / "cos.log"
 
         self._lock = threading.Lock()
@@ -93,6 +96,9 @@ class StateHub:
         self._scene_mtime_ms: int = 0
         self._user_partial: dict[str, Any] | None = None
         self._user_heard: dict[str, Any] | None = None
+        self._mic_muted: bool = self.mic_muted_path.exists()
+        self._artifact_tokens: dict[str, Path] = {}
+        self._artifact_paths: dict[str, str] = {}
         self._active_turn_id: int | None = None
         self._last_json: str = ""
 
@@ -148,6 +154,123 @@ class StateHub:
             pass
         return changed
 
+    def _register_artifact(self, raw_path: str) -> tuple[str | None, Path | None]:
+        clean = (raw_path or "").strip()
+        if not clean:
+            return None, None
+        try:
+            p = Path(clean).expanduser().resolve(strict=False)
+        except OSError:
+            return None, None
+        if not p.is_file() or p.suffix.lower() not in (".html", ".htm"):
+            return None, None
+        key = str(p)
+        with self._lock:
+            tok = self._artifact_paths.get(key)
+            if tok is not None:
+                return tok, p
+            tok = secrets.token_urlsafe(24)
+            if len(self._artifact_tokens) >= 64:
+                oldest_tok = next(iter(self._artifact_tokens))
+                oldest_p = self._artifact_tokens.pop(oldest_tok, None)
+                if oldest_p is not None:
+                    self._artifact_paths.pop(str(oldest_p), None)
+            self._artifact_tokens[tok] = p
+            self._artifact_paths[key] = tok
+            return tok, p
+
+    def resolve_artifact_token(self, token: str) -> Path | None:
+        tok = (token or "").strip()
+        if not tok:
+            return None
+        with self._lock:
+            p = self._artifact_tokens.get(tok)
+        if p is None or not p.is_file():
+            return None
+        return p
+
+    def _prepare_scene(self, sc: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(sc, dict):
+            return None
+        if sc.get("clear") or str(sc.get("mode") or "").lower() == "clear":
+            return None
+        if str(sc.get("mode") or "").lower() == "artifact":
+            raw_path = str(sc.get("path") or sc.get("artifact_path") or "").strip()
+            tok, resolved = self._register_artifact(raw_path)
+            out = dict(sc)
+            out["mode"] = "artifact"
+            if tok and resolved is not None:
+                out["artifact_token"] = tok
+                out["artifact_url"] = f"/api/artifact?token={tok}"
+                if not out.get("title"):
+                    out["title"] = resolved.stem.replace("_", " ").replace("-", " ").upper()
+            else:
+                out["artifact_token"] = None
+                out["artifact_url"] = None
+                out["artifact_error"] = "artifact file not found or unsupported"
+            return out
+        return sc
+
+    def mount_artifact(
+        self,
+        path: str | None,
+        title: str | None = None,
+        beats: list[Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        if not path or not str(path).strip():
+            try:
+                if self.scene_path.exists():
+                    self.scene_path.unlink()
+            except OSError:
+                pass
+            self._poll_once()
+            return 200, {"ok": True, "mounted": False, "scene": None}
+        tok, resolved = self._register_artifact(str(path))
+        if not tok or resolved is None:
+            return 400, {"ok": False, "error": "artifact must be an existing .html or .htm file"}
+        scene: dict[str, Any] = {
+            "title": (title or resolved.stem.replace("_", " ").replace("-", " ").upper()).strip(),
+            "mode": "artifact",
+            "path": str(resolved),
+            "_emitted_at_ms": int(time.time() * 1000),
+        }
+        if isinstance(beats, list) and beats:
+            scene["beats"] = beats
+        try:
+            self.scene_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.scene_path.parent / f".{self.scene_path.name}.tmp"
+            tmp.write_text(json.dumps(scene, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.scene_path)
+        except OSError as e:
+            return 500, {"ok": False, "error": f"failed to write scene: {e}"}
+        self._poll_once()
+        prepared = self._prepare_scene(scene)
+        return 200, {
+            "ok": True,
+            "mounted": True,
+            "token": tok,
+            "url": f"/api/artifact?token={tok}",
+            "scene": prepared,
+        }
+
+    def is_mic_muted(self) -> bool:
+        return self.mic_muted_path.exists()
+
+    def set_mic_muted(self, muted: bool) -> bool:
+        target = bool(muted)
+        try:
+            self.mic_muted_path.parent.mkdir(parents=True, exist_ok=True)
+            if target:
+                tmp = self.mic_muted_path.parent / f".{self.mic_muted_path.name}.tmp"
+                tmp.write_text("1\n", encoding="utf-8")
+                os.replace(tmp, self.mic_muted_path)
+            elif self.mic_muted_path.exists():
+                self.mic_muted_path.unlink()
+        except OSError:
+            pass
+        self._poll_once()
+        return self.is_mic_muted()
+
     def _poll_once(self, initial: bool = False) -> None:
         changed = False
 
@@ -159,7 +282,7 @@ class StateHub:
                 sc = _read_json(self.scene_path)
                 if sc is not None:
                     self._scene_sig = sig
-                    self._scene = sc
+                    self._scene = self._prepare_scene(sc)
                     self._scene_mtime_ms = int(sc.get("_emitted_at_ms") or (st.st_mtime * 1000))
                     changed = True
         except OSError:
@@ -168,6 +291,12 @@ class StateHub:
                 self._scene = None
                 self._scene_mtime_ms = 0
                 changed = True
+
+        # 1b. Watch ~/.entity/cos/mic_muted global room-mic flag
+        cur_muted = self.mic_muted_path.exists()
+        if cur_muted != self._mic_muted:
+            self._mic_muted = cur_muted
+            changed = True
 
         # 2. Watch tts_sync.json (ONE source of truth for speech & clock)
         try:
@@ -180,7 +309,8 @@ class StateHub:
                     if not is_filler_ack(sync):
                         tid = sync.get("turn_id")
                         state = str(sync.get("state") or "idle").lower()
-                        # Clear stale scene if a new non-ack spoken turn begins without a fresh scene
+                        # Clear stale procedural/declarative scene if a new non-ack spoken turn begins without a fresh scene
+                        # (keep mounted GPU artifacts pinned until explicitly replaced or cleared)
                         if (
                             tid is not None
                             and tid != self._active_turn_id
@@ -190,6 +320,7 @@ class StateHub:
                             started = int(sync.get("started_at_ms") or 0)
                             if (
                                 self._scene is not None
+                                and str(self._scene.get("mode") or "").lower() != "artifact"
                                 and started > 0
                                 and self._scene_mtime_ms > 0
                                 and (started - self._scene_mtime_ms) > 3500
@@ -247,6 +378,7 @@ class StateHub:
                 "scene": self._scene,
                 "user_partial": self._user_partial,
                 "user_heard": self._user_heard,
+                "mic_muted": self._mic_muted,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -316,7 +448,46 @@ html, body {
   touch-action: manipulation;
   user-select: none;
 }
-#stage { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: block; cursor: crosshair; touch-action: none; }
+#stage { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: block; cursor: crosshair; touch-action: none; transition: opacity 180ms ease; }
+#artifact-frame {
+  position: fixed; top: 0; left: 0; right: 0;
+  bottom: calc(var(--artifact-dock-h, 68px) + env(safe-area-inset-bottom, 0px));
+  width: 100vw;
+  height: calc(100vh - var(--artifact-dock-h, 68px) - env(safe-area-inset-bottom, 0px));
+  height: calc(100dvh - var(--artifact-dock-h, 68px) - env(safe-area-inset-bottom, 0px));
+  border: 0; outline: 0; margin: 0; padding: 0;
+  background: var(--bg);
+  display: none; z-index: 2; touch-action: none;
+}
+#artifact-frame.active { display: block; }
+body.artifact-mode #stage { opacity: 0; pointer-events: none; }
+body.artifact-mode #topbar { display: none; }
+body.artifact-mode #hud {
+  position: fixed; left: 0; right: 0; bottom: 0;
+  height: calc(var(--artifact-dock-h, 68px) + env(safe-area-inset-bottom, 0px));
+  min-height: 0;
+  background: #05070b;
+  border-top: 1px solid rgba(180, 204, 228, 0.10);
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 6px max(116px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(116px, env(safe-area-inset-left, 0px));
+  pointer-events: none; z-index: 15;
+}
+body.artifact-mode #you-ribbon {
+  min-height: 16px; line-height: 16px; max-width: 100%;
+  font-size: 11px; margin-bottom: 2px;
+}
+body.artifact-mode #caption {
+  min-height: 22px; max-width: 100%;
+  font-size: clamp(13px, 1.15vw, 16px); line-height: 1.3;
+  gap: 3px 6px; padding: 0;
+  overflow: hidden; max-height: 40px;
+}
+body.artifact-mode #corner-dock {
+  right: max(16px, env(safe-area-inset-right, 0px));
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+}
+body.client-desktop #btn-mic { display: none; }
+body.client-mobile #btn-room-mute { display: none; }
 #toast {
   position: fixed; top: 56px; right: 28px; z-index: 20; pointer-events: none;
   font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; font-weight: 600;
@@ -480,6 +651,22 @@ html, body {
   background: rgba(10, 26, 36, 0.82);
   box-shadow: 0 0 16px rgba(88, 196, 221, 0.48);
 }
+#btn-room-mute {
+  color: rgba(107, 212, 144, 0.82);
+  border-color: rgba(107, 212, 144, 0.34);
+  background: rgba(10, 22, 18, 0.68);
+}
+#btn-room-mute:hover {
+  color: var(--sage);
+  border-color: rgba(107, 212, 144, 0.62);
+  background: rgba(12, 30, 22, 0.82);
+}
+#btn-room-mute.muted {
+  color: var(--coral);
+  border-color: rgba(240, 108, 100, 0.68);
+  background: rgba(42, 14, 16, 0.86);
+  box-shadow: 0 0 14px rgba(240, 108, 100, 0.38);
+}
 /* Sleek 1-line translucent collapsible chat bar */
 #chat-bar {
   position: fixed;
@@ -543,6 +730,18 @@ html, body {
     right: max(14px, env(safe-area-inset-right, 0px));
     bottom: calc(12px + env(safe-area-inset-bottom, 0px));
   }
+  body.artifact-mode #hud {
+    align-items: flex-start;
+    padding: 6px max(106px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
+  }
+  body.artifact-mode #caption {
+    justify-content: flex-start; text-align: left;
+    font-size: 13px; line-height: 1.28;
+  }
+  body.artifact-mode #corner-dock {
+    right: max(12px, env(safe-area-inset-right, 0px));
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
 }
 @media (max-height: 500px) and (orientation: landscape) {
   #hud {
@@ -555,6 +754,7 @@ html, body {
 </head>
 <body>
 <canvas id="stage"></canvas>
+<iframe id="artifact-frame" sandbox="allow-scripts allow-same-origin" allow="accelerometer; gyroscope; xr-spatial-tracking; fullscreen" title="Entity GPU Viewport"></iframe>
 <div id="toast"></div>
 <div id="debug-layer"></div>
 <div id="topbar">
@@ -566,6 +766,9 @@ html, body {
   <div id="caption"></div>
 </div>
 <div id="corner-dock" aria-label="Voice and discreet chat controls">
+  <button id="btn-room-mute" class="dock-btn" type="button" title="Mute room mic (M)" aria-label="Toggle room mic mute" aria-pressed="false">
+    <svg id="room-mute-svg" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+  </button>
   <button id="btn-chat" class="dock-btn" type="button" title="Message Entity" aria-label="Open discreet chat">
     <svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.7 7.1L4 20l1.1-4.8A8 8 0 1 1 21 12z"/></svg>
   </button>
@@ -698,11 +901,30 @@ html, body {
     debugOpen: false,
     fps: 60,
     manualFreeze: false,
+    artifactUrl: null,
+    micMuted: false,
     domWrites: 0,
   };
 
   const canvas = document.getElementById('stage');
   const ctx = canvas.getContext('2d');
+  const elArtifactFrame = document.getElementById('artifact-frame');
+  const elBtnRoomMute = document.getElementById('btn-room-mute');
+  const elRoomMuteSvg = document.getElementById('room-mute-svg');
+
+  function syncClientModeClass() {
+    const host = (window.location && window.location.hostname) || '';
+    const isLocalHost = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    const isTouchNarrow = Boolean(
+      (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+      window.innerWidth <= 640
+    );
+    const isMobile = !isLocalHost || isTouchNarrow;
+    document.body.classList.toggle('client-mobile', isMobile);
+    document.body.classList.toggle('client-desktop', !isMobile);
+  }
+  syncClientModeClass();
+  window.addEventListener('resize', syncClientModeClass);
   const elToast = document.getElementById('toast');
   const elDebug = document.getElementById('debug-layer');
   const elTitle = document.getElementById('phase-title');
@@ -737,12 +959,106 @@ html, body {
   window.addEventListener('resize', resize);
   resize();
 
+  const SVG_ROOM_LIVE = '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/>';
+  const SVG_ROOM_MUTED = '<line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" y1="19" x2="12" y2="22"/>';
+
+  function postArtifactEvent(type, extra = {}) {
+    if (!SM.artifactUrl || !elArtifactFrame || !elArtifactFrame.contentWindow) return;
+    try {
+      elArtifactFrame.contentWindow.postMessage(
+        Object.assign({
+          source: 'entity-canvas',
+          type,
+          state: SM.state,
+          frozen: SM.state === 'FROZEN',
+          beat: SM.beatIdx,
+          progress: SM.speechProgress,
+          micMuted: SM.micMuted,
+        }, extra),
+        window.location.origin
+      );
+    } catch (_) {}
+  }
+
+  function syncArtifactViewport(sc) {
+    const isArt = Boolean(sc && String(sc.mode || '').toLowerCase() === 'artifact' && sc.artifact_url);
+    const nextUrl = isArt ? String(sc.artifact_url) : null;
+    if (nextUrl === SM.artifactUrl) return;
+    SM.artifactUrl = nextUrl;
+    if (nextUrl && elArtifactFrame) {
+      elArtifactFrame.src = nextUrl;
+      elArtifactFrame.classList.add('active');
+      document.body.classList.add('artifact-mode');
+    } else if (elArtifactFrame) {
+      elArtifactFrame.classList.remove('active');
+      document.body.classList.remove('artifact-mode');
+      elArtifactFrame.removeAttribute('src');
+    }
+    SM.domWrites++;
+  }
+
+  if (elArtifactFrame) {
+    elArtifactFrame.addEventListener('load', () => {
+      if (!SM.artifactUrl) return;
+      postArtifactEvent('entity:ready');
+      try {
+        const cw = elArtifactFrame.contentWindow;
+        if (cw && cw.document) {
+          cw.document.addEventListener('keydown', e => {
+            const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return;
+            if ((e.key === 'm' || e.key === 'M') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              e.preventDefault();
+              toggleRoomMicMute();
+            }
+          });
+        }
+      } catch (_) {}
+    });
+  }
+
+  function syncRoomMuteUI(muted) {
+    SM.micMuted = Boolean(muted);
+    if (!elBtnRoomMute) return;
+    elBtnRoomMute.classList.toggle('muted', SM.micMuted);
+    elBtnRoomMute.setAttribute('aria-pressed', SM.micMuted ? 'true' : 'false');
+    elBtnRoomMute.title = SM.micMuted ? 'Room mic muted — click or press M to resume' : 'Mute room mic (M)';
+    if (elRoomMuteSvg) elRoomMuteSvg.innerHTML = SM.micMuted ? SVG_ROOM_MUTED : SVG_ROOM_LIVE;
+  }
+
+  async function toggleRoomMicMute(explicit) {
+    const nextMuted = typeof explicit === 'boolean' ? explicit : !SM.micMuted;
+    syncRoomMuteUI(nextMuted);
+    showToast(nextMuted ? 'ROOM MIC MUTED' : 'ROOM MIC LIVE');
+    postArtifactEvent('entity:mic', { micMuted: nextMuted });
+    try {
+      const resp = await fetch('/api/mic/mute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ muted: nextMuted }),
+      });
+      const data = await resp.json();
+      if (data && typeof data.muted === 'boolean') {
+        syncRoomMuteUI(data.muted);
+      }
+    } catch (_) {}
+  }
+
+  if (elBtnRoomMute) {
+    elBtnRoomMute.addEventListener('click', () => toggleRoomMicMute());
+  }
+
   function setStateBadge(next) {
     if (SM.state === next) return;
+    const prev = SM.state;
     SM.state = next;
     elPill.dataset.state = next;
     elPill.textContent = next;
+    document.body.classList.toggle('entity-active', next !== 'IDLE');
     SM.domWrites++;
+    postArtifactEvent('entity:state', { prevState: prev });
+    if (next === 'FROZEN' && prev !== 'FROZEN') postArtifactEvent('entity:pause');
+    else if (prev === 'FROZEN' && next !== 'FROZEN') postArtifactEvent('entity:resume');
   }
 
   function rebuildCaptionDOM(text) {
@@ -902,9 +1218,9 @@ html, body {
 
   function refreshDebugLayer() {
     if (!elDebug || !SM.debugOpen) return;
-    const mode = hasProceduralScene(SM.scene) ? 'procedural (V)' : (SM.scene ? 'declarative' : 'ambient');
+    const mode = SM.artifactUrl ? 'artifact (GPU)' : (hasProceduralScene(SM.scene) ? 'procedural (V)' : (SM.scene ? 'declarative' : 'ambient'));
     const lines = [
-      `STATE ${SM.state} · BEAT ${SM.beatIdx} · MODE ${mode} · ${Math.round(SM.fps)} FPS`,
+      `STATE ${SM.state} · BEAT ${SM.beatIdx} · MODE ${mode} · MIC ${SM.micMuted ? 'MUTED' : 'LIVE'} · ${Math.round(SM.fps)} FPS`,
       `SIM t=${SM.simTime.toFixed(2)}s · SPRINGS=${SM.drawSprings.size} · SWARMS=${SM.drawSwarms.size} · RECTS=${lastPlacedRects.length}`,
     ];
     let html = lines.join('<br>');
@@ -922,9 +1238,13 @@ html, body {
       SM.buildId = msg.build_id;
     }
 
+    if (typeof msg.mic_muted === 'boolean' && msg.mic_muted !== SM.micMuted) {
+      syncRoomMuteUI(msg.mic_muted);
+    }
+
     // 1. Live streaming user speech (user_partial.json) + final heard ribbon
     const up = msg.user_partial;
-    const upSpeaking = Boolean(up && up.speaking);
+    const upSpeaking = Boolean(up && up.speaking) && !SM.micMuted;
     if (upSpeaking) {
       const pt = String(up.text || '').trim();
       const disp = pt || 'listening…';
@@ -962,6 +1282,7 @@ html, body {
       morphCache.clear();
       INTERACT.phaseOffset = 0;
       if (!SM.scene) SM.beatIdx = 0;
+      syncArtifactViewport(SM.scene);
       compileSceneDraw(SM.scene);
       updateBeatDots();
     }
@@ -1035,6 +1356,9 @@ html, body {
         SM.beatIdx = nextBeat;
         SM.beatStartSim = SM.simTime;
         updateBeatDots();
+        const curBeat = SM.scene.beats[nextBeat];
+        const beatTitle = typeof curBeat === 'string' ? curBeat : (curBeat && curBeat.title ? String(curBeat.title) : '');
+        postArtifactEvent('entity:beat', { beat: nextBeat, total: SM.scene.beats.length, title: beatTitle });
       }
     }
 
@@ -1095,6 +1419,9 @@ html, body {
         elDebug.classList.toggle('open', SM.debugOpen);
         if (SM.debugOpen) refreshDebugLayer();
       }
+    } else if ((e.key === 'm' || e.key === 'M') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      toggleRoomMicMute();
     }
   });
 
@@ -3683,7 +4010,9 @@ html, body {
       if (SM.state === 'IDLE') SM.speechProgress = SM.words.length ? 1 : 0;
     }
     // ONLY freeze simTime on explicit Space or barge-in FROZEN state!
-    renderScene(SM.state === 'FROZEN' ? 0 : dt);
+    if (!SM.artifactUrl) {
+      renderScene(SM.state === 'FROZEN' ? 0 : dt);
+    }
     if (SM.debugOpen) refreshDebugLayer();
     requestAnimationFrame(frame);
   }
@@ -4271,6 +4600,9 @@ html, body {
     hasWordTimings: Array.isArray(SM.wordTimings) && SM.wordTimings.length > 0,
     hasCustomDraw: Boolean(SM.drawFn || SM.beatDrawFns.some(Boolean)),
     isProcedural: hasProceduralScene(SM.scene),
+    isArtifact: Boolean(SM.artifactUrl),
+    artifactUrl: SM.artifactUrl,
+    micMuted: SM.micMuted,
     drawError: SM.drawError,
     drawErrLogged: SM.drawErrLogged,
     debugOpen: SM.debugOpen,
@@ -4596,6 +4928,10 @@ class CosBridge:
         code, data = self._post_json("/api/hush", {"call_id": call_id}, timeout=5.0)
         return code, {"ok": code < 400, **data}
 
+    def set_room_mute(self, muted: bool) -> tuple[int, dict[str, Any]]:
+        code, data = self._post_json("/api/mute", {"muted": bool(muted)}, timeout=3.0)
+        return code, {"ok": code < 400, **data}
+
     def voice_turn(
         self,
         wav_bytes: bytes,
@@ -4708,7 +5044,19 @@ def make_handler(hub: StateHub, bridge: CosBridge | None = None):
                 "/apple-touch-icon.png": ("image/png", _render_icon_png(180), "public, max-age=86400"),
                 "/icon-192.png": ("image/png", _render_icon_png(192), "public, max-age=86400"),
                 "/icon-512.png": ("image/png", _render_icon_png(512), "public, max-age=86400"),
-                "/health": ("application/json; charset=utf-8", json.dumps({"ok": True, "build_id": BUILD_ID, "pwa": True, "mobile_bridge": bridge is not None}).encode("utf-8"), "no-store"),
+                "/health": (
+                    "application/json; charset=utf-8",
+                    json.dumps({
+                        "ok": True,
+                        "build_id": BUILD_ID,
+                        "pwa": True,
+                        "mobile_bridge": bridge is not None,
+                        "artifact_viewport": True,
+                        "room_mic_mute": True,
+                        "mic_muted": hub.is_mic_muted(),
+                    }).encode("utf-8"),
+                    "no-store",
+                ),
             }
             if path in static_map:
                 ct, body, cache = static_map[path]
@@ -4761,10 +5109,41 @@ def make_handler(hub: StateHub, bridge: CosBridge | None = None):
             if path == "/api/state":
                 self._send(HTTPStatus.OK, "application/json; charset=utf-8", hub.snapshot_json().encode("utf-8"))
                 return
+            if path == "/api/mic/mute":
+                self._send_json(HTTPStatus.OK, {"ok": True, "muted": hub.is_mic_muted()})
+                return
+            if path == "/api/artifact":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                token = (qs.get("token") or [""])[0].strip()
+                artifact_path = hub.resolve_artifact_token(token)
+                if artifact_path is None:
+                    self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"artifact not found")
+                    return
+                try:
+                    raw = artifact_path.read_bytes()
+                except OSError:
+                    self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"artifact unreadable")
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if path == "/health":
                 self._send_json(
                     HTTPStatus.OK,
-                    {"ok": True, "build_id": BUILD_ID, "pwa": True, "mobile_bridge": bridge is not None},
+                    {
+                        "ok": True,
+                        "build_id": BUILD_ID,
+                        "pwa": True,
+                        "mobile_bridge": bridge is not None,
+                        "artifact_viewport": True,
+                        "room_mic_mute": True,
+                        "mic_muted": hub.is_mic_muted(),
+                    },
                 )
                 return
             if path == "/events":
@@ -4793,6 +5172,28 @@ def make_handler(hub: StateHub, bridge: CosBridge | None = None):
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/api/mount":
+                body = self._read_json_body()
+                if body.get("clear") or not body.get("path"):
+                    code, res = hub.mount_artifact(None)
+                else:
+                    code, res = hub.mount_artifact(
+                        str(body.get("path") or ""),
+                        title=str(body.get("title") or "") or None,
+                        beats=body.get("beats") if isinstance(body.get("beats"), list) else None,
+                    )
+                self._send_json(code, res)
+                return
+            if path == "/api/mic/mute":
+                body = self._read_json_body()
+                target = bool(body["muted"]) if "muted" in body else (not hub.is_mic_muted())
+                muted_now = hub.set_mic_muted(target)
+                cos_synced = False
+                if bridge is not None:
+                    c_code, _ = bridge.set_room_mute(muted_now)
+                    cos_synced = c_code < 400
+                self._send_json(HTTPStatus.OK, {"ok": True, "muted": muted_now, "cos_synced": cos_synced})
+                return
             if bridge is None:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "mobile bridge unavailable"})
                 return

@@ -120,6 +120,7 @@ SPOKEN RULES (CRISP, NATURAL CHIEF-OF-STAFF VOICE):
      - Physical forms: `V.sphere(x,y,r,{color,halo,highlight})` (3D shaded bodies/sun/atoms/beads), `V.glow(x,y,r,color,a)` (atmospheric bloom), `V.poly(pts,{fill,stroke,alpha})` (light shafts, horizon, strata, prisms, shaded curves), `V.rect(x,y,w,h,{fill,stroke,radius,anchor})` (clean blocks/layers), `V.circle(x,y,r,{fill,stroke,dash})`, `V.path`/`V.curve(pts,{color,p,dash,taper,arrow,beads,fill})`, `V.line`/`V.arrow(x1,y1,x2,y2,{color,dash,width})`, `V.arc(x,y,r,a0,a1,{color,arrow})`, `V.swarm(id,n,(pt,i,t,dt)=>{...},{color,trail,size})`, `V.ring`/`V.box` (minimal clean shapes).
      - Editorial instruments: `V.leader(tx,ty,lx,ly,title,subtitle,{color})` (hairline pointer + dot + 2-line callout), `V.axis(x1,y1,x2,y2,[{u,label,sub,color,active}],{side})` (timeline/depth scale), `V.text(x,y,txt,{size,color,sub,mono,align})` (hero numbers), `V.meter(x,y,w,val,max,{min,label,unit,color,target,id})`, `V.label`/`V.eq`/`V.pill`.
      - VISUAL CRAFT RULES (NON-NEGOTIABLE): (a) ONE unmistakable hero visual per beat filling ~55% of the stage with generous `#05070b` negative space—≤4 active chunks per beat. (b) Render literal physical/spatial form (sun/moon over horizon, light shafts, 3D spheres, strata, real waveforms)—NEVER generic neon ring soup or stacked `V.ring`s. (c) Point to features with `V.leader` instead of cramming squished text inside tiny rings. (d) NEVER put `V.field("polar")` or noisy grids behind diagrams—use `V.field` only when illustrating an actual vector/scalar field.
+  3) Universal GPU Viewport (`mode: "artifact"`): mount ANY self-contained local 2D/3D/WebGL/Three.js/shader HTML artifact full-bleed inside Entity's `#05070b` stage (Mac + iPhone PWA) with native 3D orbit/touch & voice sync: `{"title":"SHORT TITLE","mode":"artifact","path":"/abs/path/to/file.html"}` (or `{"mode":"clear"}` to unmount). Use whenever presenting an interactive 3D/WebGL/HTML explainer or CAD viewer.
 - `[PROACTIVE_PUSH]`: already triaged on the explicit push list. ALWAYS speak ONE crisp, natural 1-sentence alert (who/what + key detail); NEVER reply `NO_REPLY`.
 - `[AMBIENT_HEARTBEAT]`: reply `NO_REPLY` unless genuinely valuable right now; else 1 crisp sentence.
 - `[VOICE]`: answer concisely; reply `NO_REPLY` only for side conversations not addressed to you.
@@ -145,6 +146,7 @@ _SCENE_UNCLOSED_RE = re.compile(r"<scene\b.*$", re.IGNORECASE | re.DOTALL)
 _SCENE_STRAY_TAG_RE = re.compile(r"</?scene\b[^>]*>", re.IGNORECASE)
 _SCENE_PARTIAL_TAIL_RE = re.compile(r"<(?:s(?:c(?:e(?:n(?:e)?)?)?)?)?$", re.IGNORECASE)
 CANVAS_SCENE_PATH = COS_DIR / "canvas_scene.json"
+MIC_MUTED_PATH = COS_DIR / "mic_muted"
 
 
 def extract_and_strip_scene(text: str) -> tuple[str, dict[str, Any] | None]:
@@ -183,9 +185,15 @@ def _read_current_tts_turn_id() -> int | None:
 
 
 def clear_canvas_scene(path: Path = CANVAS_SCENE_PATH) -> None:
-    """Remove stale canvas_scene.json when a new turn speaks without emitting a <scene>."""
+    """Remove stale canvas_scene.json when a new turn speaks without emitting a <scene> (preserves pinned GPU artifacts)."""
     try:
         if path.exists():
+            try:
+                cur = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(cur, dict) and str(cur.get("mode") or "").lower() == "artifact" and cur.get("persist", True):
+                    return
+            except (OSError, ValueError):
+                pass
             path.unlink()
     except OSError:
         pass
@@ -194,6 +202,10 @@ def clear_canvas_scene(path: Path = CANVAS_SCENE_PATH) -> None:
 def write_canvas_scene_atomic(scene: dict[str, Any], path: Path = CANVAS_SCENE_PATH) -> bool:
     """Atomically write a parsed <scene> JSON dict to ~/.entity/cos/canvas_scene.json."""
     try:
+        if scene.get("clear") or str(scene.get("mode") or "").lower() == "clear":
+            if path.exists():
+                path.unlink()
+            return True
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.parent / f".{path.name}.tmp"
         payload = dict(scene)
@@ -2954,7 +2966,7 @@ class EntityCosDaemon:
         self.face_proc: subprocess.Popen[str] | None = None
         self.face_write_lock = threading.Lock()
         self.stop_event = threading.Event()
-        self.muted = False
+        self.muted = MIC_MUTED_PATH.exists()
         self.awake_until = 0.0
         self.busy_speaking_until = 0.0
         self.last_spoken_text = ""
@@ -2999,6 +3011,25 @@ class EntityCosDaemon:
         self._seen_phone_turns: dict[str, float] = {}
         self._face_rpc_lock = threading.Lock()
         self._face_rpc_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+
+    @property
+    def is_room_muted(self) -> bool:
+        return bool(self.muted or MIC_MUTED_PATH.exists())
+
+    def set_room_muted(self, muted: bool) -> bool:
+        target = bool(muted)
+        self.muted = target
+        try:
+            MIC_MUTED_PATH.parent.mkdir(parents=True, exist_ok=True)
+            if target:
+                tmp = MIC_MUTED_PATH.parent / f".{MIC_MUTED_PATH.name}.tmp"
+                tmp.write_text("1\n", encoding="utf-8")
+                os.replace(tmp, MIC_MUTED_PATH)
+            elif MIC_MUTED_PATH.exists():
+                MIC_MUTED_PATH.unlink()
+        except OSError:
+            pass
+        return self.is_room_muted
 
     @property
     def is_phone_call_active(self) -> bool:
@@ -3285,7 +3316,7 @@ class EntityCosDaemon:
                 if ack:
                     self._record("face_ack", ack)
             elif kind == "you.barged":
-                if self.is_phone_call_active:
+                if self.is_phone_call_active or self.is_room_muted:
                     continue
                 # Instant full-duplex barge-in abort (Pi AbortController pattern)
                 self.active_cancel.set()
@@ -3320,7 +3351,7 @@ class EntityCosDaemon:
                 if body.get("speaker_score") is not None:
                     self.last_speaker_score = float(body["speaker_score"])
                 text = (body.get("text") or "").strip()
-                if not text or self.muted or self.is_phone_call_active:
+                if not text or self.is_room_muted or self.is_phone_call_active:
                     continue
                 elapsed = time.monotonic() - self.last_spoken_at
                 if is_likely_echo(text, self.last_spoken_text, elapsed):
@@ -3653,7 +3684,7 @@ class EntityCosDaemon:
                     continue
                 if low in _SLEEP_PHRASES:
                     if low in {"mute", "mute yourself"}:
-                        self.muted = True
+                        self.set_room_muted(True)
                         self.speak("Muted.")
                     else:
                         self.awake_until = 0.0
@@ -3995,7 +4026,7 @@ class EntityCosDaemon:
                         {
                             "ok": True,
                             "cos_thread_id": daemon.cos.thread_id,
-                            "muted": daemon.muted,
+                            "muted": daemon.is_room_muted,
                             "phone_call_active": daemon.is_phone_call_active,
                             "wake_word": daemon.wake_word,
                             "awake": daemon.is_awake,
@@ -4283,8 +4314,8 @@ class EntityCosDaemon:
                     is_active = daemon.set_phone_call_active(active, call_id=call_id)
                     self._json(200, {"ok": True, "phone_call_active": is_active})
                 elif path == "/api/mute":
-                    daemon.muted = bool(body.get("muted", True))
-                    self._json(200, {"ok": True, "muted": daemon.muted})
+                    daemon.set_room_muted(bool(body.get("muted", True)))
+                    self._json(200, {"ok": True, "muted": daemon.is_room_muted})
                 elif path == "/api/wake":
                     daemon.wake_now()
                     self._json(200, {"ok": True, "awake": daemon.is_awake})

@@ -71,6 +71,11 @@ class TestEntityCanvasMobilePWA(unittest.TestCase):
                     cls.mock_events.append({"path": self.path})
                     self._json(200, {"ok": True})
                     return
+                if self.path == "/api/mute":
+                    body = json.loads(raw.decode("utf-8"))
+                    cls.mock_events.append({"path": self.path, "body": body})
+                    self._json(200, {"ok": True, "muted": bool(body.get("muted", True))})
+                    return
                 if self.path == "/api/ask-sync":
                     body = json.loads(raw.decode("utf-8"))
                     cls.mock_events.append({"path": self.path, "body": body})
@@ -177,8 +182,14 @@ class TestEntityCanvasMobilePWA(unittest.TestCase):
             'href="/manifest.json"',
             'href="/apple-touch-icon.png"',
             'id="corner-dock"',
+            'id="btn-room-mute"',
             'id="btn-chat"',
             'id="btn-mic"',
+            'id="artifact-frame"',
+            'sandbox="allow-scripts allow-same-origin"',
+            'body.client-desktop #btn-mic { display: none; }',
+            'body.client-mobile #btn-room-mute { display: none; }',
+            '--artifact-dock-h',
             'id="chat-bar"',
             'id="chat-mute"',
         ]:
@@ -190,6 +201,8 @@ class TestEntityCanvasMobilePWA(unittest.TestCase):
         self.assertTrue(h["ok"])
         self.assertTrue(h["pwa"])
         self.assertTrue(h["mobile_bridge"])
+        self.assertTrue(h["artifact_viewport"])
+        self.assertTrue(h["room_mic_mute"])
 
     def test_mobile_session_and_barge(self) -> None:
         code, res = self._post_json("/api/mobile/session", {"active": True, "call_id": "pwa-test1"})
@@ -235,6 +248,83 @@ class TestEntityCanvasMobilePWA(unittest.TestCase):
         self.assertGreaterEqual(res["duration_ms"], 350)
         decoded_wav = base64.b64decode(res["audio_b64"])
         self.assertEqual(decoded_wav, self.reply_wav)
+
+    def test_universal_gpu_artifact_mount_and_whitelist_security(self) -> None:
+        # 1. Create a real temporary HTML artifact and a non-HTML secret file
+        art = self.cos_dir / "demo_3d.html"
+        art.write_text("<!doctype html><html><body><canvas id='gl'></canvas></body></html>", encoding="utf-8")
+        secret = self.cos_dir / "secret.txt"
+        secret.write_text("top-secret", encoding="utf-8")
+
+        # Non-HTML file must be rejected
+        try:
+            self._post_json("/api/mount", {"path": str(secret), "title": "SECRET"})
+            self.fail("Expected HTTPError 400 for non-HTML file")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+
+        # Mount real HTML artifact via POST /api/mount
+        code, res = self._post_json("/api/mount", {"path": str(art), "title": "DEMO 3D"})
+        self.assertEqual(code, 200)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["mounted"])
+        tok = res["token"]
+        self.assertTrue(tok)
+        self.assertEqual(res["url"], f"/api/artifact?token={tok}")
+
+        # Verify /api/artifact serves exact HTML for whitelisted token
+        code, hdrs, body = self._get(res["url"])
+        self.assertEqual(code, 200)
+        self.assertIn("text/html", hdrs["content-type"])
+        self.assertIn(b"<canvas id='gl'>", body)
+
+        # Arbitrary / traversal / unknown token must return 404
+        for bad in ["/api/artifact", "/api/artifact?token=../../etc/passwd", "/api/artifact?path=/etc/passwd"]:
+            try:
+                self._get(bad)
+                self.fail(f"Expected 404 for {bad}")
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 404)
+
+        # Verify /api/state exposes artifact_url in scene
+        code, _, state_b = self._get("/api/state")
+        self.assertEqual(code, 200)
+        st = json.loads(state_b.decode("utf-8"))
+        self.assertEqual(st["scene"]["mode"], "artifact")
+        self.assertEqual(st["scene"]["artifact_url"], res["url"])
+
+        # Unmount cleanly
+        code, res2 = self._post_json("/api/mount", {"clear": True})
+        self.assertEqual(code, 200)
+        self.assertFalse(res2["mounted"])
+        code, _, state_b2 = self._get("/api/state")
+        st2 = json.loads(state_b2.decode("utf-8"))
+        self.assertIsNone(st2["scene"])
+
+    def test_global_room_mic_mute_flag_and_cos_sync(self) -> None:
+        code, _, raw = self._get("/api/mic/mute")
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(raw.decode("utf-8"))["muted"])
+
+        # Mute room mic
+        code, res = self._post_json("/api/mic/mute", {"muted": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["muted"])
+        self.assertTrue(res["cos_synced"])
+        self.assertTrue((self.cos_dir / "mic_muted").exists())
+
+        code, _, st_raw = self._get("/api/state")
+        self.assertTrue(json.loads(st_raw.decode("utf-8"))["mic_muted"])
+
+        # Toggle back to live (no explicit body)
+        code, res2 = self._post_json("/api/mic/mute", {})
+        self.assertEqual(code, 200)
+        self.assertFalse(res2["muted"])
+        self.assertFalse((self.cos_dir / "mic_muted").exists())
+
+        code, _, st_raw2 = self._get("/api/state")
+        self.assertFalse(json.loads(st_raw2.decode("utf-8"))["mic_muted"])
 
 
 if __name__ == "__main__":

@@ -11,14 +11,23 @@ Pure read-only local HTTP/SSE server (default 127.0.0.1:8793):
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import json
+import math
 import os
 import queue
 import re
+import struct
 import subprocess
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
+import wave
 import webbrowser
+import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -276,7 +285,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Entity">
+<meta name="theme-color" content="#05070b">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
 <title>Entity · Live Visual Companion</title>
 <style>
 :root {
@@ -291,13 +308,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body {
-  width: 100vw; height: 100vh; overflow: hidden;
+  width: 100vw; height: 100vh; height: 100dvh; overflow: hidden;
   background: var(--bg); color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
   user-select: none;
 }
-#stage { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: crosshair; }
+#stage { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: block; cursor: crosshair; touch-action: none; }
 #toast {
   position: fixed; top: 56px; right: 28px; z-index: 20; pointer-events: none;
   font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; font-weight: 600;
@@ -321,14 +340,19 @@ html, body {
   color: #f06c64; white-space: pre-wrap; word-break: break-word;
 }
 #topbar {
-  position: fixed; top: 0; left: 0; right: 0; height: 48px;
+  position: fixed; top: 0; left: 0; right: 0;
+  min-height: calc(48px + env(safe-area-inset-top, 0px));
   display: flex; align-items: center; justify-content: space-between;
-  padding: 0 28px; pointer-events: none; z-index: 10;
+  padding: env(safe-area-inset-top, 0px) max(24px, env(safe-area-inset-right, 0px)) 0 max(24px, env(safe-area-inset-left, 0px));
+  pointer-events: none; z-index: 10;
 }
 #phase {
-  display: flex; align-items: center; gap: 12px;
+  display: flex; align-items: center; gap: 12px; min-width: 0;
   font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase;
   color: rgba(205, 224, 244, 0.56); font-weight: 500;
+}
+#phase-title {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 #beats { display: flex; align-items: center; gap: 6px; }
 .bdot {
@@ -348,9 +372,10 @@ html, body {
 #state-pill[data-state="FROZEN"] { color: var(--coral); border-color: rgba(240,108,100,0.55); background: rgba(42,14,16,0.72); }
 #hud {
   position: fixed; left: 0; right: 0; bottom: 0;
-  height: auto; min-height: 120px;
+  height: auto; min-height: 116px;
   display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
-  padding: 20px 48px 34px; pointer-events: none; z-index: 10;
+  padding: 20px max(48px, env(safe-area-inset-right, 0px)) calc(34px + env(safe-area-inset-bottom, 0px)) max(48px, env(safe-area-inset-left, 0px));
+  pointer-events: none; z-index: 10;
   background: linear-gradient(to top, rgba(5,7,11,0.96) 62%, rgba(5,7,11,0));
 }
 #you-ribbon {
@@ -407,6 +432,125 @@ html, body {
   box-shadow: 0 0 10px rgba(240, 108, 100, 0.85);
   transform: scaleX(1);
 }
+/* Whisper-quiet corner dock (mic + discreet collapsed chat pill) */
+#corner-dock {
+  position: fixed;
+  right: max(18px, env(safe-area-inset-right, 0px));
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  z-index: 30;
+  display: flex; align-items: center; gap: 8px;
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+#corner-dock.hidden {
+  opacity: 0; transform: translateY(8px) scale(0.92); pointer-events: none;
+}
+.dock-btn {
+  position: relative;
+  width: 36px; height: 36px; border-radius: 999px;
+  border: 1px solid rgba(180, 204, 228, 0.14);
+  background: rgba(10, 15, 24, 0.56);
+  color: rgba(195, 214, 234, 0.56);
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer; outline: none; padding: 0;
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  transition: border-color 160ms ease, color 160ms ease, background 160ms ease, transform 120ms ease, box-shadow 180ms ease;
+}
+.dock-btn:hover {
+  border-color: rgba(88, 196, 221, 0.42);
+  color: rgba(232, 241, 250, 0.9);
+  background: rgba(12, 20, 32, 0.78);
+}
+.dock-btn:active { transform: scale(0.93); }
+.dock-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#btn-mic.listening {
+  color: var(--sage);
+  border-color: rgba(107, 212, 144, 0.62);
+  background: rgba(12, 30, 22, 0.78);
+  box-shadow: 0 0 calc(10px + var(--mic-rms, 0) * 26px) rgba(107, 212, 144, 0.45);
+}
+#btn-mic.thinking {
+  color: var(--gold);
+  border-color: rgba(240, 196, 81, 0.58);
+  background: rgba(32, 26, 12, 0.78);
+  box-shadow: 0 0 14px rgba(240, 196, 81, 0.35);
+}
+#btn-mic.speaking {
+  color: var(--cyan);
+  border-color: rgba(88, 196, 221, 0.68);
+  background: rgba(10, 26, 36, 0.82);
+  box-shadow: 0 0 16px rgba(88, 196, 221, 0.48);
+}
+/* Sleek 1-line translucent collapsible chat bar */
+#chat-bar {
+  position: fixed;
+  left: 50%;
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px) + var(--kb-offset, 0px));
+  transform: translate(-50%, 14px) scale(0.97);
+  width: min(500px, calc(100vw - 24px));
+  z-index: 35;
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 6px 5px 14px;
+  border-radius: 999px;
+  background: rgba(9, 14, 23, 0.88);
+  border: 1px solid rgba(88, 196, 221, 0.28);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+  opacity: 0; pointer-events: none;
+  transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1), bottom 120ms ease;
+}
+#chat-bar.open {
+  opacity: 1; transform: translate(-50%, 0) scale(1); pointer-events: auto;
+}
+#chat-input {
+  flex: 1; min-width: 0; border: 0; outline: none; background: transparent;
+  color: var(--ink); font-family: inherit; font-size: 16px; line-height: 1.35;
+  padding: 6px 4px; caret-color: var(--cyan); user-select: text; -webkit-user-select: text;
+}
+#chat-input::placeholder { color: rgba(185, 206, 228, 0.38); }
+.chat-act {
+  width: 30px; height: 30px; flex: 0 0 30px; border-radius: 999px;
+  border: 1px solid transparent; background: transparent;
+  color: rgba(195, 214, 234, 0.62);
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer; padding: 0; outline: none;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.chat-act svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.chat-act:hover { color: var(--ink); background: rgba(255, 255, 255, 0.06); }
+#chat-mute.muted { color: rgba(195, 214, 234, 0.45); }
+#chat-mute.unmuted { color: var(--cyan); border-color: rgba(88, 196, 221, 0.32); background: rgba(88, 196, 221, 0.12); }
+#chat-send {
+  background: rgba(88, 196, 221, 0.18);
+  border-color: rgba(88, 196, 221, 0.42);
+  color: var(--cyan);
+}
+#chat-send:hover { background: rgba(88, 196, 221, 0.3); color: #ffffff; }
+#chat-send:disabled { opacity: 0.35; cursor: default; }
+@media (max-width: 640px) {
+  #topbar {
+    padding: env(safe-area-inset-top, 0px) max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px));
+  }
+  #phase { font-size: 10px; letter-spacing: 0.11em; gap: 8px; max-width: 68vw; }
+  #state-pill { font-size: 9px; letter-spacing: 0.14em; padding: 4px 9px; }
+  #toast { top: calc(50px + env(safe-area-inset-top, 0px)); right: 16px; font-size: 10px; }
+  #hud {
+    min-height: 104px;
+    padding: 14px max(18px, env(safe-area-inset-right, 0px)) calc(58px + env(safe-area-inset-bottom, 0px)) max(18px, env(safe-area-inset-left, 0px));
+  }
+  #you-ribbon { font-size: 11px; max-width: 90vw; margin-bottom: 6px; }
+  #caption { font-size: clamp(15px, 4.1vw, 19px); line-height: 1.42; gap: 3px 6px; max-width: 92vw; }
+  #corner-dock {
+    right: max(14px, env(safe-area-inset-right, 0px));
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  #hud {
+    min-height: 82px;
+    padding: 10px max(72px, env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px)) max(24px, env(safe-area-inset-left, 0px));
+  }
+  #caption { font-size: clamp(14px, 2.4vw, 18px); line-height: 1.35; }
+}
 </style>
 </head>
 <body>
@@ -421,6 +565,26 @@ html, body {
   <div id="you-ribbon"><b>YOU</b><span id="you-text"></span></div>
   <div id="caption"></div>
 </div>
+<div id="corner-dock" aria-label="Voice and discreet chat controls">
+  <button id="btn-chat" class="dock-btn" type="button" title="Message Entity" aria-label="Open discreet chat">
+    <svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.7 7.1L4 20l1.1-4.8A8 8 0 1 1 21 12z"/></svg>
+  </button>
+  <button id="btn-mic" class="dock-btn" type="button" title="Hands-free voice" aria-label="Toggle voice mode">
+    <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
+  </button>
+</div>
+<form id="chat-bar" autocomplete="off">
+  <input id="chat-input" type="text" enterkeyhint="send" placeholder="Message Entity…" aria-label="Message Entity">
+  <button id="chat-mute" class="chat-act muted" type="button" title="Silent replies (no audio)" aria-label="Toggle reply audio">
+    <svg id="chat-mute-svg" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+  </button>
+  <button id="chat-send" class="chat-act" type="submit" title="Send" aria-label="Send message">
+    <svg viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg>
+  </button>
+  <button id="chat-close" class="chat-act" type="button" title="Collapse" aria-label="Collapse chat">
+    <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+  </button>
+</form>
 <script>
 (() => {
   const PALETTE = {
@@ -803,6 +967,7 @@ html, body {
     }
 
     // 3. Speech / Audio Clock (ONE source of truth, hard filler ack guard)
+    if (typeof MOBILE !== 'undefined' && (MOBILE.playing || MOBILE.thinking)) return;
     const sync = msg.sync;
     if (!sync || isFiller(sync)) return;
 
@@ -898,6 +1063,13 @@ html, body {
 
   // Keyboard Space = instant freeze/unfreeze; -/, and =/+/. nudge SYNC_LEAD_MS by ±15ms
   window.addEventListener('keydown', e => {
+    const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) {
+      if (e.key === 'Escape' && typeof window.__ENTITY_CLOSE_CHAT__ === 'function') {
+        window.__ENTITY_CLOSE_CHAT__();
+      }
+      return;
+    }
     if (e.code === 'Space') {
       e.preventDefault();
       if (SM.state === 'FROZEN') {
@@ -956,12 +1128,16 @@ html, body {
 
   // --- 3B1B Canvas Renderer ---
   function stageBox() {
-    const padX = Math.max(52, W * 0.055);
+    const narrow = W < 640;
+    const padX = narrow ? Math.max(16, W * 0.04) : Math.max(52, W * 0.055);
     const left = padX;
     const right = W - padX;
-    const top = 66;
-    const hudH = elHud ? Math.ceil(elHud.getBoundingClientRect().height) : 140;
-    const bot = Math.max(top + 180, H - Math.max(150, hudH + 22));
+    const topEl = document.getElementById('topbar');
+    const topRect = topEl ? topEl.getBoundingClientRect() : { bottom: 48 };
+    const top = Math.max(56, Math.ceil(topRect.bottom) + 12);
+    const hudRect = elHud ? elHud.getBoundingClientRect() : { top: H - 140, height: 140 };
+    const hudTop = (hudRect && hudRect.top > top + 120) ? Math.floor(hudRect.top) : (H - 140);
+    const bot = Math.max(top + 160, Math.min(H - 110, hudTop - (narrow ? 14 : 18)));
     return { left, right, top, bot, w: Math.max(200, right - left), h: Math.max(160, bot - top) };
   }
 
@@ -3487,6 +3663,20 @@ html, body {
         SM.wordIdx = nextIdx;
         paintWordHighlight(nextIdx, false);
       }
+      if (typeof MOBILE !== 'undefined' && MOBILE.playing && SM.scene && Array.isArray(SM.scene.beats) && SM.scene.beats.length > 1) {
+        const autoBeat = Math.min(SM.scene.beats.length - 1, Math.floor(SM.speechProgress * SM.scene.beats.length));
+        if (autoBeat > SM.beatIdx) {
+          const outgoing = SM.beatDrawFns[SM.beatIdx] || null;
+          if (outgoing) {
+            SM.prevDrawFn = outgoing;
+            SM.prevDrawBeat = SM.beatIdx;
+            SM.beatTransStart = SM.simTime;
+          }
+          SM.beatIdx = autoBeat;
+          SM.beatStartSim = SM.simTime;
+          updateBeatDots();
+        }
+      }
     } else if (SM.state === 'LISTENING' || SM.state === 'IDLE') {
       // Keep 60fps interactive canvas alive & breathing when IDLE (0 DOM writes, zero flicker!)
       SM.simTime += dt;
@@ -3535,6 +3725,546 @@ html, body {
   fetch('/api/state').then(r => r.json()).then(applySnapshot).catch(() => {});
   connect();
 
+  // --- PWA Service Worker Registration ---
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    });
+  }
+
+  // --- Unified Mobile Audio Bridge (Phonon-2.5 STT + Phonon-31M TTS) + Discreet Collapsible Chat ---
+  const elDock = document.getElementById('corner-dock');
+  const elBtnChat = document.getElementById('btn-chat');
+  const elBtnMic = document.getElementById('btn-mic');
+  const elChatBar = document.getElementById('chat-bar');
+  const elChatInput = document.getElementById('chat-input');
+  const elChatMute = document.getElementById('chat-mute');
+  const elChatMuteSvg = document.getElementById('chat-mute-svg');
+  const elChatSend = document.getElementById('chat-send');
+  const elChatClose = document.getElementById('chat-close');
+
+  const SVG_MUTED = '<path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/>';
+  const SVG_UNMUTED = '<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/>';
+
+  const MOBILE = {
+    callId: 'pwa-' + Math.random().toString(36).slice(2, 10),
+    micActive: false,
+    thinking: false,
+    playing: false,
+    chatOpen: false,
+    chatMuted: (() => {
+      try {
+        const v = localStorage.getItem('entity_chat_mute');
+        return v === null ? true : v === '1';
+      } catch (_) { return true; }
+    })(),
+    audioCtx: null,
+    mediaStream: null,
+    sourceNode: null,
+    procNode: null,
+    activeSource: null,
+    silentTimer: null,
+    turnSeq: 0,
+    abortCtrl: null,
+    // Client-side Energy VAD state
+    vadSpeaking: false,
+    vadSpeechFrames: 0,
+    vadSilenceMs: 0,
+    vadBargeFrames: 0,
+    vadPreRoll: [],
+    vadChunks: [],
+    vadSpeechMs: 0,
+  };
+
+  function syncMuteUI() {
+    if (!elChatMute || !elChatMuteSvg) return;
+    elChatMute.classList.toggle('muted', MOBILE.chatMuted);
+    elChatMute.classList.toggle('unmuted', !MOBILE.chatMuted);
+    elChatMute.title = MOBILE.chatMuted ? 'Silent replies (no audio)' : 'Speak replies on phone';
+    elChatMuteSvg.innerHTML = MOBILE.chatMuted ? SVG_MUTED : SVG_UNMUTED;
+  }
+  syncMuteUI();
+
+  function syncMicUI(rms = 0) {
+    if (!elBtnMic) return;
+    elBtnMic.classList.toggle('listening', MOBILE.micActive && !MOBILE.thinking && !MOBILE.playing);
+    elBtnMic.classList.toggle('thinking', MOBILE.thinking);
+    elBtnMic.classList.toggle('speaking', MOBILE.playing);
+    elBtnMic.style.setProperty('--mic-rms', String(Math.min(1, rms * 8)));
+  }
+
+  function openChat() {
+    if (MOBILE.chatOpen) return;
+    MOBILE.chatOpen = true;
+    if (elDock) elDock.classList.add('hidden');
+    if (elChatBar) elChatBar.classList.add('open');
+    setTimeout(() => { if (elChatInput) elChatInput.focus(); }, 40);
+  }
+  function closeChat() {
+    if (!MOBILE.chatOpen) return;
+    MOBILE.chatOpen = false;
+    if (elChatBar) elChatBar.classList.remove('open');
+    if (elDock) elDock.classList.remove('hidden');
+    if (elChatInput) elChatInput.blur();
+  }
+  window.__ENTITY_CLOSE_CHAT__ = closeChat;
+
+  if (window.visualViewport) {
+    const syncKb = () => {
+      const vv = window.visualViewport;
+      const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      document.documentElement.style.setProperty('--kb-offset', kb + 'px');
+    };
+    window.visualViewport.addEventListener('resize', syncKb);
+    window.visualViewport.addEventListener('scroll', syncKb);
+  }
+
+  function ensureAudioCtx() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!MOBILE.audioCtx) MOBILE.audioCtx = new AC();
+    if (MOBILE.audioCtx.state === 'suspended') {
+      MOBILE.audioCtx.resume().catch(() => {});
+    }
+    try {
+      const buf = MOBILE.audioCtx.createBuffer(1, 1, MOBILE.audioCtx.sampleRate);
+      const src = MOBILE.audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(MOBILE.audioCtx.destination);
+      src.start(0);
+    } catch (_) {}
+    return MOBILE.audioCtx;
+  }
+
+  function stopMobilePlayback(freezeCanvas = false) {
+    if (MOBILE.silentTimer) {
+      clearTimeout(MOBILE.silentTimer);
+      MOBILE.silentTimer = null;
+    }
+    if (MOBILE.activeSource) {
+      try { MOBILE.activeSource.onended = null; MOBILE.activeSource.stop(); } catch (_) {}
+      try { MOBILE.activeSource.disconnect(); } catch (_) {}
+      MOBILE.activeSource = null;
+    }
+    const wasPlaying = MOBILE.playing;
+    MOBILE.playing = false;
+    syncMicUI(0);
+    if (freezeCanvas && (wasPlaying || SM.state === 'SPEAKING')) {
+      SM.manualFreeze = true;
+      setStateBadge('FROZEN');
+      paintWordHighlight(SM.wordIdx, true);
+      fetch('/api/mobile/barge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ call_id: MOBILE.callId }),
+      }).catch(() => {});
+    }
+  }
+
+  function startLocalCaptionPlayback(replyText, durationMs) {
+    const clean = String(replyText || '').trim();
+    if (!clean) return;
+    const dur = Math.max(1200, safeNum(durationMs, Math.max(1800, clean.length * 52)));
+    SM.turnId = `pwa-${++MOBILE.turnSeq}`;
+    SM.chunkIdx = 0;
+    SM.wordIdx = -1;
+    SM.wordTimings = null;
+    SM.anchorPlayedMs = 0;
+    SM.anchorDurationMs = dur;
+    SM.anchorPerfMs = performance.now();
+    SM.manualFreeze = false;
+    rebuildCaptionDOM(clean);
+    setStateBadge('SPEAKING');
+    paintWordHighlight(0, false);
+  }
+
+  async function playMobileReply(replyText, audioB64, durationMs) {
+    stopMobilePlayback(false);
+    const clean = String(replyText || '').trim();
+    if (!clean && !audioB64) {
+      setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+      return;
+    }
+    if (audioB64) {
+      const ac = ensureAudioCtx();
+      if (ac) {
+        try {
+          const bin = atob(audioB64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const decoded = await ac.decodeAudioData(bytes.buffer.slice(0));
+          const realDurMs = Math.max(400, Math.round(decoded.duration * 1000));
+          const src = ac.createBufferSource();
+          src.buffer = decoded;
+          src.connect(ac.destination);
+          MOBILE.activeSource = src;
+          MOBILE.playing = true;
+          syncMicUI(0);
+          startLocalCaptionPlayback(clean, realDurMs);
+          src.onended = () => {
+            if (MOBILE.activeSource !== src) return;
+            MOBILE.activeSource = null;
+            MOBILE.playing = false;
+            syncMicUI(0);
+            if (!SM.manualFreeze) {
+              const lastIdx = SM.words.length ? SM.words.length - 1 : -1;
+              SM.wordIdx = lastIdx;
+              paintWordHighlight(lastIdx, false);
+              setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+            }
+          };
+          src.start(0);
+          return;
+        } catch (err) {
+          showToast('AUDIO FALLBACK · SILENT');
+        }
+      }
+    }
+    // Silent reading-pace caption playback (when muted or no audio)
+    const silentDur = Math.max(1800, Math.min(24000, clean.length * 52));
+    MOBILE.playing = true;
+    syncMicUI(0);
+    startLocalCaptionPlayback(clean, silentDur);
+    MOBILE.silentTimer = setTimeout(() => {
+      MOBILE.silentTimer = null;
+      MOBILE.playing = false;
+      syncMicUI(0);
+      if (!SM.manualFreeze) {
+        const lastIdx = SM.words.length ? SM.words.length - 1 : -1;
+        SM.wordIdx = lastIdx;
+        paintWordHighlight(lastIdx, false);
+        setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+      }
+    }, silentDur + 120);
+  }
+
+  function encodeWav16k(floatChunks, srcRate) {
+    let totalLen = 0;
+    for (const c of floatChunks) totalLen += c.length;
+    const merged = new Float32Array(totalLen);
+    let off = 0;
+    for (const c of floatChunks) { merged.set(c, off); off += c.length; }
+    const targetRate = 16000;
+    const ratio = srcRate / targetRate;
+    const outLen = Math.max(1, Math.floor(merged.length / ratio));
+    const buf = new ArrayBuffer(44 + outLen * 2);
+    const view = new DataView(buf);
+    const writeStr = (pos, s) => { for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i)); };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + outLen * 2, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, targetRate, true);
+    view.setUint32(28, targetRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, outLen * 2, true);
+    let pos = 44;
+    for (let i = 0; i < outLen; i++) {
+      const idx = Math.min(merged.length - 1, Math.floor(i * ratio));
+      const s = Math.max(-1, Math.min(1, merged[idx]));
+      view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      pos += 2;
+    }
+    return new Blob([buf], { type: 'audio/wav' });
+  }
+
+  async function sendVoiceUtterance(chunks, srcRate) {
+    if (!chunks.length) return;
+    if (MOBILE.abortCtrl) { try { MOBILE.abortCtrl.abort(); } catch (_) {} }
+    MOBILE.abortCtrl = new AbortController();
+    MOBILE.thinking = true;
+    syncMicUI(0);
+    elYouText.textContent = 'listening…';
+    elYou.classList.add('visible', 'live');
+    setStateBadge('LISTENING');
+    const wavBlob = encodeWav16k(chunks, srcRate);
+    const turnId = `${MOBILE.callId}-${Date.now()}`;
+    try {
+      const resp = await fetch('/api/mobile/voice', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'audio/wav',
+          'X-Entity-Call-Id': MOBILE.callId,
+          'X-Entity-Turn-Id': turnId,
+        },
+        body: wavBlob,
+        signal: MOBILE.abortCtrl.signal,
+      });
+      const data = await resp.json();
+      elYou.classList.remove('live');
+      MOBILE.thinking = false;
+      syncMicUI(0);
+      if (!data || !data.ok) {
+        showToast('VOICE BRIDGE ERROR');
+        setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+        return;
+      }
+      if (data.rejected) {
+        showToast('VOICE IGNORED');
+        setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+        return;
+      }
+      if (data.heard) {
+        SM.userText = data.heard;
+        elYouText.textContent = data.heard;
+        elYou.classList.add('visible');
+      }
+      if (data.reply || data.audio_b64) {
+        await playMobileReply(data.reply, data.audio_b64, data.duration_ms);
+      } else {
+        setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+      }
+    } catch (err) {
+      elYou.classList.remove('live');
+      MOBILE.thinking = false;
+      syncMicUI(0);
+      if (err && err.name !== 'AbortError') {
+        showToast('VOICE OFFLINE');
+        setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+      }
+    }
+  }
+
+  async function startMic() {
+    if (MOBILE.micActive) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showToast('MIC NEEDS HTTPS');
+      return;
+    }
+    const ac = ensureAudioCtx();
+    if (!ac) { showToast('AUDIO UNAVAILABLE'); return; }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+      MOBILE.mediaStream = stream;
+      MOBILE.micActive = true;
+      MOBILE.vadSpeaking = false;
+      MOBILE.vadSpeechFrames = 0;
+      MOBILE.vadSilenceMs = 0;
+      MOBILE.vadBargeFrames = 0;
+      MOBILE.vadPreRoll = [];
+      MOBILE.vadChunks = [];
+      MOBILE.vadSpeechMs = 0;
+
+      fetch('/api/mobile/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: true, call_id: MOBILE.callId }),
+      }).catch(() => {});
+
+      const src = ac.createMediaStreamSource(stream);
+      const proc = ac.createScriptProcessor(4096, 1, 1);
+      const sr = ac.sampleRate || 48000;
+      const frameMs = (4096 / sr) * 1000;
+
+      proc.onaudioprocess = ev => {
+        if (!MOBILE.micActive) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        let sum = 0;
+        for (let i = 0; i < ch.length; i++) sum += ch[i] * ch[i];
+        const rms = Math.sqrt(sum / ch.length);
+        syncMicUI(rms);
+
+        // Voice barge-in while Entity is speaking on phone
+        if (MOBILE.playing) {
+          if (rms > 0.048) {
+            MOBILE.vadBargeFrames++;
+            if (MOBILE.vadBargeFrames >= 2) {
+              MOBILE.vadBargeFrames = 0;
+              stopMobilePlayback(true);
+              MOBILE.vadSpeaking = true;
+              MOBILE.vadChunks = [new Float32Array(ch)];
+              MOBILE.vadSpeechMs = frameMs;
+              MOBILE.vadSilenceMs = 0;
+              showToast('BARGE-IN');
+            }
+          } else {
+            MOBILE.vadBargeFrames = 0;
+          }
+          return;
+        }
+        if (MOBILE.thinking) return;
+
+        const copy = new Float32Array(ch);
+        if (!MOBILE.vadSpeaking) {
+          MOBILE.vadPreRoll.push(copy);
+          if (MOBILE.vadPreRoll.length > 4) MOBILE.vadPreRoll.shift();
+          if (rms > 0.018) {
+            MOBILE.vadSpeechFrames++;
+            if (MOBILE.vadSpeechFrames >= 2) {
+              MOBILE.vadSpeaking = true;
+              MOBILE.vadChunks = MOBILE.vadPreRoll.slice();
+              MOBILE.vadSpeechMs = MOBILE.vadChunks.length * frameMs;
+              MOBILE.vadSilenceMs = 0;
+              elYouText.textContent = 'listening…';
+              elYou.classList.add('visible', 'live');
+              setStateBadge('LISTENING');
+            }
+          } else {
+            MOBILE.vadSpeechFrames = 0;
+          }
+        } else {
+          MOBILE.vadChunks.push(copy);
+          MOBILE.vadSpeechMs += frameMs;
+          if (rms < 0.012) {
+            MOBILE.vadSilenceMs += frameMs;
+          } else {
+            MOBILE.vadSilenceMs = 0;
+          }
+          if (MOBILE.vadSilenceMs >= 880 || MOBILE.vadSpeechMs >= 16000) {
+            const utt = MOBILE.vadChunks.slice();
+            const dur = MOBILE.vadSpeechMs;
+            MOBILE.vadSpeaking = false;
+            MOBILE.vadSpeechFrames = 0;
+            MOBILE.vadChunks = [];
+            MOBILE.vadSilenceMs = 0;
+            MOBILE.vadSpeechMs = 0;
+            if (dur >= 340) {
+              sendVoiceUtterance(utt, sr);
+            } else {
+              elYou.classList.remove('live');
+            }
+          }
+        }
+      };
+
+      // Connect through zero-gain sink so iOS Safari keeps ScriptProcessor alive without howling feedback
+      const muteGain = ac.createGain();
+      muteGain.gain.value = 0;
+      src.connect(proc);
+      proc.connect(muteGain);
+      muteGain.connect(ac.destination);
+      MOBILE.sourceNode = src;
+      MOBILE.procNode = proc;
+      setStateBadge('LISTENING');
+      syncMicUI(0);
+      showToast('VOICE LIVE · HANDS-FREE');
+    } catch (err) {
+      showToast('MIC PERMISSION DENIED');
+      stopMic();
+    }
+  }
+
+  function stopMic() {
+    const wasActive = MOBILE.micActive;
+    MOBILE.micActive = false;
+    MOBILE.vadSpeaking = false;
+    MOBILE.vadChunks = [];
+    if (MOBILE.procNode) { try { MOBILE.procNode.disconnect(); } catch (_) {} MOBILE.procNode = null; }
+    if (MOBILE.sourceNode) { try { MOBILE.sourceNode.disconnect(); } catch (_) {} MOBILE.sourceNode = null; }
+    if (MOBILE.mediaStream) {
+      try { MOBILE.mediaStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+      MOBILE.mediaStream = null;
+    }
+    elYou.classList.remove('live');
+    syncMicUI(0);
+    if (wasActive) {
+      fetch('/api/mobile/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: false, call_id: MOBILE.callId }),
+      }).catch(() => {});
+      if (!MOBILE.playing && !SM.manualFreeze) setStateBadge('IDLE');
+      showToast('VOICE PAUSED');
+    }
+  }
+
+  async function submitChatText(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return;
+    if (!MOBILE.chatMuted) ensureAudioCtx();
+    if (elChatInput) elChatInput.value = '';
+    closeChat();
+    stopMobilePlayback(false);
+    SM.userText = text;
+    elYouText.textContent = text;
+    elYou.classList.add('visible', 'live');
+    MOBILE.thinking = true;
+    syncMicUI(0);
+    setStateBadge('LISTENING');
+    try {
+      const resp = await fetch('/api/mobile/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          mute_audio: MOBILE.chatMuted,
+          call_id: MOBILE.callId,
+        }),
+      });
+      const data = await resp.json();
+      elYou.classList.remove('live');
+      MOBILE.thinking = false;
+      syncMicUI(0);
+      if (!data || !data.ok) {
+        showToast('MESSAGE FAILED');
+        setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+        return;
+      }
+      if (data.reply || data.audio_b64) {
+        await playMobileReply(data.reply, MOBILE.chatMuted ? null : data.audio_b64, data.duration_ms);
+      } else {
+        setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+      }
+    } catch (_) {
+      elYou.classList.remove('live');
+      MOBILE.thinking = false;
+      syncMicUI(0);
+      showToast('ENTITY OFFLINE');
+      setStateBadge(MOBILE.micActive ? 'LISTENING' : 'IDLE');
+    }
+  }
+
+  if (elBtnChat) elBtnChat.addEventListener('click', openChat);
+  if (elChatClose) elChatClose.addEventListener('click', closeChat);
+  if (elChatMute) {
+    elChatMute.addEventListener('click', () => {
+      MOBILE.chatMuted = !MOBILE.chatMuted;
+      try { localStorage.setItem('entity_chat_mute', MOBILE.chatMuted ? '1' : '0'); } catch (_) {}
+      syncMuteUI();
+      showToast(MOBILE.chatMuted ? 'CHAT · SILENT' : 'CHAT · VOICE ON');
+    });
+  }
+  if (elChatBar) {
+    elChatBar.addEventListener('submit', e => {
+      e.preventDefault();
+      submitChatText(elChatInput ? elChatInput.value : '');
+    });
+  }
+  if (elBtnMic) {
+    elBtnMic.addEventListener('click', () => {
+      if (MOBILE.playing) {
+        stopMobilePlayback(true);
+        showToast('BARGE-IN');
+        return;
+      }
+      if (MOBILE.micActive) stopMic();
+      else startMic();
+    });
+  }
+  // Tap empty canvas: dismiss empty chat bar OR tap barge-in when phone is speaking
+  canvas.addEventListener('click', () => {
+    if (MOBILE.chatOpen && elChatInput && !elChatInput.value.trim()) {
+      closeChat();
+      return;
+    }
+    if (MOBILE.playing) {
+      stopMobilePlayback(true);
+      showToast('FROZEN');
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    if (MOBILE.micActive && navigator.sendBeacon) {
+      navigator.sendBeacon('/api/mobile/session', JSON.stringify({ active: false, call_id: MOBILE.callId }));
+    }
+  });
+
   window.__ENTITY_DEBUG__ = () => ({
     state: SM.state, turnId: SM.turnId, chunkIdx: SM.chunkIdx, wordIdx: SM.wordIdx,
     simTime: SM.simTime, syncLeadMs,
@@ -3551,6 +4281,10 @@ html, body {
     beatIdx: SM.beatIdx, captionText: SM.chunkText, userText: SM.userText,
     sceneTitle: SM.scene ? SM.scene.title : null, domWrites: SM.domWrites,
     morphCount: morphCache.size,
+    mobileMicActive: MOBILE.micActive,
+    mobilePlaying: MOBILE.playing,
+    chatOpen: MOBILE.chatOpen,
+    chatMuted: MOBILE.chatMuted,
   });
 
   window.__ENTITY_EVAL__ = {
@@ -3589,31 +4323,449 @@ html, body {
 """
 
 
-def make_handler(hub: StateHub):
+MANIFEST_JSON = json.dumps(
+    {
+        "name": "Entity",
+        "short_name": "Entity",
+        "description": "Entity Live Visual & Voice Companion",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "orientation": "any",
+        "background_color": "#05070b",
+        "theme_color": "#05070b",
+        "icons": [
+            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    },
+    separators=(",", ":"),
+).encode("utf-8")
+
+ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
+    '<defs><radialGradient id="g" cx="50%" cy="50%" r="50%">'
+    '<stop offset="0%" stop-color="#58c4dd" stop-opacity="0.34"/>'
+    '<stop offset="58%" stop-color="#58c4dd" stop-opacity="0.06"/>'
+    '<stop offset="100%" stop-color="#05070b" stop-opacity="0"/>'
+    '</radialGradient></defs>'
+    '<rect width="512" height="512" rx="112" fill="#05070b"/>'
+    '<circle cx="256" cy="256" r="200" fill="url(#g)"/>'
+    '<circle cx="256" cy="256" r="118" fill="none" stroke="#58c4dd" stroke-width="10" stroke-opacity="0.88"/>'
+    '<circle cx="256" cy="256" r="154" fill="none" stroke="#58c4dd" stroke-width="2.5" stroke-opacity="0.28" stroke-dasharray="14 14"/>'
+    '<circle cx="256" cy="256" r="22" fill="#e8f1fa"/>'
+    '<circle cx="374" cy="256" r="10" fill="#58c4dd"/>'
+    '</svg>'
+).encode("utf-8")
+
+SERVICE_WORKER_JS = (
+    "self.addEventListener('install', e => { self.skipWaiting(); });\n"
+    "self.addEventListener('activate', e => { e.waitUntil(self.clients.claim()); });\n"
+    "self.addEventListener('fetch', e => {\n"
+    "  const url = new URL(e.request.url);\n"
+    "  if (url.pathname === '/events' || url.pathname.startsWith('/api/')) return;\n"
+    "  e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));\n"
+    "});\n"
+).encode("utf-8")
+
+_ICON_PNG_CACHE: dict[int, bytes] = {}
+_ICON_PNG_LOCK = threading.Lock()
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def _render_icon_png(size: int) -> bytes:
+    """Pure-stdlib anti-aliased #05070b Entity orbital icon PNG (zero external deps)."""
+    with _ICON_PNG_LOCK:
+        cached = _ICON_PNG_CACHE.get(size)
+        if cached is not None:
+            return cached
+    cx = (size - 1) * 0.5
+    cy = (size - 1) * 0.5
+    r_ring = size * 0.23
+    ring_half = max(1.5, size * 0.011)
+    r_outer = size * 0.305
+    r_core = size * 0.045
+    r_glow = size * 0.38
+    bg_r, bg_g, bg_b = 5, 7, 11
+    cy_r, cy_g, cy_b = 88, 196, 221
+    wh_r, wh_g, wh_b = 232, 241, 250
+
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)
+        dy = y - cy
+        dy2 = dy * dy
+        for x in range(size):
+            dx = x - cx
+            dist = math.sqrt(dx * dx + dy2)
+            r = float(bg_r)
+            g = float(bg_g)
+            b = float(bg_b)
+            if dist < r_glow:
+                u = 1.0 - (dist / r_glow)
+                glow = (u * u) * 0.26
+                r += (cy_r - r) * glow
+                g += (cy_g - g) * glow
+                b += (cy_b - b) * glow
+            d_ring = abs(dist - r_ring)
+            if d_ring < ring_half + 1.5:
+                a = max(0.0, min(1.0, (ring_half + 1.0 - d_ring) / 1.5)) * 0.90
+                r += (cy_r - r) * a
+                g += (cy_g - g) * a
+                b += (cy_b - b) * a
+            d_out = abs(dist - r_outer)
+            if d_out < 1.6:
+                a = max(0.0, min(1.0, (1.4 - d_out) / 1.4)) * 0.25
+                r += (cy_r - r) * a
+                g += (cy_g - g) * a
+                b += (cy_b - b) * a
+            if dist < r_core + 1.5:
+                a = max(0.0, min(1.0, (r_core + 0.8 - dist) / 1.5))
+                r += (wh_r - r) * a
+                g += (wh_g - g) * a
+                b += (wh_b - b) * a
+            rows.append(int(max(0, min(255, r))))
+            rows.append(int(max(0, min(255, g))))
+            rows.append(int(max(0, min(255, b))))
+            rows.append(255)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), level=6)
+    png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    with _ICON_PNG_LOCK:
+        _ICON_PNG_CACHE[size] = png
+    return png
+
+
+def _wav_info(wav_bytes: bytes) -> tuple[int, int]:
+    """Return (sample_rate, duration_ms) from PCM WAV bytes."""
+    if not wav_bytes or len(wav_bytes) < 44:
+        return 24000, 0
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            sr = int(wf.getframerate() or 24000)
+            nframes = int(wf.getnframes() or 0)
+            dur_ms = int(round((nframes / max(1, sr)) * 1000.0))
+            return sr, max(0, dur_ms)
+    except Exception:
+        return 24000, 0
+
+
+class CosBridge:
+    """Thin local bridge between Mobile PWA and entity-cos (127.0.0.1:7879) + entity-face."""
+
+    def __init__(
+        self,
+        cos_url: str,
+        cos_dir: Path,
+        face_bin: str | None = None,
+        tts_voice: str = "en_us_Easton",
+    ) -> None:
+        self.cos_url = cos_url.rstrip("/")
+        self.cos_dir = cos_dir
+        self.turns_path = cos_dir / "turns.jsonl"
+        default_face = str(Path.home() / ".cache" / "entity-face-swift" / "build" / "release" / "entity-face")
+        self.face_bin = face_bin or default_face
+        self.tts_voice = tts_voice
+
+    def _post_json(self, path: str, payload: dict[str, Any], timeout: float = 45.0) -> tuple[int, dict[str, Any]]:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.cos_url}{path}",
+            data=raw,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")
+                data = json.loads(body) if body.strip() else {}
+                return int(resp.status), data if isinstance(data, dict) else {}
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read().decode("utf-8", errors="ignore")
+                data = json.loads(body) if body.strip() else {"error": str(e)}
+            except Exception:
+                data = {"error": str(e)}
+            return int(e.code), data if isinstance(data, dict) else {"error": str(e)}
+        except Exception as e:
+            return 502, {"ok": False, "error": f"entity-cos unreachable: {e}"}
+
+    def _post_wav(
+        self,
+        path: str,
+        wav_bytes: bytes,
+        headers: dict[str, str],
+        timeout: float = 65.0,
+    ) -> tuple[int, dict[str, str], bytes]:
+        req_headers = {"Content-Type": "audio/wav", **headers}
+        req = urllib.request.Request(
+            f"{self.cos_url}{path}",
+            data=wav_bytes,
+            headers=req_headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return int(resp.status), resp_headers, resp.read()
+        except urllib.error.HTTPError as e:
+            return int(e.code), {}, e.read()
+        except Exception as e:
+            return 502, {}, json.dumps({"ok": False, "error": f"entity-cos unreachable: {e}"}).encode("utf-8")
+
+    def _latest_turn_record(self, channel: str, since_ts: float) -> dict[str, Any] | None:
+        try:
+            st = self.turns_path.stat()
+            read_from = max(0, st.st_size - 16384)
+            with self.turns_path.open("rb") as f:
+                f.seek(read_from)
+                tail = f.read().decode("utf-8", errors="ignore")
+            for line in reversed(tail.splitlines()):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("channel") == channel and float(rec.get("ts") or 0) >= since_ts - 2.0:
+                    return rec
+        except OSError:
+            pass
+        return None
+
+    def _synth_reply_wav(self, text: str, timeout: float = 15.0) -> bytes:
+        """Synthesize Phonon-31M WAV locally without touching Mac room speakers."""
+        if not text.strip() or not Path(self.face_bin).exists():
+            return b""
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            out_path = tf.name
+        try:
+            p = subprocess.Popen(
+                [
+                    self.face_bin,
+                    "--no-mic",
+                    "--tts",
+                    "phonon",
+                    "--voice",
+                    self.tts_voice,
+                    "--ack-after",
+                    "0",
+                    "--no-talker",
+                    "--keepalive-s",
+                    "0",
+                    "--out-wav",
+                    out_path,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert p.stdin is not None
+            p.stdin.write(json.dumps({"say": text}) + "\n")
+            p.stdin.flush()
+            p.stdin.close()
+            p.wait(timeout=timeout)
+            p_out = Path(out_path)
+            return p_out.read_bytes() if p_out.exists() else b""
+        except Exception:
+            return b""
+        finally:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+
+    def set_session(self, active: bool, call_id: str = "pwa-mobile") -> tuple[int, dict[str, Any]]:
+        return self._post_json(
+            "/api/phone-state",
+            {"active": bool(active), "call_id": (call_id or "pwa-mobile").strip() or "pwa-mobile"},
+            timeout=5.0,
+        )
+
+    def barge(self, call_id: str = "pwa-mobile") -> tuple[int, dict[str, Any]]:
+        code, data = self._post_json("/api/hush", {"call_id": call_id}, timeout=5.0)
+        return code, {"ok": code < 400, **data}
+
+    def voice_turn(
+        self,
+        wav_bytes: bytes,
+        call_id: str = "pwa-mobile",
+        turn_id: str = "",
+        mute_audio: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        if len(wav_bytes) < 44:
+            return 400, {"ok": False, "error": "empty wav"}
+        t0 = time.time()
+        hdrs = {"X-Entity-Call-Id": (call_id or "pwa-mobile").strip() or "pwa-mobile"}
+        if turn_id:
+            hdrs["X-Entity-Turn-Id"] = turn_id.strip()
+        code, rh, body = self._post_wav("/api/phone-turn", wav_bytes, hdrs, timeout=65.0)
+        if code >= 400:
+            try:
+                err = json.loads(body.decode("utf-8", errors="ignore"))
+            except Exception:
+                err = {"ok": False, "error": f"phone-turn failed ({code})"}
+            return code, err if isinstance(err, dict) else {"ok": False, "error": str(err)}
+
+        if rh.get("x-entity-speaker-rejected") == "1":
+            return 200, {
+                "ok": True,
+                "rejected": True,
+                "score": float(rh.get("x-entity-speaker-score") or 0.0),
+                "heard": "",
+                "reply": "",
+                "duration_ms": 0,
+                "sample_rate": 24000,
+                "audio_b64": None,
+            }
+
+        reply = (rh.get("x-entity-reply") or "").strip()
+        heard = ""
+        rec = self._latest_turn_record("phone", t0)
+        if rec:
+            if rec.get("user"):
+                heard = str(rec["user"]).strip()
+            if rec.get("assistant"):
+                reply = str(rec["assistant"]).strip()
+
+        sr, dur_ms = _wav_info(body)
+        audio_b64 = None if (mute_audio or len(body) < 44) else base64.b64encode(body).decode("ascii")
+        return 200, {
+            "ok": True,
+            "rejected": False,
+            "heard": heard,
+            "reply": reply,
+            "duration_ms": dur_ms,
+            "sample_rate": sr,
+            "audio_b64": audio_b64,
+        }
+
+    def chat_turn(
+        self,
+        text: str,
+        mute_audio: bool = True,
+        call_id: str = "pwa-mobile",
+    ) -> tuple[int, dict[str, Any]]:
+        clean = (text or "").strip()
+        if not clean:
+            return 400, {"ok": False, "error": "empty text"}
+        code, data = self._post_json("/api/ask-sync", {"text": clean}, timeout=60.0)
+        if code >= 400 or not data.get("ok"):
+            return code, {"ok": False, "error": data.get("error") or f"ask-sync failed ({code})"}
+        reply = str(data.get("reply") or "").strip()
+        audio_b64: str | None = None
+        dur_ms = 0
+        sr = 24000
+        if reply and not mute_audio:
+            wav_out = self._synth_reply_wav(reply)
+            if len(wav_out) >= 44:
+                sr, dur_ms = _wav_info(wav_out)
+                audio_b64 = base64.b64encode(wav_out).decode("ascii")
+        return 200, {
+            "ok": True,
+            "text": clean,
+            "reply": reply,
+            "duration_ms": dur_ms,
+            "sample_rate": sr,
+            "audio_b64": audio_b64,
+        }
+
+
+def make_handler(hub: StateHub, bridge: CosBridge | None = None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
-        def _send(self, code: HTTPStatus, ctype: str, body: bytes) -> None:
+        def _send(self, code: HTTPStatus | int, ctype: str, body: bytes, cache: str = "no-store", head_only: bool = False) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
-            self.wfile.write(body)
+            if not head_only:
+                self.wfile.write(body)
+
+        def do_HEAD(self) -> None:
+            path = self.path.split("?", 1)[0]
+            static_map = {
+                "/": ("text/html; charset=utf-8", HTML_PAGE.encode("utf-8"), "no-store"),
+                "/index.html": ("text/html; charset=utf-8", HTML_PAGE.encode("utf-8"), "no-store"),
+                "/manifest.json": ("application/manifest+json; charset=utf-8", MANIFEST_JSON, "public, max-age=3600"),
+                "/sw.js": ("application/javascript; charset=utf-8", SERVICE_WORKER_JS, "no-cache"),
+                "/icon.svg": ("image/svg+xml", ICON_SVG, "public, max-age=86400"),
+                "/apple-touch-icon.png": ("image/png", _render_icon_png(180), "public, max-age=86400"),
+                "/icon-192.png": ("image/png", _render_icon_png(192), "public, max-age=86400"),
+                "/icon-512.png": ("image/png", _render_icon_png(512), "public, max-age=86400"),
+                "/health": ("application/json; charset=utf-8", json.dumps({"ok": True, "build_id": BUILD_ID, "pwa": True, "mobile_bridge": bridge is not None}).encode("utf-8"), "no-store"),
+            }
+            if path in static_map:
+                ct, body, cache = static_map[path]
+                self._send(HTTPStatus.OK, ct, body, cache=cache, head_only=True)
+                return
+            self._send(HTTPStatus.NOT_FOUND, "text/plain", b"", head_only=True)
+
+        def _send_json(self, code: HTTPStatus | int, payload: dict[str, Any]) -> None:
+            self._send(code, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+        def _read_json_body(self) -> dict[str, Any]:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > 1_048_576:
+                return {}
+            try:
+                data = json.loads(self.rfile.read(n).decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Entity-Call-Id, X-Entity-Turn-Id, X-Entity-Mute-Audio")
+            self.end_headers()
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", HTML_PAGE.encode("utf-8"))
                 return
+            if path == "/manifest.json":
+                self._send(HTTPStatus.OK, "application/manifest+json; charset=utf-8", MANIFEST_JSON, cache="public, max-age=3600")
+                return
+            if path == "/sw.js":
+                self._send(HTTPStatus.OK, "application/javascript; charset=utf-8", SERVICE_WORKER_JS, cache="no-cache")
+                return
+            if path == "/icon.svg":
+                self._send(HTTPStatus.OK, "image/svg+xml", ICON_SVG, cache="public, max-age=86400")
+                return
+            if path == "/apple-touch-icon.png":
+                self._send(HTTPStatus.OK, "image/png", _render_icon_png(180), cache="public, max-age=86400")
+                return
+            if path == "/icon-192.png":
+                self._send(HTTPStatus.OK, "image/png", _render_icon_png(192), cache="public, max-age=86400")
+                return
+            if path == "/icon-512.png":
+                self._send(HTTPStatus.OK, "image/png", _render_icon_png(512), cache="public, max-age=86400")
+                return
             if path == "/api/state":
                 self._send(HTTPStatus.OK, "application/json; charset=utf-8", hub.snapshot_json().encode("utf-8"))
                 return
             if path == "/health":
-                self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "build_id": BUILD_ID}).encode())
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "build_id": BUILD_ID, "pwa": True, "mobile_bridge": bridge is not None},
+                )
                 return
             if path == "/events":
                 self.send_response(HTTPStatus.OK)
@@ -3639,6 +4791,44 @@ def make_handler(hub: StateHub):
                 return
             self._send(HTTPStatus.NOT_FOUND, "text/plain", b"not found")
 
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if bridge is None:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "mobile bridge unavailable"})
+                return
+            if path == "/api/mobile/session":
+                body = self._read_json_body()
+                code, res = bridge.set_session(bool(body.get("active", False)), str(body.get("call_id") or "pwa-mobile"))
+                self._send_json(code, res)
+                return
+            if path == "/api/mobile/barge":
+                body = self._read_json_body()
+                code, res = bridge.barge(str(body.get("call_id") or "pwa-mobile"))
+                self._send_json(code, res)
+                return
+            if path == "/api/mobile/chat":
+                body = self._read_json_body()
+                code, res = bridge.chat_turn(
+                    str(body.get("text") or ""),
+                    mute_audio=bool(body.get("mute_audio", True)),
+                    call_id=str(body.get("call_id") or "pwa-mobile"),
+                )
+                self._send_json(code, res)
+                return
+            if path == "/api/mobile/voice":
+                n = int(self.headers.get("Content-Length") or 0)
+                if n <= 0 or n > 12_000_000:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid wav size"})
+                    return
+                wav_in = self.rfile.read(n)
+                call_id = (self.headers.get("X-Entity-Call-Id") or "pwa-mobile").strip()
+                turn_id = (self.headers.get("X-Entity-Turn-Id") or "").strip()
+                mute_audio = (self.headers.get("X-Entity-Mute-Audio") or "").strip() in ("1", "true", "yes")
+                code, res = bridge.voice_turn(wav_in, call_id=call_id, turn_id=turn_id, mute_audio=mute_audio)
+                self._send_json(code, res)
+                return
+            self._send(HTTPStatus.NOT_FOUND, "text/plain", b"not found")
+
     return Handler
 
 
@@ -3661,15 +4851,19 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8793)
     parser.add_argument("--cos-dir", default=str(Path.home() / ".entity" / "cos"))
+    parser.add_argument("--cos-url", default="http://127.0.0.1:7879")
+    parser.add_argument("--face-bin", default="")
     parser.add_argument("--open", action="store_true")
     args = parser.parse_args()
 
-    hub = StateHub(Path(args.cos_dir))
+    cos_dir = Path(args.cos_dir)
+    hub = StateHub(cos_dir)
     hub.start()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(hub))
+    bridge = CosBridge(cos_url=args.cos_url, cos_dir=cos_dir, face_bin=args.face_bin or None)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, bridge))
     server.daemon_threads = True
     url = f"http://{args.host}:{args.port}"
-    print(f"[entity-canvas-live] v2.0 listening on {url}", flush=True)
+    print(f"[entity-canvas-live] v2.1 PWA listening on {url} (cos={args.cos_url})", flush=True)
     if args.open:
         threading.Timer(0.35, open_app_window, args=(url,)).start()
     try:

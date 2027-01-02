@@ -307,6 +307,19 @@ html, body {
   transition: opacity 160ms ease, transform 160ms ease;
 }
 #toast.show { opacity: 1; transform: translateY(0); }
+#debug-layer {
+  position: fixed; top: 56px; left: 28px; z-index: 25; max-width: min(560px, 84vw);
+  display: none; padding: 10px 14px; border-radius: 10px;
+  background: rgba(8, 13, 22, 0.92); border: 1px solid rgba(88, 196, 221, 0.28);
+  font: 500 11px/1.5 ui-monospace, SFMono-Regular, monospace; color: rgba(215, 232, 248, 0.84);
+  pointer-events: none; backdrop-filter: blur(8px);
+}
+#debug-layer.open { display: block; }
+#debug-layer .dbg-err {
+  margin-top: 6px; padding: 5px 8px; border-radius: 6px;
+  background: rgba(240, 108, 100, 0.14); border: 1px solid rgba(240, 108, 100, 0.52);
+  color: #f06c64; white-space: pre-wrap; word-break: break-word;
+}
 #topbar {
   position: fixed; top: 0; left: 0; right: 0; height: 48px;
   display: flex; align-items: center; justify-content: space-between;
@@ -399,6 +412,7 @@ html, body {
 <body>
 <canvas id="stage"></canvas>
 <div id="toast"></div>
+<div id="debug-layer"></div>
 <div id="topbar">
   <div id="phase"><span id="phase-title">ENTITY · LIVE CANVAS</span><div id="beats"></div></div>
   <div id="state-pill" data-state="IDLE">IDLE</div>
@@ -433,6 +447,30 @@ html, body {
   };
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const col = c => PALETTE[String(c || '').toLowerCase()] || (typeof c === 'string' && c.startsWith('#') ? c : PALETTE.cyan);
+  function colAlpha(c, a) {
+    const base = col(c);
+    if (a === undefined || a === null || a >= 1) return base;
+    const alpha = clamp(Number(a), 0, 1);
+    if (base.startsWith('#') && base.length === 7) {
+      const r = parseInt(base.slice(1, 3), 16);
+      const g = parseInt(base.slice(3, 5), 16);
+      const b = parseInt(base.slice(5, 7), 16);
+      return `rgba(${r},${g},${b},${alpha})`;
+    }
+    return base;
+  }
+  function easeVal(t, kind = 'outCubic') {
+    const u = clamp(safeNum(t, 0), 0, 1);
+    switch (kind) {
+      case 'linear': return u;
+      case 'inOutQuad': return u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+      case 'inOutCubic': return u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+      case 'outExpo': return u === 1 ? 1 : 1 - Math.pow(2, -10 * u);
+      case 'outBack': { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(u - 1, 3) + c1 * Math.pow(u - 1, 2); }
+      case 'smooth': return u * u * (3 - 2 * u);
+      default: return 1 - Math.pow(1 - u, 3);
+    }
+  }
   const DEFAULT_SYNC_LEAD_MS = 75;
   let syncLeadMs = (() => {
     try {
@@ -484,8 +522,17 @@ html, body {
     beatStartSim: 0,
     speechProgress: 0,
     drawFn: null,
+    beatDrawFns: [],
+    prevDrawFn: null,
+    prevDrawBeat: 0,
+    beatTransStart: 0,
     drawState: {},
+    drawSprings: new Map(),
+    drawSwarms: new Map(),
+    drawError: null,
     drawErrLogged: false,
+    debugOpen: false,
+    fps: 60,
     manualFreeze: false,
     domWrites: 0,
   };
@@ -493,6 +540,7 @@ html, body {
   const canvas = document.getElementById('stage');
   const ctx = canvas.getContext('2d');
   const elToast = document.getElementById('toast');
+  const elDebug = document.getElementById('debug-layer');
   const elTitle = document.getElementById('phase-title');
   const elBeats = document.getElementById('beats');
   const elPill = document.getElementById('state-pill');
@@ -620,21 +668,87 @@ html, body {
     }
   }
 
+  const SANDBOX_SHADOWS = [
+    'window', 'document', 'globalThis', 'self', 'top', 'parent', 'frames',
+    'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'navigator', 'location',
+    'localStorage', 'sessionStorage', 'indexedDB', 'cookieStore', 'eval', 'Function',
+    'setTimeout', 'setInterval', 'alert', 'confirm', 'prompt', 'open', 'importScripts',
+  ];
+  const SANDBOX_UNDEFS = new Array(SANDBOX_SHADOWS.length).fill(undefined);
+
+  function compileSandboxedDraw(code) {
+    if (typeof code !== 'string' || !code.trim()) return { fn: null, err: null };
+    try {
+      const factory = new Function(
+        ...SANDBOX_SHADOWS,
+        `return function(V, t, beat, p) {\n'use strict';\n${code}\n};`
+      );
+      const fn = factory(...SANDBOX_UNDEFS);
+      return { fn, err: null };
+    } catch (err) {
+      return { fn: null, err: `Compile error: ${err && err.message ? err.message : String(err)}` };
+    }
+  }
+
+  function hasProceduralScene(sc) {
+    if (!sc || typeof sc !== 'object') return false;
+    if (sc.mode === 'code') return true;
+    if (typeof sc.draw === 'string' && sc.draw.trim()) return true;
+    if (Array.isArray(sc.beats) && sc.beats.some(b => b && typeof b === 'object' && typeof b.draw === 'string' && b.draw.trim())) {
+      return true;
+    }
+    return false;
+  }
+
   function compileSceneDraw(sc) {
     SM.drawFn = null;
+    SM.beatDrawFns = [];
+    SM.prevDrawFn = null;
+    SM.prevDrawBeat = 0;
     SM.drawState = {};
+    SM.drawSprings.clear();
+    SM.drawSwarms.clear();
+    SM.drawError = null;
     SM.drawErrLogged = false;
     SM.beatStartSim = SM.simTime;
-    if (!sc || typeof sc.draw !== 'string' || !sc.draw.trim()) return;
-    try {
-      SM.drawFn = new Function(
-        'ctx', 'w', 'h', 't', 'beat', 'beatProgress', 'speechProgress', 'mouse', 'palette', 'state',
-        sc.draw
-      );
-    } catch (err) {
-      console.error('[entity-canvas] scene.draw compile error:', err);
-      SM.drawFn = null;
+    SM.beatTransStart = SM.simTime;
+    if (!sc || typeof sc !== 'object') return;
+    if (typeof sc.draw === 'string' && sc.draw.trim()) {
+      const res = compileSandboxedDraw(sc.draw);
+      SM.drawFn = res.fn;
+      if (res.err) {
+        SM.drawError = res.err;
+        SM.drawErrLogged = true;
+      }
     }
+    if (Array.isArray(sc.beats)) {
+      SM.beatDrawFns = sc.beats.map((b, idx) => {
+        if (b && typeof b === 'object' && typeof b.draw === 'string' && b.draw.trim()) {
+          const res = compileSandboxedDraw(b.draw);
+          if (res.err && !SM.drawError) {
+            SM.drawError = `Beat ${idx} ${res.err}`;
+            SM.drawErrLogged = true;
+          }
+          return res.fn;
+        }
+        return null;
+      });
+    }
+  }
+
+  function refreshDebugLayer() {
+    if (!elDebug || !SM.debugOpen) return;
+    const mode = hasProceduralScene(SM.scene) ? 'procedural (V)' : (SM.scene ? 'declarative' : 'ambient');
+    const lines = [
+      `STATE ${SM.state} · BEAT ${SM.beatIdx} · MODE ${mode} · ${Math.round(SM.fps)} FPS`,
+      `SIM t=${SM.simTime.toFixed(2)}s · SPRINGS=${SM.drawSprings.size} · SWARMS=${SM.drawSwarms.size} · RECTS=${lastPlacedRects.length}`,
+    ];
+    let html = lines.join('<br>');
+    if (SM.drawError) {
+      const safeErr = String(SM.drawError).replace(/[&<>]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]));
+      html += `<div class="dbg-err">SANDBOX ERROR · ${safeErr}</div>`;
+    }
+    elDebug.innerHTML = html;
   }
 
   function applySnapshot(msg) {
@@ -746,7 +860,17 @@ html, body {
 
     if (SM.scene && Array.isArray(SM.scene.beats) && SM.scene.beats.length) {
       const nextBeat = Math.max(0, Math.min(SM.scene.beats.length - 1, cidx));
-      if (nextBeat !== SM.beatIdx) { SM.beatIdx = nextBeat; SM.beatStartSim = SM.simTime; updateBeatDots(); }
+      if (nextBeat !== SM.beatIdx) {
+        const outgoing = SM.beatDrawFns[SM.beatIdx] || null;
+        if (outgoing) {
+          SM.prevDrawFn = outgoing;
+          SM.prevDrawBeat = SM.beatIdx;
+          SM.beatTransStart = SM.simTime;
+        }
+        SM.beatIdx = nextBeat;
+        SM.beatStartSim = SM.simTime;
+        updateBeatDots();
+      }
     }
 
     if (rawState === 'interrupted') {
@@ -793,6 +917,12 @@ html, body {
       syncLeadMs = Math.min(300, syncLeadMs + 15);
       try { localStorage.setItem('entity_sync_lead_ms', String(syncLeadMs)); } catch (_) {}
       showToast(`SYNC LEAD ${syncLeadMs >= 0 ? '+' : ''}${syncLeadMs}MS`);
+    } else if (e.key === 'd' || e.key === 'D') {
+      SM.debugOpen = !SM.debugOpen;
+      if (elDebug) {
+        elDebug.classList.toggle('open', SM.debugOpen);
+        if (SM.debugOpen) refreshDebugLayer();
+      }
     }
   });
 
@@ -1278,45 +1408,930 @@ html, body {
     ctx.restore();
   }
 
+  // --- Unified 3B1B Visual Standard Library (V) for Sandboxed Procedural Scenes ---
+  function hashSeed(str, idx) {
+    let h = 2166136261 ^ (idx * 374761393);
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    h ^= h >>> 13;
+    h = Math.imul(h, 1274126177);
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967296;
+  }
+
+  function createVisualLib(box, dt, beatIdx, beatProg, speechProg, mouse, placed, layerAlpha = 1) {
+    const bw = box.w, bh = box.h, bmin = Math.min(bw, bh);
+    const t = SM.simTime;
+    const frozen = SM.state === 'FROZEN' || dt <= 0;
+    const lA = clamp(safeNum(layerAlpha, 1), 0, 1);
+    const toX = (v, isPx) => isPx ? safeNum(v, 0) : safeNum(v, 0.5) * bw;
+    const toY = (v, isPx) => isPx ? safeNum(v, 0) : safeNum(v, 0.5) * bh;
+    const toR = (v, fb = 0.06) => {
+      const n = safeNum(v, fb);
+      return n > 1 ? n : n * bmin;
+    };
+
+    const V = {
+      w: bw,
+      h: bh,
+      t,
+      dt: frozen ? 0 : dt,
+      beat: beatIdx,
+      p: beatProg,
+      speech: speechProg,
+      frozen,
+      mouse,
+      state: SM.drawState,
+      palette: PALETTE,
+      ctx,
+
+      x: nx => safeNum(nx, 0.5) * bw,
+      y: ny => safeNum(ny, 0.5) * bh,
+      s: ns => safeNum(ns, 0.05) * bmin,
+      col: (c, a) => colAlpha(c, a),
+      clamp,
+      lerp: (a, b, u) => a + (b - a) * u,
+      ease: (u, kind = 'outCubic') => easeVal(u, kind),
+      pulse: (freq = 1.0, phase = 0, lo = 0, hi = 1) =>
+        lo + (hi - lo) * (0.5 + 0.5 * Math.sin(t * safeNum(freq, 1) * Math.PI * 2 + safeNum(phase, 0))),
+
+      spring(key, target, omega = 9.5) {
+        const k = String(key);
+        let st = SM.drawSprings.get(k);
+        const tgt = safeNum(target, 0);
+        if (!st) {
+          st = { v: tgt, vel: 0 };
+          SM.drawSprings.set(k, st);
+        }
+        if (!frozen && dt > 0) stepSpring(st, tgt, dt, safeNum(omega, 9.5));
+        return st.v;
+      },
+
+      // 1. Paths & Splines: dual-pass glow, draw-in p, dash, taper, arrows, tracer beads
+      path(rawPts, opts = {}) {
+        if (!Array.isArray(rawPts) || rawPts.length < 2) return;
+        const isPx = Boolean(opts.px);
+        const pts = [];
+        for (let i = 0; i < rawPts.length; i++) {
+          const item = rawPts[i];
+          if (Array.isArray(item) && item.length >= 2) {
+            pts.push([toX(item[0], isPx), toY(item[1], isPx)]);
+          } else if (item && typeof item === 'object') {
+            pts.push([toX(item.x, isPx), toY(item.y, isPx)]);
+          }
+        }
+        if (pts.length < 2) return;
+
+        // Compute cumulative arc length for exact draw-in progress & beads
+        const cum = [0];
+        let totalLen = 0;
+        for (let i = 1; i < pts.length; i++) {
+          totalLen += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+          cum.push(totalLen);
+        }
+        if (totalLen < 0.5) return;
+
+        const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
+        if (prog <= 0.002) return;
+
+        const sampleAt = u => {
+          const targetD = clamp(u, 0, 1) * totalLen;
+          let lo = 0, hi = cum.length - 1;
+          while (lo < hi - 1) {
+            const mid = (lo + hi) >> 1;
+            if (cum[mid] <= targetD) lo = mid; else hi = mid;
+          }
+          const segLen = Math.max(1e-6, cum[hi] - cum[lo]);
+          const f = clamp((targetD - cum[lo]) / segLen, 0, 1);
+          return [
+            pts[lo][0] + (pts[hi][0] - pts[lo][0]) * f,
+            pts[lo][1] + (pts[hi][1] - pts[lo][1]) * f,
+          ];
+        };
+
+        let drawPts = pts;
+        if (prog < 0.999) {
+          const cutD = prog * totalLen;
+          drawPts = [pts[0]];
+          for (let i = 1; i < pts.length; i++) {
+            if (cum[i] <= cutD) {
+              drawPts.push(pts[i]);
+            } else {
+              const segLen = Math.max(1e-6, cum[i] - cum[i - 1]);
+              const f = clamp((cutD - cum[i - 1]) / segLen, 0, 1);
+              drawPts.push([
+                pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * f,
+                pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * f,
+              ]);
+              break;
+            }
+          }
+        }
+        if (drawPts.length < 2) return;
+
+        const c = col(opts.color || 'cyan');
+        const lw = clamp(safeNum(opts.width, 2.4), 0.6, 16);
+        const alpha = clamp(safeNum(opts.alpha, 0.95), 0, 1) * lA;
+        const smooth = opts.smooth !== false && drawPts.length >= 3;
+        const closed = Boolean(opts.closed) && prog >= 0.999;
+
+        const tracePath = () => {
+          ctx.beginPath();
+          ctx.moveTo(drawPts[0][0], drawPts[0][1]);
+          if (smooth) {
+            for (let i = 1; i < drawPts.length - 1; i++) {
+              const mx = (drawPts[i][0] + drawPts[i + 1][0]) * 0.5;
+              const my = (drawPts[i][1] + drawPts[i + 1][1]) * 0.5;
+              ctx.quadraticCurveTo(drawPts[i][0], drawPts[i][1], mx, my);
+            }
+            const last = drawPts[drawPts.length - 1];
+            ctx.lineTo(last[0], last[1]);
+          } else {
+            for (let i = 1; i < drawPts.length; i++) ctx.lineTo(drawPts[i][0], drawPts[i][1]);
+          }
+          if (closed) ctx.closePath();
+        };
+
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+
+        if (opts.fill) {
+          const baseY = opts.fillBase !== undefined ? toY(opts.fillBase, isPx) : bh * 0.88;
+          let minY = bh;
+          for (const pt of drawPts) if (pt[1] < minY) minY = pt[1];
+          tracePath();
+          if (!closed) {
+            ctx.lineTo(drawPts[drawPts.length - 1][0], baseY);
+            ctx.lineTo(drawPts[0][0], baseY);
+            ctx.closePath();
+          }
+          const fc = typeof opts.fill === 'string' ? col(opts.fill) : c;
+          const grad = ctx.createLinearGradient(0, minY, 0, baseY);
+          grad.addColorStop(0, colAlpha(fc, 0.26 * alpha));
+          grad.addColorStop(1, colAlpha(fc, 0.01));
+          ctx.fillStyle = grad;
+          ctx.fill();
+        }
+
+        if (opts.dash) {
+          ctx.setLineDash(Array.isArray(opts.dash) ? opts.dash : [6, 5]);
+        }
+
+        if (opts.taper) {
+          for (let i = 1; i < drawPts.length; i++) {
+            const frac = i / (drawPts.length - 1);
+            ctx.beginPath();
+            ctx.moveTo(drawPts[i - 1][0], drawPts[i - 1][1]);
+            ctx.lineTo(drawPts[i][0], drawPts[i][1]);
+            ctx.strokeStyle = c;
+            ctx.globalAlpha = (0.25 + 0.75 * frac) * alpha;
+            ctx.lineWidth = lw * (0.35 + 0.85 * frac);
+            ctx.stroke();
+          }
+        } else {
+          if (opts.glow !== false) {
+            tracePath();
+            ctx.strokeStyle = c;
+            ctx.globalAlpha = 0.26 * alpha;
+            ctx.lineWidth = lw * 2.7;
+            ctx.stroke();
+          }
+          tracePath();
+          ctx.strokeStyle = c;
+          ctx.globalAlpha = alpha;
+          ctx.lineWidth = lw;
+          if (opts.glow !== false) {
+            ctx.shadowColor = c;
+            ctx.shadowBlur = 10;
+          }
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+        }
+        ctx.setLineDash([]);
+
+        // Arrowheads
+        const arrow = opts.arrow;
+        if (arrow) {
+          const asz = clamp(safeNum(opts.arrowSize, 9), 5, 18);
+          ctx.globalAlpha = alpha;
+          if (arrow === true || arrow === 'end' || arrow === 'both') {
+            const p1 = drawPts[drawPts.length - 2], p2 = drawPts[drawPts.length - 1];
+            drawArrowHead(p2[0], p2[1], Math.atan2(p2[1] - p1[1], p2[0] - p1[0]), asz, c);
+          }
+          if (arrow === 'start' || arrow === 'both') {
+            const p0 = drawPts[0], p1 = drawPts[1];
+            drawArrowHead(p0[0], p0[1], Math.atan2(p0[1] - p1[1], p0[0] - p1[0]), asz, c);
+          }
+        }
+
+        // 3B1B pen-tip spark while sketching in
+        if (prog > 0.02 && prog < 0.985 && opts.spark !== false) {
+          const tip = drawPts[drawPts.length - 1];
+          ctx.globalAlpha = 0.95 * alpha;
+          ctx.fillStyle = '#ffffff';
+          ctx.shadowColor = c; ctx.shadowBlur = 14;
+          ctx.beginPath(); ctx.arc(tip[0], tip[1], 3.4, 0, Math.PI * 2); ctx.fill();
+          ctx.shadowBlur = 0;
+        }
+
+        // Animated 60fps tracer beads along the path
+        const beads = clamp(Math.floor(safeNum(opts.beads, 0)), 0, 12);
+        if (beads > 0 && prog > 0.15) {
+          const spd = safeNum(opts.beadSpeed, 0.28);
+          const bc = col(opts.beadColor || opts.color || 'cyan');
+          for (let k = 0; k < beads; k++) {
+            const u = ((t * spd + k / beads) % 1) * prog;
+            const [bx, by] = sampleAt(u);
+            ctx.fillStyle = bc;
+            ctx.globalAlpha = 0.38 * alpha;
+            ctx.beginPath(); ctx.arc(bx, by, 5.8, 0, Math.PI * 2); ctx.fill();
+            ctx.fillStyle = '#ffffff';
+            ctx.globalAlpha = 0.95 * alpha;
+            ctx.shadowColor = bc; ctx.shadowBlur = 10;
+            ctx.beginPath(); ctx.arc(bx, by, 2.5, 0, Math.PI * 2); ctx.fill();
+            ctx.shadowBlur = 0;
+          }
+        }
+        ctx.restore();
+      },
+
+      // 2. Deterministic Zero-Allocation Particle / Agent Swarm with Trails & Glow
+      swarm(id, count, fn, opts = {}) {
+        const key = String(id || 'swarm');
+        const n = clamp(Math.floor(safeNum(count, 40)), 1, 800);
+        const trailLen = clamp(Math.floor(safeNum(opts.trail, 0)), 0, 24);
+        let entry = SM.drawSwarms.get(key);
+        if (!entry || entry.n !== n || entry.trailLen !== trailLen) {
+          entry = {
+            n, trailLen,
+            x: new Float32Array(n), y: new Float32Array(n),
+            vx: new Float32Array(n), vy: new Float32Array(n),
+            seed: new Float32Array(n), seed2: new Float32Array(n), phase: new Float32Array(n),
+            trailX: trailLen > 0 ? new Float32Array(n * trailLen) : null,
+            trailY: trailLen > 0 ? new Float32Array(n * trailLen) : null,
+            trailHead: 0, trailFilled: 0, lastStepTime: -1,
+            pt: { x: 0, y: 0, vx: 0, vy: 0, seed: 0, seed2: 0, phase: 0, r: 2.6, alpha: 0.9, color: '' },
+          };
+          for (let i = 0; i < n; i++) {
+            const s1 = hashSeed(key, i * 3 + 1);
+            const s2 = hashSeed(key, i * 3 + 2);
+            const s3 = hashSeed(key, i * 3 + 3);
+            entry.seed[i] = s1;
+            entry.seed2[i] = s2;
+            entry.phase[i] = s3 * Math.PI * 2;
+            entry.x[i] = 0.1 + s1 * 0.8;
+            entry.y[i] = 0.1 + s2 * 0.8;
+          }
+          SM.drawSwarms.set(key, entry);
+        }
+
+        const baseCol = col(opts.color || 'cyan');
+        const baseR = clamp(safeNum(opts.size, 2.8), 1, 14);
+        const baseAlpha = clamp(safeNum(opts.alpha, 0.9), 0, 1) * lA;
+        const glow = opts.glow !== false;
+        const isPx = Boolean(opts.px);
+        const stepping = !frozen && dt > 0 && t !== entry.lastStepTime;
+        if (stepping && trailLen > 0) {
+          entry.trailHead = (entry.trailHead + 1) % trailLen;
+          if (entry.trailFilled < trailLen) entry.trailFilled++;
+        }
+        if (stepping) entry.lastStepTime = t;
+
+        const pt = entry.pt;
+        const stepDt = frozen ? 0 : dt;
+        ctx.save();
+        for (let i = 0; i < n; i++) {
+          pt.x = entry.x[i]; pt.y = entry.y[i];
+          pt.vx = entry.vx[i]; pt.vy = entry.vy[i];
+          pt.seed = entry.seed[i]; pt.seed2 = entry.seed2[i]; pt.phase = entry.phase[i];
+          pt.r = baseR; pt.alpha = baseAlpha; pt.color = baseCol;
+
+          if (typeof fn === 'function') {
+            const res = fn(pt, i, t, stepDt, n);
+            if (Array.isArray(res) && res.length >= 2) {
+              pt.x = res[0]; pt.y = res[1];
+            }
+          }
+          entry.x[i] = pt.x; entry.y[i] = pt.y;
+          entry.vx[i] = pt.vx; entry.vy[i] = pt.vy;
+
+          const px = isPx ? pt.x : pt.x * bw;
+          const py = isPx ? pt.y : pt.y * bh;
+          const pc = pt.color ? col(pt.color) : baseCol;
+          const pa = clamp(pt.alpha, 0, 1);
+          const pr = clamp(pt.r, 0.6, 18);
+
+          if (trailLen > 0) {
+            const baseOff = i * trailLen;
+            if (stepping || entry.trailFilled === 0) {
+              entry.trailX[baseOff + entry.trailHead] = px;
+              entry.trailY[baseOff + entry.trailHead] = py;
+            }
+            const cnt = Math.max(1, entry.trailFilled);
+            if (cnt >= 2) {
+              ctx.beginPath();
+              let moved = false;
+              let prevX = 0, prevY = 0;
+              for (let k = cnt - 1; k >= 0; k--) {
+                const slot = (entry.trailHead - k + trailLen) % trailLen;
+                const tx = entry.trailX[baseOff + slot];
+                const ty = entry.trailY[baseOff + slot];
+                // Break trail cleanly on wraparound teleports
+                if (moved && Math.hypot(tx - prevX, ty - prevY) > bw * 0.25) {
+                  moved = false;
+                }
+                if (!moved) { ctx.moveTo(tx, ty); moved = true; }
+                else ctx.lineTo(tx, ty);
+                prevX = tx; prevY = ty;
+              }
+              ctx.strokeStyle = pc;
+              ctx.globalAlpha = 0.34 * pa;
+              ctx.lineWidth = Math.max(1, pr * 0.72);
+              ctx.stroke();
+            }
+          }
+
+          if (glow) {
+            ctx.fillStyle = pc;
+            ctx.globalAlpha = 0.28 * pa;
+            ctx.beginPath(); ctx.arc(px, py, pr * 2.1, 0, Math.PI * 2); ctx.fill();
+          }
+          ctx.fillStyle = glow ? '#ffffff' : pc;
+          ctx.globalAlpha = pa;
+          ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.fill();
+          if (glow && pr >= 2) {
+            ctx.strokeStyle = pc;
+            ctx.globalAlpha = 0.8 * pa;
+            ctx.lineWidth = 1.1;
+            ctx.beginPath(); ctx.arc(px, py, pr * 1.15, 0, Math.PI * 2); ctx.stroke();
+          }
+        }
+        ctx.restore();
+      },
+
+      // 3. Fields & Grids: vector streamlines, scalar glow contours, subtle Cartesian/polar grids
+      field(kindOrFn = 'grid', opts = {}) {
+        const b = opts.bounds || { x: 0, y: 0, w: 1, h: 1 };
+        const bx = safeNum(b.x, 0) * bw, by = safeNum(b.y, 0) * bh;
+        const fw = safeNum(b.w, 1) * bw, fh = safeNum(b.h, 1) * bh;
+        const c = col(opts.color || 'cyan');
+        const alpha = clamp(safeNum(opts.alpha, 0.45), 0, 1) * lA;
+
+        ctx.save();
+        if (kindOrFn === 'grid') {
+          const cols = clamp(Math.floor(safeNum(opts.cols, 12)), 2, 32);
+          const rows = clamp(Math.floor(safeNum(opts.rows, 6)), 2, 24);
+          ctx.lineWidth = 1;
+          for (let i = 0; i <= cols; i++) {
+            const gx = bx + (i / cols) * fw;
+            ctx.strokeStyle = colAlpha(c, (i % 2 === 0 ? 0.12 : 0.045) * alpha * 2);
+            ctx.beginPath(); ctx.moveTo(gx, by); ctx.lineTo(gx, by + fh); ctx.stroke();
+          }
+          for (let j = 0; j <= rows; j++) {
+            const gy = by + (j / rows) * fh;
+            ctx.strokeStyle = colAlpha(c, (j % 2 === 0 ? 0.12 : 0.045) * alpha * 2);
+            ctx.beginPath(); ctx.moveTo(bx, gy); ctx.lineTo(bx + fw, gy); ctx.stroke();
+          }
+          ctx.restore();
+          return;
+        }
+
+        if (kindOrFn === 'polar') {
+          const cx = bx + fw * 0.5, cy = by + fh * 0.5;
+          const maxR = Math.min(fw, fh) * 0.46;
+          const rings = clamp(Math.floor(safeNum(opts.rings, 4)), 2, 10);
+          const spokes = clamp(Math.floor(safeNum(opts.spokes, 12)), 4, 36);
+          ctx.lineWidth = 1;
+          for (let rIdx = 1; rIdx <= rings; rIdx++) {
+            ctx.strokeStyle = colAlpha(c, (rIdx === rings ? 0.22 : 0.10) * alpha * 2);
+            ctx.beginPath(); ctx.arc(cx, cy, (rIdx / rings) * maxR, 0, Math.PI * 2); ctx.stroke();
+          }
+          for (let sIdx = 0; sIdx < spokes; sIdx++) {
+            const ang = (sIdx / spokes) * Math.PI * 2;
+            ctx.strokeStyle = colAlpha(c, (sIdx % 3 === 0 ? 0.14 : 0.06) * alpha * 2);
+            ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(ang) * maxR, cy + Math.sin(ang) * maxR); ctx.stroke();
+          }
+          ctx.restore();
+          return;
+        }
+
+        if (kindOrFn === 'scalar' || opts.mode === 'scalar') {
+          const cols = clamp(Math.floor(safeNum(opts.cols, 24)), 6, 48);
+          const rows = clamp(Math.floor(safeNum(opts.rows, 14)), 4, 32);
+          const sFn = typeof kindOrFn === 'function'
+            ? kindOrFn
+            : ((nx, ny, tt) => Math.sin(nx * 3.2 - tt * 1.4) * Math.cos(ny * 2.4 + tt * 0.9));
+          const posCol = col(opts.color || 'cyan');
+          const negCol = col(opts.negColor || 'coral');
+          const cellR = Math.min(fw / cols, fh / rows) * 0.65;
+          for (let i = 0; i < cols; i++) {
+            for (let j = 0; j < rows; j++) {
+              const nx = ((i + 0.5) / cols) * 2 - 1;
+              const ny = ((j + 0.5) / rows) * 2 - 1;
+              const val = clamp(safeNum(sFn(nx, ny, t), 0), -1, 1);
+              const mag = Math.abs(val);
+              if (mag < 0.08) continue;
+              const px = bx + ((i + 0.5) / cols) * fw;
+              const py = by + ((j + 0.5) / rows) * fh;
+              ctx.fillStyle = val >= 0 ? posCol : negCol;
+              ctx.globalAlpha = mag * 0.28 * alpha;
+              ctx.beginPath(); ctx.arc(px, py, cellR * (0.45 + 0.75 * mag), 0, Math.PI * 2); ctx.fill();
+            }
+          }
+          ctx.restore();
+          return;
+        }
+
+        // Vector field + animated 60fps streamline tracer sparks
+        const vecFn = typeof kindOrFn === 'function'
+          ? kindOrFn
+          : (nx, ny, tt) => {
+              if (kindOrFn === 'radial') return [nx, ny];
+              if (kindOrFn === 'vortex') return [-ny, nx];
+              if (kindOrFn === 'dipole') {
+                const r2 = nx * nx + ny * ny + 0.14;
+                return [(nx * nx - ny * ny) / r2, (2 * nx * ny) / r2];
+              }
+              return [1, 0.42 * Math.sin(nx * 3.1 - tt * 1.8)];
+            };
+        const cols = clamp(Math.floor(safeNum(opts.cols, 14)), 4, 26);
+        const rows = clamp(Math.floor(safeNum(opts.rows, 8)), 3, 18);
+        for (let i = 0; i < cols; i++) {
+          for (let j = 0; j < rows; j++) {
+            const nx = ((i + 0.5) / cols) * 2 - 1;
+            const ny = ((j + 0.5) / rows) * 2 - 1;
+            const px = bx + ((i + 0.5) / cols) * fw;
+            const py = by + ((j + 0.5) / rows) * fh;
+            const out = vecFn(nx, ny, t);
+            const vx = safeNum(out && out[0], 1), vy = safeNum(out && out[1], 0);
+            const mag = Math.hypot(vx, vy) || 1;
+            const visLen = clamp(9 + Math.min(1.4, mag) * 7, 9, 18);
+            const dx = (vx / mag) * visLen, dy = (vy / mag) * visLen;
+            ctx.strokeStyle = c;
+            ctx.globalAlpha = clamp(0.18 + Math.min(1, mag) * 0.28, 0.15, 0.52) * alpha * 1.6;
+            ctx.lineWidth = 1.2;
+            ctx.beginPath(); ctx.moveTo(px - dx * 0.5, py - dy * 0.5); ctx.lineTo(px + dx * 0.5, py + dy * 0.5); ctx.stroke();
+            drawArrowHead(px + dx * 0.5, py + dy * 0.5, Math.atan2(dy, dx), 4.4, c);
+          }
+        }
+        const sparks = clamp(Math.floor(safeNum(opts.sparks, 18)), 0, 48);
+        for (let s = 0; s < sparks; s++) {
+          const s1 = hashSeed('fld', s * 2 + 1), s2 = hashSeed('fld', s * 2 + 2);
+          const life = (t * 0.22 + ((s * 0.6180339) % 1)) % 1;
+          let nx = s1 * 1.8 - 0.9, ny = s2 * 1.6 - 0.8;
+          const steps = Math.floor(life * 16);
+          if (steps < 2) continue;
+          const fade = Math.sin(life * Math.PI) * alpha * 1.6;
+          ctx.beginPath();
+          let hx = 0, hy = 0;
+          for (let k = 0; k <= steps; k++) {
+            hx = bx + (nx + 1) * 0.5 * fw;
+            hy = by + (ny + 1) * 0.5 * fh;
+            k === 0 ? ctx.moveTo(hx, hy) : ctx.lineTo(hx, hy);
+            const out = vecFn(nx, ny, t);
+            const vx = safeNum(out && out[0], 1), vy = safeNum(out && out[1], 0);
+            const m = Math.hypot(vx, vy) || 1;
+            nx += (vx / m) * 0.032;
+            ny += (vy / m) * 0.032;
+          }
+          ctx.strokeStyle = c;
+          ctx.globalAlpha = 0.42 * fade;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.globalAlpha = 0.82 * fade;
+          ctx.beginPath(); ctx.arc(hx, hy, 1.8, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.restore();
+      },
+
+      // 4. Shapes & Transforms: ring, box, arc, pill
+      ring(nx, ny, nr = 0.075, opts = {}) {
+        const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
+        if (prog <= 0.01) return;
+        const cx = toX(nx, opts.px), cy = toY(ny, opts.px);
+        const breathe = (opts.breathe === false || frozen) ? 1 : (1 + Math.sin(t * 2.1 + cx * 0.01) * 0.016);
+        const r = toR(nr, 0.075) * (0.72 + 0.28 * prog) * breathe;
+        const c = col(opts.color || 'cyan');
+        const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * prog * lA;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        if (opts.aura !== false) {
+          const aura = ctx.createRadialGradient(cx, cy, r * 0.35, cx, cy, r * 1.85);
+          aura.addColorStop(0, colAlpha(c, 0.16));
+          aura.addColorStop(1, 'rgba(5,7,11,0)');
+          ctx.fillStyle = aura;
+          ctx.beginPath(); ctx.arc(cx, cy, r * 1.85, 0, Math.PI * 2); ctx.fill();
+        }
+        const ticks = opts.vernier === false ? 0 : clamp(Math.floor(safeNum(opts.ticks, 24)), 0, 60);
+        if (ticks > 0) {
+          const tickR = r + 5;
+          ctx.strokeStyle = c;
+          for (let i = 0; i < ticks; i++) {
+            const a = (i / ticks) * Math.PI * 2 + t * 0.1;
+            const maj = i % Math.max(1, Math.round(ticks / 4)) === 0;
+            ctx.globalAlpha = (maj ? 0.45 : 0.16) * alpha;
+            ctx.lineWidth = maj ? 1.3 : 0.8;
+            ctx.beginPath();
+            ctx.moveTo(cx + Math.cos(a) * tickR, cy + Math.sin(a) * tickR);
+            ctx.lineTo(cx + Math.cos(a) * (tickR + (maj ? 5 : 2.5)), cy + Math.sin(a) * (tickR + (maj ? 5 : 2.5)));
+            ctx.stroke();
+          }
+        }
+        if (opts.orbit !== false) {
+          const rot = t * 0.38;
+          ctx.strokeStyle = c;
+          ctx.globalAlpha = 0.46 * alpha;
+          ctx.lineWidth = 1.3;
+          ctx.beginPath(); ctx.arc(cx, cy, r + 3.5, rot, rot + Math.PI * 0.45); ctx.stroke();
+          ctx.beginPath(); ctx.arc(cx, cy, r + 3.5, rot + Math.PI, rot + Math.PI * 1.45); ctx.stroke();
+        }
+        ctx.globalAlpha = alpha;
+        if (opts.fill !== false) {
+          const core = ctx.createRadialGradient(cx - r * 0.25, cy - r * 0.25, r * 0.1, cx, cy, r);
+          core.addColorStop(0, 'rgba(18, 28, 44, 0.92)');
+          core.addColorStop(1, 'rgba(7, 11, 19, 0.92)');
+          ctx.fillStyle = core;
+          ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.strokeStyle = c;
+        ctx.lineWidth = clamp(safeNum(opts.width, 2.1), 0.8, 8);
+        ctx.shadowColor = c; ctx.shadowBlur = 12;
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+        ctx.shadowBlur = 0;
+
+        if (opts.metric) {
+          ctx.textAlign = 'center';
+          ctx.fillStyle = c;
+          ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillText(String(opts.metric), cx, cy + 4, Math.max(24, r * 1.65));
+        }
+        ctx.restore();
+
+        if (opts.label) {
+          V.label(cx / bw, (cy + r + 18) / bh, String(opts.label), {
+            color: opts.labelColor || 'white', size: 11.5, bg: true, alpha,
+          });
+        }
+      },
+
+      box(nx, ny, nw = 0.16, nh = 0.11, opts = {}) {
+        const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
+        if (prog <= 0.01) return;
+        const cx = toX(nx, opts.px), cy = toY(ny, opts.px);
+        const w = (nw > 1 ? nw : nw * bw) * (0.85 + 0.15 * prog);
+        const h = (nh > 1 ? nh : nh * bh) * (0.85 + 0.15 * prog);
+        const x0 = cx - w * 0.5, y0 = cy - h * 0.5;
+        const c = col(opts.color || 'cyan');
+        const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * prog * lA;
+        const rad = clamp(safeNum(opts.radius, 8), 0, 24);
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.shadowColor = colAlpha(c, 0.32);
+        ctx.shadowBlur = 14;
+        ctx.fillStyle = 'rgba(9, 15, 25, 0.90)';
+        ctx.beginPath(); ctx.roundRect(x0, y0, w, h, rad); ctx.fill();
+        ctx.shadowBlur = 0;
+
+        ctx.strokeStyle = colAlpha(c, 0.36);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.roundRect(x0, y0, w, h, rad); ctx.stroke();
+
+        // Precision L-shaped corner brackets
+        const bk = Math.min(10, w * 0.2, h * 0.25);
+        ctx.strokeStyle = c;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0 + bk); ctx.lineTo(x0, y0); ctx.lineTo(x0 + bk, y0);
+        ctx.moveTo(x0 + w - bk, y0); ctx.lineTo(x0 + w, y0); ctx.lineTo(x0 + w, y0 + bk);
+        ctx.moveTo(x0, y0 + h - bk); ctx.lineTo(x0, y0 + h); ctx.lineTo(x0 + bk, y0 + h);
+        ctx.moveTo(x0 + w - bk, y0 + h); ctx.lineTo(x0 + w, y0 + h); ctx.lineTo(x0 + w, y0 + h - bk);
+        ctx.stroke();
+
+        // Breathing live status pip
+        const pip = frozen ? 0.9 : (0.55 + 0.45 * Math.sin(t * 3.1 + cx * 0.02));
+        ctx.fillStyle = c;
+        ctx.globalAlpha = pip * alpha;
+        ctx.beginPath(); ctx.arc(x0 + w - 9, y0 + 9, 2.2, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = alpha;
+
+        ctx.textAlign = 'center';
+        if (opts.label) {
+          ctx.fillStyle = '#e8f1fa';
+          ctx.font = '600 12px -apple-system, BlinkMacSystemFont, sans-serif';
+          ctx.fillText(String(opts.label), cx, opts.metric ? cy - 4 : cy + 4, w - 18);
+        }
+        if (opts.metric) {
+          ctx.fillStyle = c;
+          ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillText(String(opts.metric), cx, opts.label ? cy + 15 : cy + 4, w - 18);
+        }
+        ctx.restore();
+      },
+
+      arc(nx, ny, nr, a0, a1, opts = {}) {
+        const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
+        if (prog <= 0.005) return;
+        const cx = toX(nx, opts.px), cy = toY(ny, opts.px);
+        const r = toR(nr, 0.12);
+        const s0 = safeNum(a0, 0);
+        const s1 = s0 + (safeNum(a1, Math.PI * 2) - s0) * prog;
+        const c = col(opts.color || 'cyan');
+        const lw = clamp(safeNum(opts.width, 2.2), 0.6, 16);
+        const alpha = clamp(safeNum(opts.alpha, 0.92), 0, 1) * lA;
+        const ccw = Boolean(opts.ccw);
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        if (opts.fill) {
+          ctx.fillStyle = colAlpha(typeof opts.fill === 'string' ? opts.fill : c, 0.18 * alpha);
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.arc(cx, cy, r, s0, s1, ccw);
+          ctx.closePath();
+          ctx.fill();
+        }
+        if (opts.dash) ctx.setLineDash(Array.isArray(opts.dash) ? opts.dash : [5, 5]);
+        ctx.strokeStyle = c;
+        ctx.lineWidth = lw;
+        ctx.lineCap = 'round';
+        if (opts.glow !== false) { ctx.shadowColor = c; ctx.shadowBlur = 10; }
+        ctx.beginPath(); ctx.arc(cx, cy, r, s0, s1, ccw); ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.setLineDash([]);
+        if (opts.arrow) {
+          const ex = cx + Math.cos(s1) * r, ey = cy + Math.sin(s1) * r;
+          const tang = s1 + (ccw ? -Math.PI / 2 : Math.PI / 2);
+          drawArrowHead(ex, ey, tang, clamp(safeNum(opts.arrowSize, 8.5), 5, 16), c);
+        }
+        ctx.restore();
+      },
+
+      pill(nx, ny, text, opts = {}) {
+        const txt = String(text ?? '');
+        if (!txt) return null;
+        const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
+        const c = col(opts.color || 'cyan');
+        const alpha = clamp(safeNum(opts.alpha, 0.95), 0, 1) * prog * lA;
+        ctx.save();
+        ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+        const tw = Math.min(bw - 24, ctx.measureText(txt).width + 32);
+        const th = 26;
+        const prefX = box.left + toX(nx, opts.px) - tw * 0.5;
+        const prefY = box.top + toY(ny, opts.px) - th * 0.5;
+        const rect = placeRect(prefX, prefY, tw, th, box, placed, opts.tag || `vpill:${txt.slice(0, 14)}`);
+        const lx = rect.x - box.left, ly = rect.y - box.top;
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = 'rgba(8, 13, 22, 0.90)';
+        ctx.strokeStyle = colAlpha(c, 0.55);
+        ctx.lineWidth = 1.1;
+        ctx.beginPath(); ctx.roundRect(lx, ly, rect.w, rect.h, 13); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = c;
+        ctx.beginPath(); ctx.arc(lx + 12, ly + 13, 2.8, 0, Math.PI * 2); ctx.fill();
+        ctx.textAlign = 'left';
+        ctx.fillText(txt, lx + 21, ly + 17, rect.w - 28);
+        ctx.restore();
+        return rect;
+      },
+
+      // 5. Meters & Comparisons: animated gauge/bar/timeline with ticks and live counter
+      meter(nx, ny, nw, val, max = 100, opts = {}) {
+        const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
+        const rawVal = safeNum(val, 0);
+        const dispVal = opts.id ? V.spring(`meter:${opts.id}`, rawVal, 8.5) : rawVal;
+        const maxV = Math.max(1e-6, safeNum(max, 100));
+        const frac = clamp((dispVal / maxV) * prog, 0, 1);
+        const barW = clamp(nw > 1 ? nw : safeNum(nw, 0.34) * bw, 80, bw - 40);
+        const barH = clamp(safeNum(opts.height, 14), 6, 32);
+        const align = opts.align || 'center';
+        const anchorX = toX(nx, opts.px);
+        const x0 = clamp(align === 'left' ? anchorX : (align === 'right' ? anchorX - barW : anchorX - barW * 0.5), 12, bw - barW - 12);
+        const y0 = clamp(toY(ny, opts.px) - barH * 0.5, 26, bh - barH - 18);
+        const c = col(opts.color || 'cyan');
+        const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * prog * lA;
+        const dec = clamp(Math.floor(safeNum(opts.decimals, maxV <= 2 ? 2 : 0)), 0, 4);
+        const unit = opts.unit ? ` ${opts.unit}` : '';
+        const valText = opts.format ? String(opts.format(dispVal)) : `${dispVal.toFixed(dec)}${unit}`;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        // Track
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        ctx.beginPath(); ctx.roundRect(x0, y0, barW, barH, barH * 0.45); ctx.fill();
+        // Scale ticks
+        const ticks = clamp(Math.floor(safeNum(opts.ticks, 5)), 0, 20);
+        if (ticks > 1) {
+          ctx.strokeStyle = 'rgba(200,220,240,0.14)';
+          ctx.lineWidth = 1;
+          for (let k = 1; k < ticks; k++) {
+            const tx = x0 + (k / ticks) * barW;
+            ctx.beginPath(); ctx.moveTo(tx, y0 + 2); ctx.lineTo(tx, y0 + barH - 2); ctx.stroke();
+          }
+        }
+        // Luminous fill bar
+        const fillW = Math.max(barH * 0.5, frac * barW);
+        if (frac > 0.005) {
+          const grad = ctx.createLinearGradient(x0, 0, x0 + fillW, 0);
+          grad.addColorStop(0, colAlpha(c, 0.55));
+          grad.addColorStop(1, c);
+          ctx.fillStyle = grad;
+          ctx.shadowColor = colAlpha(c, 0.45); ctx.shadowBlur = 10;
+          ctx.beginPath(); ctx.roundRect(x0, y0, fillW, barH, barH * 0.45); ctx.fill();
+          ctx.shadowBlur = 0;
+          // Crisp leading edge highlight
+          if (fillW > 8) {
+            ctx.fillStyle = '#ffffff';
+            ctx.globalAlpha = 0.8 * alpha;
+            ctx.fillRect(x0 + fillW - 2, y0 + 2, 2, barH - 4);
+            ctx.globalAlpha = alpha;
+          }
+        }
+        // Optional target threshold tick
+        if (opts.target !== undefined) {
+          const tf = clamp(safeNum(opts.target, 0) / maxV, 0, 1);
+          const tx = x0 + tf * barW;
+          ctx.strokeStyle = PALETTE.gold;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath(); ctx.moveTo(tx, y0 - 4); ctx.lineTo(tx, y0 + barH + 4); ctx.stroke();
+        }
+        // Integrated label & live counter cleanly above the bar
+        if (opts.label) {
+          ctx.font = '600 11px -apple-system, BlinkMacSystemFont, sans-serif';
+          ctx.fillStyle = 'rgba(220,235,250,0.88)';
+          ctx.textAlign = 'left';
+          ctx.fillText(String(opts.label), x0, y0 - 7, barW * 0.68);
+        }
+        ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillStyle = c;
+        ctx.textAlign = 'right';
+        ctx.fillText(valText, x0 + barW, y0 - 7);
+        ctx.restore();
+      },
+
+      // 6. Collision-Free Labels & Equations (wired directly into 2D AABB placeRect!)
+      label(nx, ny, text, opts = {}) {
+        const txt = String(text ?? '');
+        if (!txt) return null;
+        const size = clamp(safeNum(opts.size, 12), 9, 28);
+        const mono = Boolean(opts.mono);
+        const c = col(opts.color || 'white');
+        const alpha = clamp(safeNum(opts.alpha, 0.94), 0, 1) * lA;
+        const align = opts.align || 'center';
+        const hasDot = Boolean(opts.dot);
+
+        ctx.save();
+        ctx.font = mono
+          ? `600 ${size}px ui-monospace, SFMono-Regular, monospace`
+          : `600 ${size}px -apple-system, BlinkMacSystemFont, sans-serif`;
+        const padX = hasDot ? 24 : 14;
+        const tw = Math.min(bw - 20, ctx.measureText(txt).width + padX);
+        const th = Math.max(20, Math.round(size * 1.65));
+        const anchorX = box.left + toX(nx, opts.px);
+        const anchorY = box.top + toY(ny, opts.px);
+        const prefX = align === 'left' ? anchorX : (align === 'right' ? anchorX - tw : anchorX - tw * 0.5);
+        const prefY = anchorY - th * 0.5;
+        const rect = placeRect(prefX, prefY, tw, th, box, placed, opts.tag || `vlbl:${txt.slice(0, 14)}`);
+        const lx = rect.x - box.left, ly = rect.y - box.top;
+
+        ctx.globalAlpha = alpha;
+        if (opts.bg !== false) {
+          ctx.fillStyle = 'rgba(5, 7, 11, 0.78)';
+          ctx.beginPath(); ctx.roundRect(lx, ly, rect.w, rect.h, 6); ctx.fill();
+        }
+        if (hasDot) {
+          ctx.fillStyle = c;
+          ctx.shadowColor = c; ctx.shadowBlur = 6;
+          ctx.beginPath(); ctx.arc(lx + 9, ly + rect.h * 0.5, 3.0, 0, Math.PI * 2); ctx.fill();
+          ctx.shadowBlur = 0;
+          ctx.textAlign = 'left';
+          ctx.fillStyle = c;
+          ctx.fillText(txt, lx + 17, ly + rect.h * 0.5 + size * 0.35, rect.w - 22);
+        } else {
+          ctx.textAlign = 'center';
+          ctx.fillStyle = c;
+          ctx.fillText(txt, lx + rect.w * 0.5, ly + rect.h * 0.5 + size * 0.35, rect.w - 10);
+        }
+        ctx.restore();
+        return rect;
+      },
+
+      eq(nx, ny, text, opts = {}) {
+        const txt = String(text ?? '');
+        if (!txt) return null;
+        const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
+        const size = clamp(safeNum(opts.size, 19), 13, 30);
+        const c = col(opts.color || 'cyan');
+        const alpha = clamp(safeNum(opts.alpha, 0.96), 0, 1) * prog * lA;
+
+        ctx.save();
+        ctx.font = `500 ${size}px "STIX Two Math", "Cambria Math", Georgia, -apple-system, serif`;
+        const tw = Math.min(bw - 24, ctx.measureText(txt).width + 24);
+        const th = Math.max(30, Math.round(size * 1.7));
+        const prefX = box.left + toX(nx, opts.px) - tw * 0.5;
+        const prefY = box.top + toY(ny, opts.px) - th * 0.5;
+        const rect = placeRect(prefX, prefY, tw, th, box, placed, opts.tag || `veq:${txt.slice(0, 14)}`);
+        const lx = rect.x - box.left, ly = rect.y - box.top;
+        const rcx = lx + rect.w * 0.5;
+
+        ctx.globalAlpha = alpha;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = c;
+        ctx.shadowColor = colAlpha(c, 0.42); ctx.shadowBlur = 14;
+        ctx.fillText(txt, rcx, ly + th * 0.66, rect.w - 8);
+        ctx.shadowBlur = 0;
+
+        if (opts.underline !== false) {
+          const ruleHalf = Math.min(rect.w * 0.44, 180) * prog;
+          ctx.strokeStyle = colAlpha(c, 0.42);
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(rcx - ruleHalf, ly + th - 3);
+          ctx.lineTo(rcx + ruleHalf, ly + th - 3);
+          ctx.stroke();
+        }
+        ctx.restore();
+        return rect;
+      },
+    };
+    return V;
+  }
+
+  function runSandboxedDraw(fn, box, dt, beatIdx, beatProg, speechProg, mouse, placed, layerAlpha) {
+    ctx.save();
+    ctx.translate(box.left, box.top);
+    ctx.beginPath();
+    ctx.rect(0, 0, box.w, box.h);
+    ctx.clip();
+    if (layerAlpha < 0.999) ctx.globalAlpha = clamp(layerAlpha, 0, 1);
+    const V = createVisualLib(box, dt, beatIdx, beatProg, speechProg, mouse, placed, layerAlpha);
+    let errMsg = null;
+    try {
+      fn(V, SM.simTime, beatIdx, beatProg);
+    } catch (err) {
+      errMsg = `Runtime error: ${err && err.message ? err.message : String(err)}`;
+    }
+    ctx.restore();
+    return errMsg;
+  }
+
   function renderScene(dt) {
     ctx.fillStyle = '#05070b';
     ctx.fillRect(0, 0, W, H);
     const box = stageBox();
 
-    // Universal 60fps custom scene.draw hook (clipped strictly inside safe stageBox!)
-    if (SM.drawFn) {
+    // Sandboxed Procedural Mode: per-beat `beat.draw` OR scene-level `scene.draw` using unified V
+    const activeBeatDraw = SM.beatDrawFns[SM.beatIdx] || null;
+    const activeDrawFn = activeBeatDraw || SM.drawFn;
+    const isCodeScene = hasProceduralScene(SM.scene);
+    if (activeDrawFn || (isCodeScene && SM.drawError)) {
       INTERACT.lastPlot = null; INTERACT.lastCurves = [];
+      const placed = [];
+      if (!activeDrawFn) {
+        lastPlacedRects = placed;
+        drawIdlePresence(box);
+        return;
+      }
       const mx = INTERACT.hoverX !== null ? INTERACT.hoverX - box.left : box.w * 0.5;
       const my = INTERACT.hoverY !== null ? INTERACT.hoverY - box.top : box.h * 0.5;
       const active = INTERACT.hoverX !== null && INTERACT.hoverX >= box.left && INTERACT.hoverX <= box.right && INTERACT.hoverY >= box.top && INTERACT.hoverY <= box.bot;
       const mouse = {
         x: mx, y: my,
-        nx: Math.max(0, Math.min(1, mx / Math.max(1, box.w))),
-        ny: Math.max(0, Math.min(1, my / Math.max(1, box.h))),
+        nx: clamp(mx / Math.max(1, box.w), 0, 1),
+        ny: clamp(my / Math.max(1, box.h), 0, 1),
         down: INTERACT.down,
         active,
       };
       const speechProg = SM.speechProgress;
       const beatProg = (SM.state === 'SPEAKING' || SM.state === 'FROZEN')
-        ? Math.max(0, Math.min(1, speechProg))
-        : Math.max(0, Math.min(1, (SM.simTime - SM.beatStartSim) / 0.85 || 1));
-      ctx.save();
-      ctx.translate(box.left, box.top);
-      ctx.beginPath();
-      ctx.rect(0, 0, box.w, box.h);
-      ctx.clip();
-      let failed = false;
-      try {
-        SM.drawFn(ctx, box.w, box.h, SM.simTime, SM.beatIdx, beatProg, speechProg, mouse, PALETTE, SM.drawState);
-      } catch (err) {
-        failed = true;
-        if (!SM.drawErrLogged) {
-          SM.drawErrLogged = true;
-          console.error('[entity-canvas] scene.draw runtime error:', err);
+        ? clamp(speechProg, 0, 1)
+        : clamp((SM.simTime - SM.beatStartSim) / 0.85 || 1, 0, 1);
+
+      let layerAlpha = 1;
+      // Smooth 320ms crossfade when switching between distinct per-beat procedural draw functions
+      if (SM.prevDrawFn && SM.prevDrawFn !== activeDrawFn) {
+        const transDur = 0.32;
+        const elapsed = SM.simTime - SM.beatTransStart;
+        if (elapsed >= 0 && elapsed < transDur) {
+          const k = easeVal(elapsed / transDur, 'outCubic');
+          runSandboxedDraw(SM.prevDrawFn, box, 0, SM.prevDrawBeat, 1, 1, mouse, [], 1 - k);
+          layerAlpha = k;
+        } else {
+          SM.prevDrawFn = null;
         }
       }
-      ctx.restore();
-      if (failed) drawIdlePresence(box);
+
+      const errMsg = runSandboxedDraw(activeDrawFn, box, dt, SM.beatIdx, beatProg, speechProg, mouse, placed, layerAlpha);
+      lastPlacedRects = placed;
+      if (errMsg) {
+        SM.drawError = errMsg;
+        SM.drawErrLogged = true;
+        drawIdlePresence(box);
+      }
       return;
     }
 
@@ -2077,6 +3092,7 @@ html, body {
     if (Math.min(2, window.devicePixelRatio || 1) !== DPR) resize();
     const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
     lastFrame = now;
+    if (dt > 0.001) SM.fps = SM.fps * 0.92 + (1 / dt) * 0.08;
 
     if (SM.state === 'SPEAKING') {
       SM.simTime += dt;
@@ -2096,6 +3112,7 @@ html, body {
     }
     // ONLY freeze simTime on explicit Space or barge-in FROZEN state!
     renderScene(SM.state === 'FROZEN' ? 0 : dt);
+    if (SM.debugOpen) refreshDebugLayer();
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
@@ -2140,7 +3157,13 @@ html, body {
     state: SM.state, turnId: SM.turnId, chunkIdx: SM.chunkIdx, wordIdx: SM.wordIdx,
     simTime: SM.simTime, syncLeadMs,
     hasWordTimings: Array.isArray(SM.wordTimings) && SM.wordTimings.length > 0,
-    hasCustomDraw: Boolean(SM.drawFn), drawErrLogged: SM.drawErrLogged,
+    hasCustomDraw: Boolean(SM.drawFn || SM.beatDrawFns.some(Boolean)),
+    isProcedural: hasProceduralScene(SM.scene),
+    drawError: SM.drawError,
+    drawErrLogged: SM.drawErrLogged,
+    debugOpen: SM.debugOpen,
+    swarmCount: SM.drawSwarms.size,
+    springCount: SM.drawSprings.size,
     userLive: elYou.classList.contains('live'),
     phaseOffset: INTERACT.phaseOffset,
     beatIdx: SM.beatIdx, captionText: SM.chunkText, userText: SM.userText,
@@ -2264,7 +3287,7 @@ def main() -> None:
     server = ThreadingHTTPServer((args.host, args.port), make_handler(hub))
     server.daemon_threads = True
     url = f"http://{args.host}:{args.port}"
-    print(f"[entity-canvas-live] v1.0 listening on {url}", flush=True)
+    print(f"[entity-canvas-live] v2.0 listening on {url}", flush=True)
     if args.open:
         threading.Timer(0.35, open_app_window, args=(url,)).start()
     try:

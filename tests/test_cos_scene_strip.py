@@ -52,10 +52,73 @@ def test_fenced_json_inside_scene() -> None:
     assert mod.clean_for_speech(raw) == "Watch the curl field."
 
 
+def test_procedural_escaped_js_draw_scene_level() -> None:
+    js_body = (
+        'V.field("grid", {color: "cyan", alpha: 0.3});\n'
+        'const pts = [];\n'
+        'for (let i = 0; i <= 40; i++) {\n'
+        '  const u = i / 40;\n'
+        '  pts.push([0.1 + u * 0.8, 0.5 + 0.2 * Math.sin(u * 6.28 - t * 2)]);\n'
+        '}\n'
+        'V.path(pts, {color: "gold", p: p, beads: 3});\n'
+        'V.label(0.5, 0.14, beat > 0 ? "Converged" : "Scanning", {color: "sage"});'
+    )
+    import json
+    payload = json.dumps({
+        "title": "PROCEDURAL WAVE",
+        "mode": "code",
+        "beats": ["SCAN", "CONVERGE"],
+        "draw": js_body,
+    })
+    raw = f"<scene>{payload}</scene>Watch how the wave locks onto the resonant frequency."
+    text, scene = mod.extract_and_strip_scene(raw)
+    assert scene is not None
+    assert scene["mode"] == "code"
+    assert 'for (let i = 0; i <= 40; i++)' in scene["draw"]
+    assert 'beat > 0 ? "Converged" : "Scanning"' in scene["draw"]
+    cleaned = mod.clean_for_speech(raw)
+    assert cleaned == "Watch how the wave locks onto the resonant frequency."
+    assert "V.path" not in cleaned and "Math.sin" not in cleaned and "<scene" not in cleaned
+
+
+def test_procedural_per_beat_escaped_js_and_streaming() -> None:
+    import json
+    payload = json.dumps({
+        "title": "ADMISSIONS FUNNEL",
+        "beats": [
+            {
+                "title": "POOL",
+                "draw": 'V.swarm("pool", 60, (pt, i, t) => { pt.x = (pt.seed + t * 0.1) % 1; pt.y = pt.seed2; }, {color: "cyan", trail: 6});',
+            },
+            {
+                "title": "ADMIT",
+                "draw": 'V.meter(0.5, 0.5, 0.5, 14, 100, {label: "Admit Rate", unit: "%", color: "sage"});',
+            },
+        ],
+    })
+    raw = f"<scene>{payload}</scene>First the applicant pool enters the funnel. Then only fourteen percent clear the bar."
+    text, scene = mod.extract_and_strip_scene(raw)
+    assert scene is not None and len(scene["beats"]) == 2
+    assert 'V.swarm("pool"' in scene["beats"][0]["draw"]
+    assert 'V.meter(0.5' in scene["beats"][1]["draw"]
+    cleaned = mod.clean_for_speech(raw)
+    assert cleaned == "First the applicant pool enters the funnel. Then only fourteen percent clear the bar."
+
+    # Streaming mid-JS draw string (contains < and > comparisons) must NEVER leak
+    streaming = f"<scene>{payload[:95]}"
+    s_text, s_scene = mod.extract_and_strip_scene(streaming)
+    assert s_scene is None
+    assert mod.clean_for_speech(streaming) == ""
+    sents, cur = mod.extract_complete_sentences(streaming, 0)
+    assert sents == [] and cur == 0
+
+
 if __name__ == "__main__":
     test_valid_scene_stripped_before_tts()
     test_streaming_unclosed_scene_never_leaks()
     test_malformed_json_still_stripped_cleanly()
     test_partial_tag_tail_stripped()
     test_fenced_json_inside_scene()
-    print("ALL <scene> STRIPPING UNIT TESTS PASSED (5/5).")
+    test_procedural_escaped_js_draw_scene_level()
+    test_procedural_per_beat_escaped_js_and_streaming()
+    print("ALL <scene> STRIPPING UNIT TESTS PASSED (7/7).")

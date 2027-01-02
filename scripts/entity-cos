@@ -79,6 +79,10 @@ PROACTIVE_GATE_PATH = COS_DIR / "proactive_gate.json"
 T3_DB_PATH = HOME / ".t3/userdata/statev2.sqlite"
 MODEL_MD_PATH = HOME / "Cloud/Documents/_state/MODEL.md"
 STATE_MD_PATH = HOME / "Cloud/Documents/_state/STATE.md"
+VISION_DIR = ENTITY_DIR / "vision"
+ROOM_DELTAS_JSONL_PATH = VISION_DIR / "room_deltas.jsonl"
+ROOM_MAP_JSON_PATH = VISION_DIR / "room_map.json"
+ROOM_UPDATE_MAX_DELTAS = 3
 HEALTH_LOG_PATH = HOME / "Documents/05_Personal/Health/data/ledger/health-log.log"
 DAILY_PLAN_PATH = HOME / "Documents/05_Personal/Health/plan/daily-plan.md"
 ENTITY_REPO = HOME / "Documents/entity"
@@ -116,6 +120,7 @@ SPOKEN RULES (CRISP, NATURAL CHIEF-OF-STAFF VOICE):
 - `[PROACTIVE_PUSH]`: already triaged on the explicit push list. ALWAYS speak ONE crisp, natural 1-sentence alert (who/what + key detail); NEVER reply `NO_REPLY`.
 - `[AMBIENT_HEARTBEAT]`: reply `NO_REPLY` unless genuinely valuable right now; else 1 crisp sentence.
 - `[VOICE]`: answer concisely; reply `NO_REPLY` only for side conversations not addressed to you.
+- `[ROOM_UPDATE]`: compact room-watcher metadata (camera, region, bbox, crop path); call `read_file` on the crop path only if Aryan asks what visually changed.
 - `[INTERRUPTED; Aryan heard: ...]`: continue from what he heard without repeating.
 
 Reply with: Ready."""
@@ -960,6 +965,143 @@ def fast_auto_recall(
         return header + "\n" + "\n".join(lines), elapsed_ms
     except Exception:
         return "", (time.perf_counter() - t0) * 1000.0
+
+
+_ROOM_QUERY_RE = re.compile(
+    r"\b(?:what\s+changed|in\s+(?:the|my)\s+room|room\s+(?:map|state|delta|deltas|camera|layout|watch)|"
+    r"on\s+my\s+desk|look\s+(?:at|around)|check\s+(?:the\s+)?(?:room|desk|camera|printer))\b",
+    re.IGNORECASE,
+)
+
+
+def format_room_region(norm_bbox: list[int] | tuple[int, ...] | None) -> str:
+    """Map normalized 0..1000 [x1, y1, x2, y2] bbox to a compact 3x3 region label."""
+    if not norm_bbox or len(norm_bbox) != 4:
+        return "frame"
+    try:
+        x1, y1, x2, y2 = (float(v) for v in norm_bbox)
+    except (TypeError, ValueError):
+        return "frame"
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+    horiz = "left" if cx < 333.3 else ("right" if cx > 666.6 else "center")
+    vert = "top" if cy < 333.3 else ("bottom" if cy > 666.6 else "mid")
+    if vert == "mid" and horiz == "center":
+        return "center"
+    return f"{vert}-{horiz}"
+
+
+def _read_room_deltas_tail(deltas_path: Path, max_lines: int = 40) -> list[dict[str, Any]]:
+    if not deltas_path.exists():
+        return []
+    try:
+        raw = deltas_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+    events: list[dict[str, Any]] = []
+    for line in raw[-max_lines:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                events.append(obj)
+        except ValueError:
+            continue
+    return events
+
+
+def latest_room_delta_ts(deltas_path: Path = ROOM_DELTAS_JSONL_PATH) -> float:
+    """Return the latest numeric timestamp in room_deltas.jsonl (0.0 if absent/empty)."""
+    events = _read_room_deltas_tail(deltas_path, max_lines=20)
+    best = 0.0
+    for ev in events:
+        try:
+            ts = float(ev.get("ts") or 0.0)
+            if ts > best:
+                best = ts
+        except (TypeError, ValueError):
+            continue
+    return best
+
+
+def _format_room_delta_line(ev: dict[str, Any]) -> str:
+    iso = str(ev.get("iso") or "").strip() or "unknown"
+    cam = str(ev.get("camera") or "cam").strip()
+    bbox = ev.get("norm_bbox")
+    region = format_room_region(bbox if isinstance(bbox, list) else None)
+    bbox_s = f"[{','.join(str(int(v)) for v in bbox)}]" if isinstance(bbox, list) and len(bbox) == 4 else "-"
+    ratio = ev.get("changed_ratio")
+    area_s = f"{float(ratio) * 100.0:.1f}%" if isinstance(ratio, (int, float)) else "-"
+    crop = str(ev.get("crop") or "").strip()
+    return f"- {iso} cam={cam} region={region} bbox={bbox_s} area={area_s} crop={crop}"
+
+
+def build_room_update_block(
+    last_seen_ts: float,
+    *,
+    utterance: str = "",
+    deltas_path: Path = ROOM_DELTAS_JSONL_PATH,
+    room_map_path: Path = ROOM_MAP_JSON_PATH,
+    max_deltas: int = ROOM_UPDATE_MAX_DELTAS,
+) -> tuple[str, float]:
+    """
+    Token-efficient [ROOM_UPDATE] builder:
+      - Returns ("", last_seen_ts) when no new settled delta occurred and utterance isn't asking about the room (0 tokens).
+      - When new settled delta(s) exist (ts > last_seen_ts): returns compact metadata block + advances watermark.
+      - When Aryan asks about the room with no new deltas: returns compact on-demand room state snapshot.
+    """
+    events = _read_room_deltas_tail(deltas_path, max_lines=40)
+    new_events: list[dict[str, Any]] = []
+    for ev in events:
+        if ev.get("changed") is False:
+            continue
+        try:
+            ts = float(ev.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if ts > last_seen_ts:
+            new_events.append(ev)
+
+    if new_events:
+        selected = new_events[-max_deltas:]
+        new_watermark = max(last_seen_ts, *(float(ev.get("ts") or 0.0) for ev in new_events))
+        lines = [_format_room_delta_line(ev) for ev in selected]
+        block = "[ROOM_UPDATE]\n" + "\n".join(lines) + "\n(read_file crop only if asked what changed)"
+        return block, new_watermark
+
+    if not utterance or not _ROOM_QUERY_RE.search(utterance):
+        return "", last_seen_ts
+
+    # On-demand room snapshot when Aryan explicitly asks about the room
+    snap_lines: list[str] = []
+    if room_map_path.exists():
+        try:
+            rmap = json.loads(room_map_path.read_text(encoding="utf-8"))
+            dims = rmap.get("dimensions_m") or {}
+            dim_s = (
+                f"{dims.get('width')}x{dims.get('depth')}x{dims.get('height')}m"
+                if dims.get("width")
+                else "uncalibrated"
+            )
+            anchors = rmap.get("anchors") or []
+            snap_lines.append(
+                f"room={rmap.get('room_id', 'main_room')} dims={dim_s} anchors={len(anchors)} map={room_map_path}"
+            )
+        except Exception:
+            pass
+
+    if events:
+        last_ev = events[-1]
+        snap_lines.append("latest_delta: " + _format_room_delta_line(last_ev).lstrip("- "))
+        settled = str(last_ev.get("settled_frame") or "").strip()
+        if settled:
+            snap_lines.append(f"settled_frame={settled}")
+
+    if not snap_lines:
+        return "", last_seen_ts
+    return "[ROOM_UPDATE on-demand]\n" + "\n".join(snap_lines), last_seen_ts
 
 
 def load_living_context(
@@ -2819,6 +2961,7 @@ class EntityCosDaemon:
         self.last_board_to_cos = ""
         self.last_model_mtime = MODEL_MD_PATH.stat().st_mtime if MODEL_MD_PATH.exists() else 0.0
         self.last_pinned_mtime = PINNED_PATH.stat().st_mtime if PINNED_PATH.exists() else 0.0
+        self.last_room_delta_ts = latest_room_delta_ts(ROOM_DELTAS_JSONL_PATH)
         self.last_model_refresh_attempt = 0.0
         self.turn_log = CosTurnLog()
         self._progress_ack_idx = 0
@@ -3353,6 +3496,24 @@ class EntityCosDaemon:
             print(f"[cos] auto-recall: {hits} hit(s) in {elapsed_ms:.1f}ms", file=sys.stderr, flush=True)
         return blk
 
+    def _room_delta_block(
+        self,
+        utterance: str = "",
+        deltas_path: Path = ROOM_DELTAS_JSONL_PATH,
+        room_map_path: Path = ROOM_MAP_JSON_PATH,
+    ) -> str:
+        """Return compact [ROOM_UPDATE] ONLY on new settled deltas or explicit room queries (0 tokens when still)."""
+        last_ts = float(getattr(self, "last_room_delta_ts", 0.0))
+        blk, new_ts = build_room_update_block(
+            last_ts,
+            utterance=utterance,
+            deltas_path=deltas_path,
+            room_map_path=room_map_path,
+        )
+        if new_ts > last_ts:
+            self.last_room_delta_ts = new_ts
+        return blk
+
     def maybe_refresh_model(
         self,
         now_ts: float | None = None,
@@ -3539,6 +3700,9 @@ class EntityCosDaemon:
                 r_blk = self._auto_recall_block(utterance)
                 if r_blk:
                     extra_blocks.append(r_blk)
+                rm_blk = self._room_delta_block(utterance)
+                if rm_blk:
+                    extra_blocks.append(rm_blk)
                 with self.pending_proactive_lock:
                     if self.pending_proactive:
                         ev_lines = [
@@ -4000,6 +4164,7 @@ class EntityCosDaemon:
                                 daemon._board_delta_block(),
                                 daemon._pinned_delta_block(),
                                 daemon._auto_recall_block(heard),
+                                daemon._room_delta_block(heard),
                             )
                             if blk
                         ]
@@ -4076,6 +4241,7 @@ class EntityCosDaemon:
                             daemon._board_delta_block(),
                             daemon._pinned_delta_block(),
                             daemon._auto_recall_block(txt),
+                            daemon._room_delta_block(txt),
                         )
                         if blk
                     ]

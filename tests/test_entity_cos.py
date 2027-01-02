@@ -968,6 +968,94 @@ class TestEntityCos(unittest.TestCase):
             time.sleep(0.11)
             self.assertEqual([e for e in face_events2 if "say" in e], [])
 
+    def test_room_update_zero_delta_and_new_delta_injection(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            deltas_path = tmp / "room_deltas.jsonl"
+            room_map_path = tmp / "room_map.json"
+            room_map_path.write_text(
+                json.dumps(
+                    {
+                        "room_id": "main_room",
+                        "dimensions_m": {"width": 3.5, "depth": 4.0, "height": 2.4},
+                        "anchors": [{"id": "desk0", "kind": "furniture"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Zero deltas + normal utterance -> 0 tokens ("")
+            blk, wm = entity_cos.build_room_update_block(
+                0.0,
+                utterance="What is on my calendar today?",
+                deltas_path=deltas_path,
+                room_map_path=room_map_path,
+            )
+            self.assertEqual(blk, "")
+            self.assertEqual(wm, 0.0)
+
+            # 2. Seed an existing historical delta and initialize daemon watermark
+            ev1 = {
+                "ts": 1000.0,
+                "iso": "2027-01-02 00:10:00",
+                "camera": "mac",
+                "changed": True,
+                "changed_ratio": 0.085,
+                "norm_bbox": [680, 380, 920, 620],
+                "crop": str(tmp / "delta_1.jpg"),
+                "settled_frame": str(tmp / "settled_mac.jpg"),
+            }
+            deltas_path.write_text(json.dumps(ev1) + "\n", encoding="utf-8")
+
+            board = entity_cos.T3Board(t3_db=tmp / "missing_t3.sqlite", board_db=tmp / "board.sqlite")
+            daemon = entity_cos.EntityCosDaemon(cos=None, board=board, face_bin="/bin/true")
+            daemon.last_room_delta_ts = entity_cos.latest_room_delta_ts(deltas_path)
+            self.assertEqual(daemon.last_room_delta_ts, 1000.0)
+
+            # No new delta since watermark + normal utterance -> 0 tokens
+            self.assertEqual(
+                daemon._room_delta_block("How are my builds?", deltas_path=deltas_path, room_map_path=room_map_path),
+                "",
+            )
+
+            # 3. Append a NEW settled delta -> injected ONCE with compact metadata
+            ev2 = {
+                "ts": 1015.5,
+                "iso": "2027-01-02 00:10:15",
+                "camera": "mac",
+                "changed": True,
+                "changed_ratio": 0.123,
+                "norm_bbox": [100, 120, 260, 280],
+                "crop": str(tmp / "delta_2.jpg"),
+                "settled_frame": str(tmp / "settled_mac.jpg"),
+            }
+            with deltas_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(ev2) + "\n")
+
+            blk2 = daemon._room_delta_block("Check my email", deltas_path=deltas_path, room_map_path=room_map_path)
+            self.assertIn("[ROOM_UPDATE]", blk2)
+            self.assertIn("cam=mac", blk2)
+            self.assertIn("region=top-left", blk2)
+            self.assertIn("bbox=[100,120,260,280]", blk2)
+            self.assertIn(str(tmp / "delta_2.jpg"), blk2)
+            self.assertEqual(daemon.last_room_delta_ts, 1015.5)
+
+            # Immediately subsequent turn with no new delta -> 0 tokens again
+            self.assertEqual(
+                daemon._room_delta_block("And what about Slack?", deltas_path=deltas_path, room_map_path=room_map_path),
+                "",
+            )
+
+            # 4. On-demand room query with no new delta -> compact room snapshot
+            blk_ondemand = daemon._room_delta_block(
+                "Hey, what changed in my room?",
+                deltas_path=deltas_path,
+                room_map_path=room_map_path,
+            )
+            self.assertIn("[ROOM_UPDATE on-demand]", blk_ondemand)
+            self.assertIn("dims=3.5x4.0x2.4m", blk_ondemand)
+            self.assertIn(str(tmp / "delta_2.jpg"), blk_ondemand)
+
 
 if __name__ == "__main__":
     unittest.main()

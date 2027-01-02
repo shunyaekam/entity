@@ -22,9 +22,11 @@ import math
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -637,6 +639,7 @@ def evaluate_room_delta(
     crop_path = vision_dir / "deltas" / f"delta_{ts_tag}_{cam}.jpg"
     bbox = norm_bbox or (0, 0, 1000, 1000)
     _save_delta_crop(frame_bgr, bbox, crop_path)
+    _prune_old_delta_crops(vision_dir / "deltas", max_keep=200)
     _atomic_write_jpg(settled_path, frame_bgr, quality=85)
 
     event = {
@@ -678,6 +681,36 @@ def evaluate_room_delta(
     return event
 
 
+def _prune_old_delta_crops(deltas_dir: Path, max_keep: int = 200) -> None:
+    """Keep deltas_dir bounded on disk without touching recent crops."""
+    if max_keep <= 0 or not deltas_dir.exists():
+        return
+    try:
+        files = sorted(deltas_dir.glob("delta_*.jpg"), key=lambda p: p.stat().st_mtime)
+        excess = len(files) - max_keep
+        for old in files[: max(0, excess)]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def is_mac_lid_closed() -> bool:
+    """Return True if macOS reports the MacBook lid is closed (clamshell mode)."""
+    try:
+        proc = subprocess.run(
+            ["/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState", "-d", "4"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        return '"AppleClamshellState" = Yes' in (proc.stdout or "")
+    except Exception:
+        return False
+
+
 def watch_room_delta(
     camera_id: str,
     grab_frame: Callable[[], np.ndarray],
@@ -688,10 +721,17 @@ def watch_room_delta(
     ratio_threshold: float = 0.025,
     max_checks: int = 0,
     vision_dir: Path = VISION_DIR,
+    is_paused: Optional[Callable[[], bool]] = None,
+    pause_sleep_s: float = 15.0,
+    max_backoff_s: float = 60.0,
+    stop_event: Optional[threading.Event] = None,
 ) -> int:
     """
     Low-energy watch loop:
-      - Samples at `interval_s` (~0.3ms CPU per check).
+      - Samples at `interval_s` (~0.3ms CPU per diff check, 0 tokens).
+      - Pauses cleanly when `is_paused()` is True (e.g. MacBook lid closed).
+      - Handles transient camera errors (busy / unplugged / permission) with
+        exponential backoff and rate-limited logging instead of tight crash loops.
       - Ignores transient motion (e.g. walking past); only emits a delta once the scene
         differs from `settled/<cam>.jpg` AND stays internally still for `settle_s` seconds.
     """
@@ -700,10 +740,70 @@ def watch_room_delta(
     prev_gray: Optional[np.ndarray] = None
     still_since: Optional[float] = None
     checks = 0
+    consecutive_errors = 0
+    last_err_msg = ""
+    last_err_log_ts = 0.0
+    was_paused = False
 
-    while True:
+    stopper = stop_event if stop_event is not None else threading.Event()
+    if stop_event is None and threading.current_thread() is threading.main_thread():
+        def _handle_stop(_sig: int, _frame: Any) -> None:
+            stopper.set()
+
+        signal.signal(signal.SIGINT, _handle_stop)
+        signal.signal(signal.SIGTERM, _handle_stop)
+
+    while not stopper.is_set():
         t_loop = time.monotonic()
-        frame = grab_frame()
+
+        if is_paused is not None:
+            try:
+                paused = bool(is_paused())
+            except Exception:
+                paused = False
+            if paused:
+                if not was_paused:
+                    print(f"[room-delta] {cam} paused (lid closed / inactive)", flush=True)
+                    was_paused = True
+                prev_gray = None
+                still_since = None
+                checks += 1
+                if max_checks and checks >= max_checks:
+                    break
+                stopper.wait(max(0.05, pause_sleep_s))
+                continue
+            if was_paused:
+                print(f"[room-delta] {cam} resumed", flush=True)
+                was_paused = False
+
+        try:
+            frame = grab_frame()
+            if frame is None or getattr(frame, "size", 0) == 0:
+                raise RuntimeError(f"Empty frame from camera '{cam}'")
+        except Exception as exc:
+            consecutive_errors += 1
+            prev_gray = None
+            still_since = None
+            checks += 1
+            err_msg = str(exc) or type(exc).__name__
+            backoff_s = min(max_backoff_s, max(interval_s, 5.0) * (2 ** min(consecutive_errors - 1, 4)))
+            if err_msg != last_err_msg or (t_loop - last_err_log_ts) >= 300.0:
+                print(
+                    f"[room-delta] {cam} capture unavailable ({err_msg}); backing off {backoff_s:.1f}s",
+                    flush=True,
+                )
+                last_err_msg = err_msg
+                last_err_log_ts = t_loop
+            if max_checks and checks >= max_checks:
+                break
+            stopper.wait(max(0.05, backoff_s))
+            continue
+
+        if consecutive_errors > 0:
+            print(f"[room-delta] {cam} recovered after {consecutive_errors} error(s)", flush=True)
+            consecutive_errors = 0
+            last_err_msg = ""
+
         checks += 1
 
         if not settled_path.exists():
@@ -743,5 +843,5 @@ def watch_room_delta(
             break
         sleep_s = interval_s - (time.monotonic() - t_loop)
         if sleep_s > 0:
-            time.sleep(sleep_s)
+            stopper.wait(sleep_s)
     return 0

@@ -66,6 +66,7 @@ from entity_vision_room import (
     ROOM_MAP_JSON,
     evaluate_room_delta,
     ingest_room,
+    is_mac_lid_closed,
     load_room_map,
     set_room_anchor,
     watch_room_delta,
@@ -655,10 +656,44 @@ def cmd_room(args: argparse.Namespace) -> int:
             return 0
 
         if args.watch:
-            def _grab() -> np.ndarray:
-                fr, _ = grab_single_frame(args.source, width=args.width, height=args.height)
-                return fr
+            cached_src: dict[str, Any] = {"src": None}
 
+            def _grab() -> np.ndarray:
+                net = resolve_network_camera(args.source)
+                if net is not None:
+                    fr, _ = capture_network_frame(net[0], net[1])
+                    return fr
+                if cached_src["src"] is None:
+                    src_val, _lbl = resolve_camera_source(args.source)
+                    cached_src["src"] = src_val
+                cap = cv2.VideoCapture(cached_src["src"])
+                if not cap.isOpened():
+                    cached_src["src"] = None
+                    raise RuntimeError(f"Camera unavailable or busy: {args.source!r}")
+                try:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+                    frame_out = None
+                    # Lightweight 2-frame auto-exposure warmup + 1 capture (no ffmpeg per tick)
+                    for _ in range(3):
+                        ok, fr = cap.read()
+                        if ok and fr is not None and fr.size > 0:
+                            frame_out = fr
+                        time.sleep(0.04)
+                    if frame_out is None:
+                        cached_src["src"] = None
+                        raise RuntimeError(f"Failed to read frame from camera: {args.source!r}")
+                    return frame_out
+                finally:
+                    cap.release()
+
+            src_low = args.source.strip().lower()
+            pause_fn = is_mac_lid_closed if src_low in ("mac", "auto", "0") else None
+            print(
+                f"[room-delta] watching source={args.source} interval={args.interval}s "
+                f"settle={args.settle_s}s mad>={args.mad_threshold} ratio>={args.ratio_threshold:.1%}",
+                flush=True,
+            )
             return watch_room_delta(
                 args.source,
                 _grab,
@@ -667,6 +702,7 @@ def cmd_room(args: argparse.Namespace) -> int:
                 mad_threshold=args.mad_threshold,
                 ratio_threshold=args.ratio_threshold,
                 max_checks=args.max_checks,
+                is_paused=pause_fn,
             )
 
         try:

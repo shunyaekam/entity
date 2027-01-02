@@ -147,9 +147,9 @@ class StateHub:
             st = self.scene_path.stat()
             sig = (st.st_mtime_ns, st.st_size)
             if sig != self._scene_sig:
-                self._scene_sig = sig
                 sc = _read_json(self.scene_path)
                 if sc is not None:
+                    self._scene_sig = sig
                     self._scene = sc
                     self._scene_mtime_ms = int(sc.get("_emitted_at_ms") or (st.st_mtime * 1000))
                     changed = True
@@ -165,30 +165,31 @@ class StateHub:
             st = self.tts_path.stat()
             sig = (st.st_mtime_ns, st.st_size)
             if sig != self._tts_sig:
-                self._tts_sig = sig
                 sync = _read_json(self.tts_path)
-                if sync is not None and not is_filler_ack(sync):
-                    tid = sync.get("turn_id")
-                    state = str(sync.get("state") or "idle").lower()
-                    # Clear stale scene if a new non-ack spoken turn begins without a fresh scene
-                    if (
-                        tid is not None
-                        and tid != self._active_turn_id
-                        and state == "speaking"
-                    ):
-                        self._active_turn_id = tid
-                        started = int(sync.get("started_at_ms") or 0)
+                if sync is not None:
+                    self._tts_sig = sig
+                    if not is_filler_ack(sync):
+                        tid = sync.get("turn_id")
+                        state = str(sync.get("state") or "idle").lower()
+                        # Clear stale scene if a new non-ack spoken turn begins without a fresh scene
                         if (
-                            self._scene is not None
-                            and started > 0
-                            and self._scene_mtime_ms > 0
-                            and (started - self._scene_mtime_ms) > 3500
+                            tid is not None
+                            and tid != self._active_turn_id
+                            and state == "speaking"
                         ):
-                            self._scene = None
-                    elif tid is not None and self._active_turn_id is None:
-                        self._active_turn_id = tid
-                    self._sync = sync
-                    changed = True
+                            self._active_turn_id = tid
+                            started = int(sync.get("started_at_ms") or 0)
+                            if (
+                                self._scene is not None
+                                and started > 0
+                                and self._scene_mtime_ms > 0
+                                and (started - self._scene_mtime_ms) > 3500
+                            ):
+                                self._scene = None
+                        elif tid is not None and self._active_turn_id is None:
+                            self._active_turn_id = tid
+                        self._sync = sync
+                        changed = True
         except OSError:
             pass
 
@@ -197,9 +198,9 @@ class StateHub:
             st = self.partial_path.stat()
             sig = (st.st_mtime_ns, st.st_size)
             if sig != self._partial_sig:
-                self._partial_sig = sig
                 up = _read_json(self.partial_path)
                 if up is not None:
+                    self._partial_sig = sig
                     self._user_partial = up
                     changed = True
         except OSError:
@@ -355,22 +356,43 @@ html, body {
 #you-ribbon.live #you-text { color: rgba(225, 242, 234, 0.88); }
 @keyframes pulseDot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.8); } }
 #caption {
-  min-height: 36px; max-width: min(1080px, 88vw);
+  min-height: 38px; max-width: min(1080px, 88vw);
   display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center;
-  gap: 4px 7px; text-align: center; padding-bottom: 4px;
-  font-size: clamp(18px, 1.45vw, 22px); line-height: 1.48; font-weight: 450;
+  gap: 5px 8px; text-align: center; padding: 4px 0 6px;
+  font-size: clamp(18px, 1.45vw, 22px); line-height: 1.5; font-weight: 500;
 }
-.w { color: rgba(195, 214, 234, 0.30); transition: color 70ms linear, text-shadow 70ms linear; }
+.w {
+  position: relative; display: inline-block;
+  color: rgba(195, 214, 234, 0.30);
+  transform: translate3d(0, 0, 0) scale(1);
+  transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1), color 90ms ease, text-shadow 90ms ease;
+  will-change: transform, color;
+}
+.w::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -3px; height: 2px; border-radius: 2px;
+  background: transparent; transform: scaleX(0); transform-origin: center;
+  transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1), background-color 90ms ease;
+}
 .w.spoken { color: rgba(232, 241, 250, 0.84); }
 .w.active {
-  color: #ffffff; font-weight: 600;
-  text-shadow: 0 0 18px rgba(88, 196, 221, 0.85), 0 0 4px rgba(88, 196, 221, 0.9);
-  border-bottom: 2px solid var(--cyan); padding-bottom: 1px;
+  color: #ffffff;
+  transform: translate3d(0, -2.5px, 0) scale(1.045);
+  text-shadow: 0 0 18px rgba(88, 196, 221, 0.88), 0 0 4px rgba(88, 196, 221, 0.92);
+}
+.w.active::after {
+  background: var(--cyan);
+  box-shadow: 0 0 10px rgba(88, 196, 221, 0.85);
+  transform: scaleX(1);
 }
 .w.frozen {
-  color: #ffffff; font-weight: 600;
-  text-shadow: 0 0 18px rgba(240, 108, 100, 0.9);
-  border-bottom: 2px solid var(--coral); padding-bottom: 1px;
+  color: #ffffff;
+  transform: translate3d(0, -2px, 0) scale(1.03);
+  text-shadow: 0 0 18px rgba(240, 108, 100, 0.92);
+}
+.w.frozen::after {
+  background: var(--coral);
+  box-shadow: 0 0 10px rgba(240, 108, 100, 0.85);
+  transform: scaleX(1);
 }
 </style>
 </head>
@@ -405,7 +427,12 @@ html, body {
     }
     return false;
   };
-  const col = c => PALETTE[String(c || '').toLowerCase()] || (c && c.startsWith('#') ? c : PALETTE.cyan);
+  const safeNum = (v, fb = 0) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fb;
+  };
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const col = c => PALETTE[String(c || '').toLowerCase()] || (typeof c === 'string' && c.startsWith('#') ? c : PALETTE.cyan);
   const DEFAULT_SYNC_LEAD_MS = 75;
   let syncLeadMs = (() => {
     try {
@@ -476,6 +503,7 @@ html, body {
 
   let W = 0, H = 0, DPR = 1, toastTimer = null;
   const morphCache = new Map();
+  let lastPlacedRects = [];
   const INTERACT = { hoverX: null, hoverY: null, down: false, dragging: false, dragStartX: 0, dragStartPhase: 0, phaseOffset: 0, lastPlot: null, lastCurves: [] };
 
   function showToast(msg) {
@@ -486,8 +514,11 @@ html, body {
   }
 
   function resize() {
-    DPR = Math.min(2, window.devicePixelRatio || 1);
-    W = window.innerWidth; H = window.innerHeight;
+    const nextDpr = Math.min(2, window.devicePixelRatio || 1);
+    const nextW = Math.max(320, window.innerWidth || 1280);
+    const nextH = Math.max(240, window.innerHeight || 720);
+    if (nextDpr === DPR && nextW === W && nextH === H && canvas.width === Math.round(nextW * nextDpr)) return;
+    DPR = nextDpr; W = nextW; H = nextH;
     canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   }
@@ -537,16 +568,29 @@ html, body {
   function computeWordIdx(playedMs, durMs) {
     if (!SM.words.length) return -1;
     const wt = SM.wordTimings;
-    if (Array.isArray(wt) && wt.length === SM.words.length) {
-      if (playedMs < wt[0][1]) return 0;
-      for (let i = 0; i < wt.length; i++) {
-        const s = Number(wt[i][1]), e = Number(wt[i][2]);
-        if (playedMs >= s && playedMs < e) return i;
-        if (i + 1 < wt.length && playedMs >= e && playedMs < Number(wt[i + 1][1])) return i;
+    if (Array.isArray(wt) && wt.length > 0) {
+      let wtIdx = -1;
+      const firstStart = safeNum(wt[0] && wt[0][1], 0);
+      if (playedMs < firstStart) {
+        wtIdx = 0;
+      } else {
+        for (let i = 0; i < wt.length; i++) {
+          const s = safeNum(wt[i] && wt[i][1], 0);
+          const e = Math.max(s, safeNum(wt[i] && wt[i][2], s + 1));
+          if (playedMs >= s && playedMs < e) { wtIdx = i; break; }
+          if (i + 1 < wt.length) {
+            const nextS = safeNum(wt[i + 1] && wt[i + 1][1], e);
+            if (playedMs >= e && playedMs < nextS) { wtIdx = i; break; }
+          }
+        }
+        if (wtIdx < 0) wtIdx = wt.length - 1;
       }
-      return wt.length - 1;
+      if (wt.length === SM.words.length) return wtIdx;
+      // Graceful proportional mapping when punctuation tokenization differs by 1-2 tokens
+      const mapped = Math.floor((wtIdx / Math.max(1, wt.length)) * SM.words.length);
+      return clamp(mapped, 0, SM.words.length - 1);
     }
-    const frac = Math.max(0, Math.min(1, playedMs / Math.max(1, durMs)));
+    const frac = clamp(playedMs / Math.max(1, durMs), 0, 1);
     for (let i = 0; i < SM.wordEnds.length; i++) {
       if (frac <= SM.wordEnds[i]) return i;
     }
@@ -656,32 +700,47 @@ html, body {
     const prevState = SM.state;
     const rawState = String(sync.state || 'idle').toLowerCase();
     const tid = sync.turn_id ?? 0;
-    const cidx = Number(sync.chunk_idx ?? 0);
+    const cidx = safeNum(sync.chunk_idx, 0);
     const ctext = String(sync.chunk_text || '');
-    const playedMs = Math.max(0, Number(sync.played_ms ?? 0));
-    const durMs = Math.max(1, Number(sync.audio_duration_ms ?? 1));
+    const rawPlayedMs = Math.max(0, safeNum(sync.played_ms, 0));
+    const durMs = Math.max(1, safeNum(sync.audio_duration_ms, 1));
+    // Compensate for bounded file/SSE delivery lag when speaking
+    const updatedAtMs = safeNum(sync.updated_at_ms, 0);
+    const deliveryLagMs = (rawState === 'speaking' && updatedAtMs > 0)
+      ? clamp(Date.now() - updatedAtMs, 0, 500)
+      : 0;
+    const playedMs = Math.min(durMs, rawPlayedMs + deliveryLagMs);
     const sameChunk = (tid === SM.turnId && cidx === SM.chunkIdx && ctext === SM.chunkText);
     const enteringSpeaking = (rawState === 'speaking' && prevState !== 'SPEAKING');
-    const clockRestarted = (rawState === 'speaking' && playedMs + 250 < SM.anchorPlayedMs);
+    const clockRestarted = (rawState === 'speaking' && rawPlayedMs + 250 < SM.anchorPlayedMs);
+    const nowPerf = performance.now();
 
     if (!sameChunk || enteringSpeaking || clockRestarted) {
       SM.turnId = tid;
       SM.chunkIdx = cidx;
       SM.wordIdx = -1;
-      SM.wordTimings = Array.isArray(sync.word_timings) ? sync.word_timings : null;
+      SM.wordTimings = Array.isArray(sync.word_timings) && sync.word_timings.length ? sync.word_timings : null;
       SM.anchorPlayedMs = playedMs;
       SM.anchorDurationMs = durMs;
-      SM.anchorPerfMs = performance.now();
+      SM.anchorPerfMs = nowPerf;
       if (!sameChunk) rebuildCaptionDOM(ctext);
     } else {
       if (Array.isArray(sync.word_timings) && sync.word_timings.length) {
         SM.wordTimings = sync.word_timings;
       }
-      // Strictly monotonic clock anchor within the same chunk
-      if (playedMs >= SM.anchorPlayedMs) {
+      // Always accept streaming duration growth
+      if (durMs > SM.anchorDurationMs) SM.anchorDurationMs = durMs;
+      // Smooth monotonic clock resync without backwards micro-stalls
+      const curEst = Math.min(SM.anchorDurationMs, SM.anchorPlayedMs + Math.max(0, nowPerf - SM.anchorPerfMs));
+      if (playedMs >= curEst) {
         SM.anchorPlayedMs = playedMs;
-        SM.anchorDurationMs = durMs;
-        SM.anchorPerfMs = performance.now();
+        SM.anchorDurationMs = Math.max(SM.anchorDurationMs, durMs);
+        SM.anchorPerfMs = nowPerf;
+      } else if (curEst - playedMs > 260 && rawState === 'speaking') {
+        // Large genuine drift: softly re-anchor halfway to avoid visible jump or stall
+        SM.anchorPlayedMs = playedMs + (curEst - playedMs) * 0.45;
+        SM.anchorDurationMs = Math.max(SM.anchorDurationMs, durMs);
+        SM.anchorPerfMs = nowPerf;
       }
     }
 
@@ -767,11 +826,12 @@ html, body {
 
   // --- 3B1B Canvas Renderer ---
   function stageBox() {
-    const left = Math.max(44, W * 0.06);
-    const right = W - Math.max(44, W * 0.06);
-    const top = 64;
+    const padX = Math.max(52, W * 0.055);
+    const left = padX;
+    const right = W - padX;
+    const top = 66;
     const hudH = elHud ? Math.ceil(elHud.getBoundingClientRect().height) : 140;
-    const bot = Math.max(top + 180, H - Math.max(146, hudH + 18));
+    const bot = Math.max(top + 180, H - Math.max(150, hudH + 22));
     return { left, right, top, bot, w: Math.max(200, right - left), h: Math.max(160, bot - top) };
   }
 
@@ -780,22 +840,51 @@ html, body {
     const beats = Array.isArray(SM.scene.beats) ? SM.scene.beats : [{ ops: SM.scene.ops || [] }];
     const upto = Math.min(beats.length - 1, Math.max(0, SM.beatIdx));
     const byId = new Map();
-    const list = [];
+    const bySlot = new Map();
+    let list = [];
+    const singletonSlot = op => {
+      if (op.op === 'axes' || op.op === 'compare' || op.op === 'black_hole' || op.op === 'gravity_lens') {
+        return `slot:${op.op}`;
+      }
+      if (op.op === 'eq') {
+        const y = safeNum(op.y, 0.12);
+        return `slot:eq:${y < 0.35 ? 'top' : (y > 0.65 ? 'bot' : 'mid')}`;
+      }
+      if (op.op === 'callout') {
+        const y = safeNum(op.y, 0.88);
+        return `slot:callout:${y < 0.35 ? 'top' : (y > 0.65 ? 'bot' : 'mid')}`;
+      }
+      return null;
+    };
     for (let b = 0; b <= upto; b++) {
-      const ops = Array.isArray(beats[b] && beats[b].ops) ? beats[b].ops : [];
+      const beatObj = beats[b];
+      if (beatObj && (beatObj.clear || beatObj.replace)) {
+        byId.clear();
+        bySlot.clear();
+        list = [];
+      }
+      const ops = Array.isArray(beatObj && beatObj.ops) ? beatObj.ops : [];
       for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         if (!op || typeof op !== 'object') continue;
         if (op.id) {
           if (byId.has(op.id)) {
             const idx = byId.get(op.id);
-            list[idx] = Object.assign({}, list[idx], op);
+            list[idx] = Object.assign({}, list[idx], op, { _key: `id:${op.id}` });
           } else {
             byId.set(op.id, list.length);
-            list.push(Object.assign({}, op));
+            list.push(Object.assign({}, op, { _key: `id:${op.id}` }));
           }
         } else {
-          list.push(Object.assign({}, op, { _key: `${b}:${i}:${op.op}` }));
+          const slot = singletonSlot(op);
+          if (slot && bySlot.has(slot)) {
+            const idx = bySlot.get(slot);
+            list[idx] = Object.assign({}, op, { _key: slot });
+          } else {
+            const key = slot || `${b}:${i}:${op.op}`;
+            if (slot) bySlot.set(slot, list.length);
+            list.push(Object.assign({}, op, { _key: key }));
+          }
         }
       }
     }
@@ -803,35 +892,87 @@ html, body {
   }
 
   function morphOp(p, dt) {
-    const key = p.id || p._key || `${p.op}:${p.label || p.text || p.fn || ''}`;
+    const key = p._key || p.id || `${p.op}:${p.label || p.text || p.fn || ''}`;
     let st = morphCache.get(key);
-    const fields = ['x','y','x1','y1','x2','y2','r','amp','freq','phase'];
-    if (!st) {
-      st = { prog: { v: 0, vel: 0 } };
-      for (const f of fields) st[f] = { v: p[f], vel: 0 };
+    const fields = ['x','y','x1','y1','x2','y2','r','amp','freq','phase','left_val','right_val'];
+    if (!st || st._op !== p.op) {
+      st = { _op: p.op, prog: { v: 0, vel: 0 } };
+      for (const f of fields) {
+        const nv = (p[f] !== undefined && p[f] !== null) ? Number(p[f]) : undefined;
+        st[f] = { v: Number.isFinite(nv) ? nv : undefined, vel: 0 };
+      }
       morphCache.set(key, st);
     }
     const stepDt = dt > 0 ? dt : 0;
-    stepSpring(st.prog, 1, stepDt, 6.4);
+    stepSpring(st.prog, 1, stepDt, 6.8);
     for (const f of fields) {
-      if (typeof p[f] === 'number') stepSpring(st[f], p[f], stepDt, 9.5);
+      const nv = (p[f] !== undefined && p[f] !== null) ? Number(p[f]) : NaN;
+      if (Number.isFinite(nv)) stepSpring(st[f], nv, stepDt, 9.5);
     }
-    const out = Object.assign({}, p, { _prog: Math.max(0, Math.min(1, st.prog.v)) });
-    for (const f of fields) if (typeof st[f].v === 'number') out[f] = st[f].v;
+    const out = Object.assign({}, p, { _key: key, _prog: clamp(st.prog.v, 0, 1) });
+    for (const f of fields) if (typeof st[f].v === 'number' && Number.isFinite(st[f].v)) out[f] = st[f].v;
     return out;
   }
 
-  function evalFn(fn, u, amp, freq, phase, t) {
-    const a = Number(amp ?? 0.8), f = Number(freq ?? 1.5), ph = Number(phase ?? 0);
-    switch (String(fn || 'sin').toLowerCase()) {
-      case 'cos': return a * Math.cos(u * Math.PI * f - t * 1.8 + ph);
-      case 'gaussian': return a * Math.exp(-Math.pow((u - ph * 0.45) * f * 1.55, 2)) * 1.55 - 0.55;
-      case 'parabola': return a * (u * u * 1.4 - 0.65);
-      case 'exp': return a * (Math.exp((u - 0.15) * f) * 0.42 - 0.52);
-      case 'damped': return a * Math.exp(-Math.abs(u) * 2.1) * Math.cos(u * Math.PI * f * 2.2 - t * 2.6 + ph);
-      case 'wave': return a * Math.sin(u * Math.PI * f * 2.0 - t * 3.0 + ph) * Math.cos(u * Math.PI * 0.48);
-      default: return a * Math.sin(u * Math.PI * f - t * 2.0 + ph);
+  function pruneMorphCache(ops) {
+    const active = new Set();
+    for (const o of ops) active.add(o._key);
+    for (const k of morphCache.keys()) {
+      if (!active.has(k)) morphCache.delete(k);
     }
+  }
+
+  function resolveRadius(rawR, box, fallbackPx = 30) {
+    const n = safeNum(rawR, fallbackPx);
+    if (n > 0 && n <= 0.45) {
+      return clamp(n * Math.min(box.w, box.h), 26, 78);
+    }
+    return clamp(n, 18, 92);
+  }
+
+  function rectsOverlap(a, b, pad = 6) {
+    return (
+      a.x - pad < b.x + b.w &&
+      a.x + a.w + pad > b.x &&
+      a.y - pad < b.y + b.h &&
+      a.y + a.h + pad > b.y
+    );
+  }
+
+  function placeRect(x, y, w, h, box, placed, tag) {
+    const rw = Math.min(w, box.w - 8);
+    const rh = Math.min(h, box.h - 8);
+    const baseX = clamp(x, box.left + 4, box.right - rw - 4);
+    const baseY = clamp(y, box.top + 4, box.bot - rh - 4);
+    let cand = { x: baseX, y: baseY, w: rw, h: rh, tag };
+    const collides = r => placed.some(o => rectsOverlap(r, o, 6));
+    if (collides(cand)) {
+      const step = Math.max(16, Math.round(rh * 0.65));
+      for (let k = 1; k <= 14; k++) {
+        const dy = k * step;
+        const up = { x: baseX, y: clamp(baseY - dy, box.top + 4, box.bot - rh - 4), w: rw, h: rh, tag };
+        if (!collides(up)) { cand = up; break; }
+        const dn = { x: baseX, y: clamp(baseY + dy, box.top + 4, box.bot - rh - 4), w: rw, h: rh, tag };
+        if (!collides(dn)) { cand = dn; break; }
+      }
+    }
+    placed.push(cand);
+    return cand;
+  }
+
+  function evalFn(fn, u, amp, freq, phase, t) {
+    const a = safeNum(amp, 0.8), f = safeNum(freq, 1.5), ph = safeNum(phase, 0);
+    let val = 0;
+    switch (String(fn || 'sin').toLowerCase()) {
+      case 'cos': val = a * Math.cos(u * Math.PI * f - t * 1.8 + ph); break;
+      case 'gaussian': val = a * Math.exp(-Math.pow((u - ph * 0.45) * f * 1.55, 2)) * 1.55 - 0.55; break;
+      case 'parabola': val = a * (u * u * 1.4 - 0.65); break;
+      case 'exp': val = a * (Math.exp((u - 0.15) * f) * 0.42 - 0.52); break;
+      case 'damped': val = a * Math.exp(-Math.abs(u) * 2.1) * Math.cos(u * Math.PI * f * 2.2 - t * 2.6 + ph); break;
+      case 'wave': val = a * Math.sin(u * Math.PI * f * 2.0 - t * 3.0 + ph) * Math.cos(u * Math.PI * 0.48); break;
+      default: val = a * Math.sin(u * Math.PI * f - t * 2.0 + ph); break;
+    }
+    return Number.isFinite(val) ? val : 0;
   }
 
   function drawArrowHead(x, y, ang, size, color) {
@@ -839,8 +980,9 @@ html, body {
     ctx.fillStyle = color;
     ctx.beginPath();
     ctx.moveTo(x, y);
-    ctx.lineTo(x - size * Math.cos(ang - 0.42), y - size * Math.sin(ang - 0.42));
-    ctx.lineTo(x - size * Math.cos(ang + 0.42), y - size * Math.sin(ang + 0.42));
+    ctx.lineTo(x - size * Math.cos(ang - 0.36), y - size * Math.sin(ang - 0.36));
+    ctx.lineTo(x - size * 0.72 * Math.cos(ang), y - size * 0.72 * Math.sin(ang));
+    ctx.lineTo(x - size * Math.cos(ang + 0.36), y - size * Math.sin(ang + 0.36));
     ctx.closePath();
     ctx.fill();
     ctx.restore();
@@ -848,33 +990,84 @@ html, body {
 
   function drawIdlePresence(box) {
     const cx = box.left + box.w * 0.5, cy = box.top + box.h * 0.5;
-    const baseR = Math.min(box.w, box.h) * 0.14;
-    const pulse = SM.state === 'SPEAKING' ? 1 + Math.sin(SM.simTime * 5.2) * 0.08
-                : (SM.state === 'LISTENING' ? 1 + Math.sin(SM.simTime * 3.2) * 0.05 : 1);
+    const baseR = Math.min(box.w, box.h) * 0.145;
+    const t = SM.simTime;
+    const isSpk = SM.state === 'SPEAKING';
+    const isLst = SM.state === 'LISTENING';
+    const isFrz = SM.state === 'FROZEN';
+    const pulse = isSpk ? 1 + Math.sin(t * 5.2) * 0.065 + Math.sin(t * 11.4) * 0.02
+                : (isLst ? 1 + Math.sin(t * 3.2) * 0.045 : 1 + Math.sin(t * 1.4) * 0.02);
     const r = baseR * pulse;
-    const accent = SM.state === 'FROZEN' ? PALETTE.coral : (SM.state === 'LISTENING' ? PALETTE.sage : PALETTE.cyan);
+    const accent = isFrz ? PALETTE.coral : (isLst ? PALETTE.sage : PALETTE.cyan);
 
-    const g = ctx.createRadialGradient(cx, cy, r * 0.2, cx, cy, r * 2.2);
-    g.addColorStop(0, accent + '26');
+    ctx.save();
+    // 1. Deep radial presence aura
+    const g = ctx.createRadialGradient(cx, cy, r * 0.12, cx, cy, r * 2.5);
+    g.addColorStop(0, accent + '2e');
+    g.addColorStop(0.45, accent + '0f');
     g.addColorStop(1, 'rgba(5,7,11,0)');
     ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(cx, cy, r * 2.2, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cx, cy, r * 2.5, 0, Math.PI * 2); ctx.fill();
 
+    // 2. Outer vernier degree ticks
+    const tickR = r * 1.56;
     ctx.strokeStyle = accent;
-    ctx.globalAlpha = SM.state === 'IDLE' ? 0.42 : 0.85;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+    for (let i = 0; i < 36; i++) {
+      const a = (i / 36) * Math.PI * 2 + t * 0.06;
+      const major = i % 3 === 0;
+      const len = major ? 7 : 3.5;
+      ctx.globalAlpha = major ? 0.28 : 0.12;
+      ctx.lineWidth = major ? 1.2 : 0.8;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * tickR, cy + Math.sin(a) * tickR);
+      ctx.lineTo(cx + Math.cos(a) * (tickR + len), cy + Math.sin(a) * (tickR + len));
+      ctx.stroke();
+    }
 
-    ctx.globalAlpha = 0.20;
+    // 3. Counter-rotating orbital phase arcs
+    ctx.lineWidth = 1.1;
+    ctx.globalAlpha = 0.24;
+    ctx.setLineDash([6, 8]);
+    ctx.beginPath(); ctx.arc(cx, cy, r * 1.38, t * 0.28, t * 0.28 + Math.PI * 1.6); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 0.36;
+    ctx.beginPath(); ctx.arc(cx, cy, r * 1.22, -t * 0.42, -t * 0.42 + Math.PI * 0.65); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, r * 1.22, -t * 0.42 + Math.PI, -t * 0.42 + Math.PI * 1.65); ctx.stroke();
+
+    // 4. Primary harmonic standing-wave ring
+    const amp = isSpk ? 0.085 : (isLst ? 0.045 : 0.02);
+    ctx.beginPath();
+    const steps = 120;
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      const mod = 1 + amp * Math.sin(a * 5 + t * 3.4) * Math.cos(a * 3 - t * 2.1);
+      const px = cx + Math.cos(a) * r * mod;
+      const py = cy + Math.sin(a) * r * mod;
+      i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.globalAlpha = isSpk ? 0.9 : (isLst ? 0.8 : 0.52);
+    ctx.lineWidth = 1.8;
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = isSpk ? 18 : 10;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // 5. Inner hairline & luminous core spark
+    ctx.globalAlpha = 0.22;
     ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.arc(cx, cy, r * 1.42, 0, Math.PI * 2); ctx.stroke();
-    ctx.globalAlpha = 1;
+    ctx.beginPath(); ctx.arc(cx, cy, r * 0.62, 0, Math.PI * 2); ctx.stroke();
+    ctx.globalAlpha = isSpk ? 0.92 : 0.55;
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = accent; ctx.shadowBlur = 12;
+    ctx.beginPath(); ctx.arc(cx, cy, isSpk ? 3.2 : 2.2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
   }
 
   function drawGravityLens(p, box, sx, sy) {
     const cx = sx(p.x ?? 0.56);
     const cy = sy(p.y ?? 0.50);
-    const rs = Math.max(26, Math.min(82, Number(p.r ?? 46)));
+    const rs = resolveRadius(p.r, box, 46);
     const rPhoton = rs * 1.5;
     const pr = p._prog;
     const accent = col(p.color || 'gold');
@@ -1128,11 +1321,27 @@ html, body {
     }
 
     const rawOps = compileOps();
-    if (!rawOps.length) { INTERACT.lastPlot = null; INTERACT.lastCurves = []; drawIdlePresence(box); return; }
+    lastPlacedRects = [];
+    if (!rawOps.length) {
+      morphCache.clear();
+      INTERACT.lastPlot = null;
+      INTERACT.lastCurves = [];
+      drawIdlePresence(box);
+      return;
+    }
 
     const ops = rawOps.map(o => morphOp(o, dt));
-    const sx = v => box.left + (Number(v ?? 0.5)) * box.w;
-    const sy = v => box.top + (Number(v ?? 0.5)) * box.h;
+    pruneMorphCache(ops);
+    const sx = v => box.left + clamp(safeNum(v, 0.5), 0.02, 0.98) * box.w;
+    const sy = v => box.top + clamp(safeNum(v, 0.5), 0.02, 0.98) * box.h;
+    const isFrozen = SM.state === 'FROZEN';
+    const placed = [];
+
+    // Reserve clean top equation band when an eq sits above axes/nodes
+    const hasTopEq = ops.some(o => o.op === 'eq' && safeNum(o.y, 0.10) <= 0.24);
+    const hasCurvesWithLabels = ops.some(o => o.op === 'curve' && Boolean(o.label));
+    const topEqBandH = hasTopEq ? 50 : 0;
+    const rightLegendReserve = hasCurvesWithLabels ? Math.min(200, Math.max(148, box.w * 0.16)) : 28;
 
     // Pass 0: Gravity Lens / Black Hole, Axes (3B1B progressive draw-out from origin) & Vector Fields
     let axes = null;
@@ -1140,27 +1349,37 @@ html, body {
       if (p.op === 'black_hole' || p.op === 'gravity_lens') {
         drawGravityLens(p, box, sx, sy);
       } else if (p.op === 'axes') {
-        const wN = Number(p.w ?? 0.68), hN = Number(p.h ?? 0.52);
-        let cxN = Number(p.x ?? 0.5), cyN = Number(p.y ?? 0.52);
+        const wN = clamp(safeNum(p.w, 0.68), 0.30, 0.92);
+        const hN = clamp(safeNum(p.h, 0.54), 0.28, 0.86);
+        let cxN = safeNum(p.x, 0.5);
+        let cyN = safeNum(p.y, 0.54);
         if (cxN < 0.35 && cxN + wN <= 1.05) cxN += wN * 0.5;
         if (cyN < 0.35 && cyN + hN <= 1.05) cyN += hN * 0.5;
-        const w = Math.min(wN * box.w, Math.max(260, box.w - 190));
-        const h = Math.min(hN * box.h, Math.max(180, box.h - 140));
-        const cx = Math.max(box.left + 44 + w * 0.5, Math.min(box.right - 150 - w * 0.5, box.left + cxN * box.w));
-        const cy = Math.max(box.top + 64 + h * 0.5, Math.min(box.bot - 52 - h * 0.5, box.top + cyN * box.h));
+        const maxW = Math.max(240, box.w - rightLegendReserve - 44);
+        const maxH = Math.max(160, box.h - topEqBandH - 54);
+        const w = Math.min(wN * box.w, maxW);
+        const h = Math.min(hN * box.h, maxH);
+        const minCx = box.left + 36 + w * 0.5;
+        const maxCx = Math.max(minCx, box.right - rightLegendReserve - w * 0.5);
+        const minCy = box.top + topEqBandH + 14 + h * 0.5;
+        const maxCy = Math.max(minCy, box.bot - 36 - h * 0.5);
+        const cx = clamp(box.left + cxN * box.w, minCx, maxCx);
+        const cy = clamp(box.top + cyN * box.h, minCy, maxCy);
         axes = { cx, cy, w, h, left: cx - w * 0.5, right: cx + w * 0.5, top: cy - h * 0.5, bot: cy + h * 0.5 };
         const pr = p._prog;
 
         ctx.save();
-        ctx.globalAlpha = pr * 0.9;
-        ctx.strokeStyle = 'rgba(88,196,221,0.08)';
+        ctx.globalAlpha = pr * 0.95;
+        // Minor & major 3Blue1Brown coordinate grid
         ctx.lineWidth = 1;
-        for (let i = -4; i <= 4; i++) {
-          const gx = cx + (i / 4) * (w * 0.5);
+        for (let i = -8; i <= 8; i++) {
+          const gx = cx + (i / 8) * (w * 0.5);
+          ctx.strokeStyle = (i % 2 === 0) ? 'rgba(88,196,221,0.095)' : 'rgba(88,196,221,0.035)';
           ctx.beginPath(); ctx.moveTo(gx, axes.top); ctx.lineTo(gx, axes.bot); ctx.stroke();
         }
-        for (let j = -2; j <= 2; j++) {
-          const gy = cy + (j / 2) * (h * 0.5);
+        for (let j = -4; j <= 4; j++) {
+          const gy = cy + (j / 4) * (h * 0.5);
+          ctx.strokeStyle = (j % 2 === 0) ? 'rgba(88,196,221,0.095)' : 'rgba(88,196,221,0.035)';
           ctx.beginPath(); ctx.moveTo(axes.left, gy); ctx.lineTo(axes.right, gy); ctx.stroke();
         }
         // Progressive X & Y axis sketch outward from origin
@@ -1168,55 +1387,115 @@ html, body {
         const xSpan = (w * 0.5) * pr;
         const yUp = (baseY - axes.top) * pr;
         const yDn = (axes.bot - baseY) * pr;
-        ctx.strokeStyle = 'rgba(215,232,248,0.46)';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = 'rgba(215,232,248,0.52)';
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.moveTo(cx - xSpan, baseY); ctx.lineTo(cx + xSpan, baseY);
         ctx.moveTo(cx, baseY + yDn); ctx.lineTo(cx, baseY - yUp);
         ctx.stroke();
-        // Subtle tick marks along X axis
-        ctx.strokeStyle = 'rgba(215,232,248,0.28)';
+        // Hairline tick marks along X and Y axes
+        ctx.strokeStyle = 'rgba(215,232,248,0.34)';
         ctx.lineWidth = 1;
         for (let i = -4; i <= 4; i++) {
           if (i === 0) continue;
           const tx = cx + (i / 4) * xSpan;
-          ctx.beginPath(); ctx.moveTo(tx, baseY - 3); ctx.lineTo(tx, baseY + 3); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(tx, baseY - 3.5); ctx.lineTo(tx, baseY + 3.5); ctx.stroke();
         }
+        for (let j = 1; j <= 3; j++) {
+          const ty = baseY - (j / 3.2) * yUp;
+          if (ty > axes.top + 8) {
+            ctx.beginPath(); ctx.moveTo(cx - 3.5, ty); ctx.lineTo(cx + 3.5, ty); ctx.stroke();
+          }
+        }
+        // Glowing origin dot
+        ctx.fillStyle = PALETTE.cyan;
+        ctx.globalAlpha = 0.7 * pr;
+        ctx.beginPath(); ctx.arc(cx, baseY, 2.4, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = pr * 0.95;
+
         if (pr > 0.25) {
-          drawArrowHead(cx + xSpan, baseY, 0, 7, 'rgba(215,232,248,0.62)');
-          drawArrowHead(cx, baseY - yUp, -Math.PI / 2, 7, 'rgba(215,232,248,0.62)');
+          drawArrowHead(cx + xSpan, baseY, 0, 8, 'rgba(215,232,248,0.68)');
+          drawArrowHead(cx, baseY - yUp, -Math.PI / 2, 8, 'rgba(215,232,248,0.68)');
         }
-        ctx.font = '500 11px -apple-system, sans-serif';
-        ctx.fillStyle = 'rgba(195,214,234,0.62)';
+        ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillStyle = 'rgba(195,214,234,0.68)';
         if (p.xlabel) { ctx.textAlign = 'right'; ctx.fillText(String(p.xlabel), axes.right, baseY + 19); }
-        if (p.ylabel) { ctx.textAlign = 'left'; ctx.fillText(String(p.ylabel), cx + 10, axes.top + 10); }
+        if (p.ylabel) { ctx.textAlign = 'left'; ctx.fillText(String(p.ylabel), cx + 10, axes.top + 11); }
         ctx.restore();
       } else if (p.op === 'field') {
         const c = col(p.color || 'cyan');
-        const cols = 13, rows = 7;
+        const cols = 14, rows = 8;
+        const fieldVec = (nx, ny) => {
+          if (p.kind === 'radial') return [nx, ny];
+          if (p.kind === 'vortex') return [-ny, nx];
+          if (p.kind === 'dipole') {
+            const r2 = nx * nx + ny * ny + 0.14;
+            return [(nx * nx - ny * ny) / r2, (2 * nx * ny) / r2];
+          }
+          return [1, 0.42 * Math.sin(nx * 3.1 - SM.simTime * 1.8)];
+        };
         ctx.save();
-        ctx.strokeStyle = c; ctx.globalAlpha = 0.28 * p._prog; ctx.lineWidth = 1.2;
+        // Vector lattice
         for (let i = 0; i < cols; i++) {
           for (let j = 0; j < rows; j++) {
             const nx = (i + 0.5) / cols * 2 - 1, ny = (j + 0.5) / rows * 2 - 1;
             const px = box.left + (i + 0.5) / cols * box.w, py = box.top + (j + 0.5) / rows * box.h;
-            let vx = 1, vy = 0;
-            if (p.kind === 'radial') { vx = nx; vy = ny; }
-            else if (p.kind === 'vortex') { vx = -ny; vy = nx; }
-            else if (p.kind === 'dipole') { const r2 = nx * nx + ny * ny + 0.15; vx = (nx * nx - ny * ny) / r2; vy = (2 * nx * ny) / r2; }
-            else { vx = 1; vy = 0.35 * Math.sin(nx * 3 - SM.simTime * 1.8); }
-            const len = Math.hypot(vx, vy) || 1;
-            const dx = (vx / len) * 14, dy = (vy / len) * 14;
+            const [vx, vy] = fieldVec(nx, ny);
+            const mag = Math.hypot(vx, vy) || 1;
+            const visLen = clamp(9 + Math.min(1.4, mag) * 7, 10, 19);
+            const dx = (vx / mag) * visLen, dy = (vy / mag) * visLen;
+            ctx.strokeStyle = c;
+            ctx.globalAlpha = clamp(0.16 + Math.min(1, mag) * 0.22, 0.15, 0.42) * p._prog;
+            ctx.lineWidth = 1.2;
             ctx.beginPath(); ctx.moveTo(px - dx * 0.5, py - dy * 0.5); ctx.lineTo(px + dx * 0.5, py + dy * 0.5); ctx.stroke();
-            drawArrowHead(px + dx * 0.5, py + dy * 0.5, Math.atan2(dy, dx), 4, c);
+            drawArrowHead(px + dx * 0.5, py + dy * 0.5, Math.atan2(dy, dx), 4.5, c);
+          }
+        }
+        // Subtle 60fps streamline tracer sparks drifting along the field
+        const sparkCount = 24;
+        for (let s = 0; s < sparkCount; s++) {
+          const seed = s * 1.6180339;
+          const life = (SM.simTime * 0.22 + (seed % 1)) % 1;
+          let nx = ((Math.sin(seed * 12.9898) * 43758.5453) % 1);
+          let ny = ((Math.sin(seed * 78.233) * 43758.5453) % 1);
+          nx = (nx < 0 ? nx + 1 : nx) * 1.8 - 0.9;
+          ny = (ny < 0 ? ny + 1 : ny) * 1.6 - 0.8;
+          const steps = Math.floor(life * 18);
+          const trail = [];
+          for (let k = 0; k <= steps; k++) {
+            trail.push([box.left + (nx + 1) * 0.5 * box.w, box.top + (ny + 1) * 0.5 * box.h]);
+            const [vx, vy] = fieldVec(nx, ny);
+            const m = Math.hypot(vx, vy) || 1;
+            nx += (vx / m) * 0.032;
+            ny += (vy / m) * 0.032;
+          }
+          if (trail.length >= 2) {
+            const fade = Math.sin(life * Math.PI) * p._prog;
+            ctx.beginPath();
+            trail.forEach(([tx, ty], idx) => idx === 0 ? ctx.moveTo(tx, ty) : ctx.lineTo(tx, ty));
+            ctx.strokeStyle = c;
+            ctx.globalAlpha = 0.42 * fade;
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+            const head = trail[trail.length - 1];
+            ctx.fillStyle = '#ffffff';
+            ctx.globalAlpha = 0.78 * fade;
+            ctx.beginPath(); ctx.arc(head[0], head[1], 1.8, 0, Math.PI * 2); ctx.fill();
           }
         }
         ctx.restore();
       }
     }
 
-    // Pass 1: Curves (STRICTLY plotted & clipped inside activeAxes, with 3B1B pen-tip draw-in!)
-    const plot = axes || { left: box.left + box.w * 0.14, right: box.left + box.w * 0.80, top: box.top + box.h * 0.22, bot: box.top + box.h * 0.78, w: box.w * 0.66, h: box.h * 0.56 };
+    // Pass 1: Curves (STRICTLY plotted & clipped inside activeAxes, with 3B1B dual-pass glow & tracer!)
+    const plot = axes || {
+      left: box.left + box.w * 0.10,
+      right: box.right - rightLegendReserve,
+      top: box.top + topEqBandH + box.h * 0.08,
+      bot: box.bot - box.h * 0.10,
+      w: Math.max(220, box.w * 0.90 - rightLegendReserve),
+      h: Math.max(160, box.h - topEqBandH - box.h * 0.18),
+    };
     const curveBaseY = plot.bot - plot.h * 0.16;
     const curveTopY = plot.top + plot.h * 0.08;
     const curveSpanY = Math.max(40, curveBaseY - curveTopY);
@@ -1226,9 +1505,9 @@ html, body {
     for (const p of ops) {
       if (p.op !== 'curve') continue;
       const c = col(p.color || 'cyan');
-      const effPhase = Number(p.phase ?? 0) + INTERACT.phaseOffset;
+      const effPhase = safeNum(p.phase, 0) + INTERACT.phaseOffset;
       INTERACT.lastCurves.push({ fn: p.fn, amp: p.amp, freq: p.freq, phase: effPhase, color: c, label: p.label || p.id || 'y' });
-      const steps = 160;
+      const steps = 180;
       const maxStep = Math.max(2, Math.floor(steps * p._prog));
       ctx.save();
       ctx.beginPath();
@@ -1240,8 +1519,8 @@ html, body {
         const u = (i / steps) * 2 - 1;
         const raw = evalFn(p.fn, u, p.amp, p.freq, effPhase, SM.simTime);
         const norm = (String(p.fn || '').toLowerCase() === 'gaussian')
-          ? Math.max(0, Math.min(1, (raw + 0.55) / 1.55))
-          : Math.max(0, Math.min(1, 0.5 + raw * 0.44));
+          ? clamp((raw + 0.55) / 1.55, 0, 1)
+          : clamp(0.5 + raw * 0.44, 0, 1);
         const px = plot.left + (i / steps) * plot.w;
         const py = curveBaseY - norm * curveSpanY;
         pts.push([px, py]);
@@ -1254,68 +1533,227 @@ html, body {
         ctx.lineTo(pts[pts.length - 1][0], curveBaseY);
         ctx.closePath();
         const grad = ctx.createLinearGradient(0, curveTopY, 0, curveBaseY);
-        grad.addColorStop(0, c + '48');
-        grad.addColorStop(1, c + '04');
+        grad.addColorStop(0, c + '44');
+        grad.addColorStop(0.65, c + '14');
+        grad.addColorStop(1, c + '02');
         ctx.fillStyle = grad;
         ctx.fill();
       }
 
+      // Outer luminous aura pass
       ctx.beginPath();
       pts.forEach(([px, py], i) => i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py));
       ctx.strokeStyle = c;
-      ctx.lineWidth = 2.8;
-      ctx.shadowColor = c;
-      ctx.shadowBlur = 12;
+      ctx.globalAlpha = 0.32;
+      ctx.lineWidth = 6.5;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
       ctx.stroke();
 
-      // Luminous 3B1B leading pen-tip spark while sketching in
-      if (p._prog > 0.03 && p._prog < 0.985 && pts.length) {
-        const tip = pts[pts.length - 1];
-        ctx.shadowBlur = 18;
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath(); ctx.arc(tip[0], tip[1], 3.8, 0, Math.PI * 2); ctx.fill();
+      // Razor-sharp anti-aliased core pass
+      ctx.beginPath();
+      pts.forEach(([px, py], i) => i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py));
+      ctx.globalAlpha = 0.96;
+      ctx.lineWidth = 2.4;
+      ctx.shadowColor = c;
+      ctx.shadowBlur = 10;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      // Leading 3B1B pen-tip spark while sketching in, or subtle harmonic tracer bead once drawn
+      if (pts.length > 4) {
+        if (p._prog > 0.03 && p._prog < 0.985) {
+          const tip = pts[pts.length - 1];
+          ctx.shadowColor = c; ctx.shadowBlur = 16;
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath(); ctx.arc(tip[0], tip[1], 3.8, 0, Math.PI * 2); ctx.fill();
+        } else if (c !== PALETTE.dim) {
+          const u = ((SM.simTime * 0.24 + legendIdx * 0.31) % 1);
+          const tidx = Math.min(pts.length - 1, Math.floor(u * (pts.length - 1)));
+          const [tx, ty] = pts[tidx];
+          ctx.shadowColor = c; ctx.shadowBlur = 14;
+          ctx.fillStyle = c;
+          ctx.globalAlpha = 0.45;
+          ctx.beginPath(); ctx.arc(tx, ty, 6.2, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.globalAlpha = 0.95;
+          ctx.beginPath(); ctx.arc(tx, ty, 2.6, 0, Math.PI * 2); ctx.fill();
+        }
       }
       ctx.restore();
 
       if (p.label) {
-        const lx = plot.right + 16;
-        const ly = plot.top + 22 + legendIdx * 28;
-        legendIdx++;
         ctx.save();
+        ctx.font = '600 11px -apple-system, BlinkMacSystemFont, sans-serif';
+        const lbl = String(p.label);
+        const tw = Math.min(rightLegendReserve - 18, ctx.measureText(lbl).width + 24);
+        const lx = Math.min(plot.right + 14, box.right - tw - 6);
+        const ly = plot.top + 12 + legendIdx * 28;
+        const rect = placeRect(lx, ly, tw, 22, box, placed, `legend:${p.id || legendIdx}`);
+        legendIdx++;
         ctx.globalAlpha = p._prog;
         ctx.fillStyle = c;
-        ctx.beginPath(); ctx.arc(lx, ly - 4, 4, 0, Math.PI * 2); ctx.fill();
-        ctx.font = '600 11px -apple-system, sans-serif';
+        ctx.shadowColor = c; ctx.shadowBlur = 8;
+        ctx.beginPath(); ctx.arc(rect.x + 6, rect.y + 11, 3.8, 0, Math.PI * 2); ctx.fill();
+        ctx.shadowBlur = 0;
         ctx.textAlign = 'left';
-        ctx.fillText(String(p.label), lx + 10, ly);
+        ctx.fillStyle = 'rgba(232,241,250,0.90)';
+        ctx.fillText(lbl, rect.x + 16, rect.y + 15, rect.w - 18);
         ctx.restore();
       }
     }
 
-    // Pass 2: Nodes map, Flows, Vectors, Nodes, Compare
-    const nodeMap = new Map();
-    for (const p of ops) if (p.op === 'node' && p.id) nodeMap.set(p.id, p);
+    // Pass 2: Pre-resolve Node geometry (handles normalized r <= 0.45, safe bounds & repulsion)
+    const nodeLayouts = new Map();
+    const nodeList = [];
+    for (let idx = 0; idx < ops.length; idx++) {
+      const p = ops[idx];
+      if (p.op !== 'node') continue;
+      const baseR = resolveRadius(p.r, box, 32);
+      const r = baseR * (0.72 + 0.28 * p._prog);
+      const isBox = p.shape === 'box';
+      ctx.save();
+      ctx.font = '600 12px -apple-system, BlinkMacSystemFont, sans-serif';
+      const lblW = p.label ? ctx.measureText(String(p.label)).width : 0;
+      ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+      const metW = p.metric ? ctx.measureText(String(p.metric)).width : 0;
+      ctx.restore();
+      const bw = isBox ? clamp(Math.max(104, r * 3.2, lblW + 30, metW + 30), 104, Math.min(240, box.w * 0.34)) : r * 2;
+      const bh = isBox ? clamp(Math.max(52, r * 1.7), 52, 92) : r * 2;
+      const halfW = Math.max(bw * 0.5, lblW * 0.5 + 8);
+      const padTop = bh * 0.5 + 14;
+      const padBot = bh * 0.5 + (!isBox && p.label ? 30 : 12);
+      const driftY = isFrozen ? 0 : Math.sin(SM.simTime * 1.45 + idx * 1.7) * 1.8;
+      const cx = clamp(sx(p.x), box.left + halfW + 8, box.right - halfW - 8);
+      const cy = clamp(sy(p.y) + driftY, box.top + topEqBandH + padTop, box.bot - padBot);
+      const layout = { p, idx, cx, cy, r, isBox, bw, bh, halfW, padTop, padBot };
+      nodeList.push(layout);
+      if (p.id) nodeLayouts.set(p.id, layout);
+    }
+    // Lightweight deterministic separation pass so sibling nodes never overlap
+    for (let iter = 0; iter < 5; iter++) {
+      for (let i = 0; i < nodeList.length; i++) {
+        for (let j = i + 1; j < nodeList.length; j++) {
+          const a = nodeList[i], b = nodeList[j];
+          const dx = b.cx - a.cx, dy = b.cy - a.cy;
+          const dist = Math.hypot(dx, dy) || 0.001;
+          const minDist = (a.isBox ? a.bw * 0.52 : a.r) + (b.isBox ? b.bw * 0.52 : b.r) + 34;
+          if (dist < minDist) {
+            const push = (minDist - dist) * 0.5;
+            const ux = dx / dist, uy = dy / dist;
+            a.cx = clamp(a.cx - ux * push, box.left + a.halfW + 8, box.right - a.halfW - 8);
+            a.cy = clamp(a.cy - uy * push, box.top + topEqBandH + a.padTop, box.bot - a.padBot);
+            b.cx = clamp(b.cx + ux * push, box.left + b.halfW + 8, box.right - b.halfW - 8);
+            b.cy = clamp(b.cy + uy * push, box.top + topEqBandH + b.padTop, box.bot - b.padBot);
+          }
+        }
+      }
+    }
+    for (const nl of nodeList) {
+      placed.push({
+        x: nl.cx - nl.halfW,
+        y: nl.cy - nl.bh * 0.5 - 6,
+        w: nl.halfW * 2,
+        h: nl.bh + (!nl.isBox && nl.p.label ? 30 : 12),
+        tag: `node:${nl.p.id || nl.idx}`,
+      });
+    }
 
+    // Helper: trim a ray from node center to its outer rim + gap
+    const rimPoint = (nl, ang, gap = 7) => {
+      if (!nl.isBox) {
+        const rr = nl.r + 7 + gap;
+        return [nl.cx + Math.cos(ang) * rr, nl.cy + Math.sin(ang) * rr];
+      }
+      const hw = nl.bw * 0.5 + gap, hh = nl.bh * 0.5 + gap;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const tx = Math.abs(ca) > 1e-4 ? hw / Math.abs(ca) : 1e6;
+      const ty = Math.abs(sa) > 1e-4 ? hh / Math.abs(sa) : 1e6;
+      const t = Math.min(tx, ty);
+      return [nl.cx + ca * t, nl.cy + sa * t];
+    };
+
+    // Detect bidirectional flows so A->B and B->A arch gracefully in opposite directions
+    const flowPairs = new Set();
+    for (const p of ops) if (p.op === 'flow' && p.from && p.to) flowPairs.add(`${p.from}->${p.to}`);
+
+    // Pass 2b: Flows & Vectors (drawn cleanly underneath nodes)
     for (const p of ops) {
       if (p.op === 'flow') {
-        const a = nodeMap.get(p.from), b = nodeMap.get(p.to);
+        const a = nodeLayouts.get(p.from), b = nodeLayouts.get(p.to);
         if (!a || !b) continue;
-        const x1 = sx(a.x), y1 = sy(a.y), x2 = sx(b.x), y2 = sy(b.y);
+        const baseAng = Math.atan2(b.cy - a.cy, b.cx - a.cx);
+        const [x1, y1] = rimPoint(a, baseAng, 7);
+        const [x2, y2] = rimPoint(b, baseAng + Math.PI, 9);
+        const dist = Math.hypot(x2 - x1, y2 - y1);
+        if (dist < 10) continue;
         const c = col(p.color || 'cyan');
+        const hasReverse = flowPairs.has(`${p.to}->${p.from}`);
+        const arch = hasReverse ? Math.min(44, dist * 0.22) : Math.min(18, dist * 0.06);
+        const nx = -(y2 - y1) / dist, ny = (x2 - x1) / dist;
+        const cpx = (x1 + x2) * 0.5 + nx * arch;
+        const cpy = (y1 + y2) * 0.5 + ny * arch;
+        const qPt = u => {
+          const m = 1 - u;
+          return [m * m * x1 + 2 * m * u * cpx + u * u * x2, m * m * y1 + 2 * m * u * cpy + u * u * y2];
+        };
+
         ctx.save();
-        ctx.strokeStyle = c; ctx.globalAlpha = 0.35 * p._prog; ctx.lineWidth = 1.6;
-        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-        const pkts = Math.max(1, Number(p.packets ?? 2));
+        // Soft outer filament glow
+        ctx.strokeStyle = c;
+        ctx.globalAlpha = 0.14 * p._prog;
+        ctx.lineWidth = 5.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.quadraticCurveTo(cpx, cpy, x2, y2); ctx.stroke();
+
+        // Crisp inner filament
+        ctx.globalAlpha = 0.46 * p._prog;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.quadraticCurveTo(cpx, cpy, x2, y2); ctx.stroke();
+
+        // Target perimeter arrowhead
+        const endAng = Math.atan2(y2 - cpy, x2 - cpx);
+        ctx.globalAlpha = 0.78 * p._prog;
+        drawArrowHead(x2, y2, endAng, 8.5, c);
+
+        // Velocity-eased luminous energy packets with tapered comet tails
+        const pkts = clamp(Math.round(safeNum(p.packets, 2)), 1, 6);
         for (let k = 0; k < pkts; k++) {
-          const u = ((SM.simTime * 0.45 + k / pkts) % 1);
-          const px = x1 + (x2 - x1) * u, py = y1 + (y2 - y1) * u;
-          ctx.globalAlpha = 0.9 * p._prog; ctx.fillStyle = c;
-          ctx.beginPath(); ctx.arc(px, py, 3.2, 0, Math.PI * 2); ctx.fill();
+          const rawU = ((SM.simTime * 0.42 + k / pkts) % 1);
+          // Smooth S-curve velocity ease
+          const u = rawU < 0.5 ? 2 * rawU * rawU : 1 - Math.pow(-2 * rawU + 2, 2) / 2;
+          const tailLen = 0.11;
+          ctx.beginPath();
+          for (let s = 0; s <= 6; s++) {
+            const tu = clamp(u - (s / 6) * tailLen, 0, 1);
+            const [tx, ty] = qPt(tu);
+            s === 0 ? ctx.moveTo(tx, ty) : ctx.lineTo(tx, ty);
+          }
+          ctx.strokeStyle = c;
+          ctx.globalAlpha = 0.55 * p._prog;
+          ctx.lineWidth = 2.6;
+          ctx.stroke();
+
+          const [px, py] = qPt(u);
+          ctx.globalAlpha = 0.96 * p._prog;
+          ctx.fillStyle = '#ffffff';
+          ctx.shadowColor = c; ctx.shadowBlur = 12;
+          ctx.beginPath(); ctx.arc(px, py, 3.0, 0, Math.PI * 2); ctx.fill();
+          ctx.shadowBlur = 0;
         }
+
         if (p.label) {
-          ctx.globalAlpha = 0.72 * p._prog; ctx.fillStyle = c;
-          ctx.font = '500 11px -apple-system, sans-serif'; ctx.textAlign = 'center';
-          ctx.fillText(String(p.label), (x1 + x2) * 0.5, (y1 + y2) * 0.5 - 10);
+          const [mx, my] = qPt(0.5);
+          ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+          const lbl = String(p.label);
+          const tw = ctx.measureText(lbl).width + 14;
+          const rect = placeRect(mx - tw * 0.5, my - 24, tw, 18, box, placed, `flow:${p.from}-${p.to}`);
+          ctx.globalAlpha = 0.86 * p._prog;
+          ctx.fillStyle = 'rgba(5,7,11,0.78)';
+          ctx.beginPath(); ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 6); ctx.fill();
+          ctx.fillStyle = c;
+          ctx.textAlign = 'center';
+          ctx.fillText(lbl, rect.x + rect.w * 0.5, rect.y + 13);
         }
         ctx.restore();
       } else if (p.op === 'vector') {
@@ -1324,88 +1762,268 @@ html, body {
         const x2 = x1 + (tx - x1) * p._prog, y2 = y1 + (ty - y1) * p._prog;
         const c = col(p.color || 'gold');
         ctx.save();
-        ctx.strokeStyle = c; ctx.lineWidth = 2.4; ctx.shadowColor = c; ctx.shadowBlur = 8;
+        // Origin anchor dot
+        ctx.fillStyle = c;
+        ctx.globalAlpha = 0.65 * p._prog;
+        ctx.beginPath(); ctx.arc(x1, y1, 3.2, 0, Math.PI * 2); ctx.fill();
+        // Tapered luminous shaft
+        const grad = ctx.createLinearGradient(x1, y1, x2, y2);
+        grad.addColorStop(0, c + '55');
+        grad.addColorStop(1, c);
+        ctx.globalAlpha = 0.95 * p._prog;
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = 2.6;
+        ctx.lineCap = 'round';
+        ctx.shadowColor = c; ctx.shadowBlur = 10;
         ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-        drawArrowHead(x2, y2, Math.atan2(y2 - y1, x2 - x1), 9, c);
+        drawArrowHead(x2, y2, Math.atan2(y2 - y1, x2 - x1), 10.5, c);
         if (p.label) {
-          ctx.shadowBlur = 0; ctx.fillStyle = c;
-          ctx.font = '600 12px -apple-system, sans-serif'; ctx.textAlign = 'left';
-          ctx.fillText(String(p.label), x2 + 10, y2 - 6);
+          ctx.shadowBlur = 0;
+          ctx.font = '600 12px ui-monospace, SFMono-Regular, monospace';
+          const lbl = String(p.label);
+          const tw = ctx.measureText(lbl).width + 14;
+          const rect = placeRect(x2 + 10, y2 - 14, tw, 20, box, placed, `vec:${p.id || lbl}`);
+          ctx.fillStyle = 'rgba(5,7,11,0.78)';
+          ctx.beginPath(); ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 6); ctx.fill();
+          ctx.fillStyle = c;
+          ctx.textAlign = 'center';
+          ctx.fillText(lbl, rect.x + rect.w * 0.5, rect.y + 14);
         }
         ctx.restore();
       }
     }
 
-    for (const p of ops) {
-      if (p.op === 'node') {
-        const cx = sx(p.x), cy = sy(p.y), r = Number(p.r ?? 24) * (0.7 + 0.3 * p._prog);
-        const c = col(p.color || 'cyan');
+    // Pass 2c: Nodes (3B1B harmonic rings & precision glass instrument boxes)
+    for (const nl of nodeList) {
+      const { p, idx, cx, cy, r, isBox, bw, bh } = nl;
+      const c = col(p.color || 'cyan');
+      ctx.save();
+      ctx.globalAlpha = p._prog;
+
+      if (isBox) {
+        const x0 = cx - bw * 0.5, y0 = cy - bh * 0.5;
+        // Subtle ambient glow behind chassis
+        ctx.shadowColor = c + '55';
+        ctx.shadowBlur = 16;
+        ctx.fillStyle = 'rgba(9, 15, 25, 0.90)';
+        ctx.beginPath(); ctx.roundRect(x0, y0, bw, bh, 8); ctx.fill();
+        ctx.shadowBlur = 0;
+
+        // Subtle clipped micro-scanlines inside box
         ctx.save();
-        ctx.globalAlpha = p._prog;
-        ctx.fillStyle = 'rgba(10,16,26,0.86)';
-        ctx.strokeStyle = c; ctx.lineWidth = 2;
-        if (p.shape === 'box') {
-          const bw = Math.max(88, r * 3.4), bh = Math.max(44, r * 1.7);
-          ctx.beginPath(); ctx.roundRect(cx - bw * 0.5, cy - bh * 0.5, bw, bh, 10); ctx.fill(); ctx.stroke();
-        } else {
-          ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-        }
-        ctx.fillStyle = '#e8f1fa'; ctx.font = '600 12px -apple-system, sans-serif'; ctx.textAlign = 'center';
-        if (p.label) ctx.fillText(String(p.label), cx, p.shape === 'box' ? cy - 2 : cy + r + 18);
-        if (p.metric) {
-          ctx.fillStyle = c; ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
-          ctx.fillText(String(p.metric), cx, p.shape === 'box' ? cy + 14 : cy + 4);
+        ctx.beginPath(); ctx.roundRect(x0, y0, bw, bh, 8); ctx.clip();
+        ctx.strokeStyle = c + '14';
+        ctx.lineWidth = 1;
+        for (let syLine = y0 + 5; syLine < y0 + bh; syLine += 5) {
+          ctx.beginPath(); ctx.moveTo(x0, syLine); ctx.lineTo(x0 + bw, syLine); ctx.stroke();
         }
         ctx.restore();
-      } else if (p.op === 'compare') {
-        const cx = sx(p.x ?? 0.5), cy = sy(p.y ?? 0.52);
-        const w = Math.min((Number(p.w ?? 0.62)) * box.w, box.w - 80);
-        const lv = Number(p.left_val ?? 0), rv = Number(p.right_val ?? 0);
+
+        // Hairline perimeter border
+        ctx.strokeStyle = c + '55';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.roundRect(x0, y0, bw, bh, 8); ctx.stroke();
+
+        // Precision L-shaped corner brackets
+        const bk = 10;
+        ctx.strokeStyle = c;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0 + bk); ctx.lineTo(x0, y0); ctx.lineTo(x0 + bk, y0);
+        ctx.moveTo(x0 + bw - bk, y0); ctx.lineTo(x0 + bw, y0); ctx.lineTo(x0 + bw, y0 + bk);
+        ctx.moveTo(x0, y0 + bh - bk); ctx.lineTo(x0, y0 + bh); ctx.lineTo(x0 + bk, y0 + bh);
+        ctx.moveTo(x0 + bw - bk, y0 + bh); ctx.lineTo(x0 + bw, y0 + bh); ctx.lineTo(x0 + bw, y0 + bh - bk);
+        ctx.stroke();
+
+        // Live status pip
+        const pipPulse = isFrozen ? 0.9 : (0.55 + 0.45 * Math.sin(SM.simTime * 3.2 + idx));
+        ctx.fillStyle = c;
+        ctx.globalAlpha = pipPulse * p._prog;
+        ctx.beginPath(); ctx.arc(x0 + bw - 9, y0 + 9, 2.3, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = p._prog;
+
+        ctx.textAlign = 'center';
+        if (p.label) {
+          ctx.fillStyle = '#e8f1fa';
+          ctx.font = '600 12px -apple-system, BlinkMacSystemFont, sans-serif';
+          ctx.fillText(String(p.label), cx, p.metric ? cy - 3 : cy + 4, bw - 18);
+        }
+        if (p.metric) {
+          ctx.fillStyle = c;
+          ctx.font = '600 10.5px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillText(String(p.metric), cx, p.label ? cy + 15 : cy + 4, bw - 18);
+        }
+      } else {
+        // Soft outer aura
+        const aura = ctx.createRadialGradient(cx, cy, r * 0.4, cx, cy, r * 1.9);
+        aura.addColorStop(0, c + '24');
+        aura.addColorStop(1, 'rgba(5,7,11,0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath(); ctx.arc(cx, cy, r * 1.9, 0, Math.PI * 2); ctx.fill();
+
+        // Outer harmonic degree ticks (24 ticks)
+        const tickR = r + 6;
+        ctx.strokeStyle = c;
+        for (let tIdx = 0; tIdx < 24; tIdx++) {
+          const a = (tIdx / 24) * Math.PI * 2 + SM.simTime * 0.12 * (idx % 2 === 0 ? 1 : -1);
+          const maj = tIdx % 6 === 0;
+          ctx.globalAlpha = (maj ? 0.45 : 0.16) * p._prog;
+          ctx.lineWidth = maj ? 1.3 : 0.8;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(a) * tickR, cy + Math.sin(a) * tickR);
+          ctx.lineTo(cx + Math.cos(a) * (tickR + (maj ? 5 : 2.5)), cy + Math.sin(a) * (tickR + (maj ? 5 : 2.5)));
+          ctx.stroke();
+        }
+
+        // Slow counter-rotating orbital phase arcs
+        const rot = SM.simTime * (0.35 + (idx % 3) * 0.08) * (idx % 2 === 0 ? 1 : -1);
+        ctx.globalAlpha = 0.52 * p._prog;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.arc(cx, cy, r + 4, rot, rot + Math.PI * 0.45); ctx.stroke();
+        ctx.beginPath(); ctx.arc(cx, cy, r + 4, rot + Math.PI, rot + Math.PI * 1.45); ctx.stroke();
+
+        // Deep glass core gradient
+        ctx.globalAlpha = p._prog;
+        const core = ctx.createRadialGradient(cx - r * 0.25, cy - r * 0.25, r * 0.1, cx, cy, r);
+        core.addColorStop(0, 'rgba(18, 28, 44, 0.94)');
+        core.addColorStop(1, 'rgba(7, 11, 19, 0.94)');
+        ctx.fillStyle = core;
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+
+        // Glowing primary rim + inner hairline ring
+        ctx.strokeStyle = c;
+        ctx.lineWidth = 2.1;
+        ctx.shadowColor = c; ctx.shadowBlur = 12;
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+        ctx.shadowBlur = 0;
+
+        ctx.strokeStyle = c + '3a';
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(cx, cy, Math.max(6, r - 6), 0, Math.PI * 2); ctx.stroke();
+
+        // Auto-fitted metric inside ring
+        ctx.textAlign = 'center';
+        if (p.metric) {
+          const metStr = String(p.metric);
+          const fontSize = metStr.length > 10 ? 9.5 : 10.5;
+          ctx.fillStyle = c;
+          ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, monospace`;
+          ctx.fillText(metStr, cx, cy + 3.5, Math.max(24, r * 1.65));
+        }
+        // Crisp label below ring with subtle dark halo backing
+        if (p.label) {
+          const lblStr = String(p.label);
+          ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+          const tw = ctx.measureText(lblStr).width + 14;
+          const ly = cy + r + 15;
+          ctx.fillStyle = 'rgba(5,7,11,0.72)';
+          ctx.beginPath(); ctx.roundRect(cx - tw * 0.5, ly - 9, tw, 18, 6); ctx.fill();
+          ctx.fillStyle = '#e8f1fa';
+          ctx.fillText(lblStr, cx, ly + 4);
+        }
+      }
+      ctx.restore();
+    }
+
+    // Pass 2d: Compare, Equations, Callouts (all collision-checked via placeRect)
+    for (const p of ops) {
+      if (p.op === 'compare') {
+        const cx = sx(p.x ?? 0.5), cy = clamp(sy(p.y ?? 0.54), box.top + topEqBandH + 48, box.bot - 48);
+        const w = Math.min(clamp(safeNum(p.w, 0.62), 0.35, 0.88) * box.w, box.w - 64);
+        const lv = safeNum(p.left_val, 0), rv = safeNum(p.right_val, 0);
         const maxV = Math.max(1, Math.abs(lv), Math.abs(rv));
         const unit = p.unit ? ' ' + p.unit : '';
+        const barX = cx - w * 0.16;
+        const barMaxW = w * 0.58;
         ctx.save(); ctx.globalAlpha = p._prog;
         const rows = [
-          { lbl: p.left_label || 'A', val: lv, c: PALETTE.cyan, y: cy - 26 },
-          { lbl: p.right_label || 'B', val: rv, c: PALETTE.gold, y: cy + 26 },
+          { lbl: p.left_label || 'A', val: lv, c: col(p.left_color || 'cyan'), y: cy - 26 },
+          { lbl: p.right_label || 'B', val: rv, c: col(p.right_color || 'gold'), y: cy + 26 },
         ];
-        for (const row of rows) {
-          const bw = (Math.abs(row.val) / maxV) * (w * 0.64) * p._prog;
-          ctx.fillStyle = 'rgba(200,220,240,0.72)'; ctx.font = '600 12px -apple-system, sans-serif';
-          ctx.textAlign = 'right'; ctx.fillText(String(row.lbl), cx - w * 0.18, row.y + 4);
-          ctx.fillStyle = 'rgba(255,255,255,0.06)';
-          ctx.beginPath(); ctx.roundRect(cx - w * 0.14, row.y - 10, w * 0.64, 20, 6); ctx.fill();
-          ctx.fillStyle = row.c;
-          ctx.beginPath(); ctx.roundRect(cx - w * 0.14, row.y - 10, Math.max(4, bw), 20, 6); ctx.fill();
-          ctx.textAlign = 'left'; ctx.font = '600 12px ui-monospace, monospace';
-          ctx.fillText(`${row.val}${unit}`, cx - w * 0.14 + bw + 10, row.y + 4);
+        // Subtle vertical scale ticks across track
+        ctx.strokeStyle = 'rgba(200,220,240,0.08)';
+        ctx.lineWidth = 1;
+        for (let k = 0; k <= 4; k++) {
+          const tx = barX + (k / 4) * barMaxW;
+          ctx.beginPath(); ctx.moveTo(tx, cy - 42); ctx.lineTo(tx, cy + 42); ctx.stroke();
         }
+        for (const row of rows) {
+          const bw = (Math.abs(row.val) / maxV) * barMaxW * p._prog;
+          ctx.fillStyle = 'rgba(210,228,246,0.82)';
+          ctx.font = '600 12px -apple-system, BlinkMacSystemFont, sans-serif';
+          ctx.textAlign = 'right';
+          ctx.fillText(String(row.lbl), barX - 14, row.y + 4);
+          ctx.fillStyle = 'rgba(255,255,255,0.05)';
+          ctx.beginPath(); ctx.roundRect(barX, row.y - 11, barMaxW, 22, 6); ctx.fill();
+          const grad = ctx.createLinearGradient(barX, 0, barX + Math.max(8, bw), 0);
+          grad.addColorStop(0, row.c + 'aa');
+          grad.addColorStop(1, row.c);
+          ctx.fillStyle = grad;
+          ctx.shadowColor = row.c + '66'; ctx.shadowBlur = 10;
+          ctx.beginPath(); ctx.roundRect(barX, row.y - 11, Math.max(4, bw), 22, 6); ctx.fill();
+          ctx.shadowBlur = 0;
+          // Crisp leading edge highlight
+          if (bw > 8) {
+            ctx.fillStyle = '#ffffff';
+            ctx.globalAlpha = 0.75 * p._prog;
+            ctx.fillRect(barX + bw - 2, row.y - 9, 2, 18);
+            ctx.globalAlpha = p._prog;
+          }
+          ctx.textAlign = 'left';
+          ctx.fillStyle = row.c;
+          ctx.font = '600 12px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillText(`${Math.round(row.val * 100) / 100}${unit}`, barX + bw + 12, row.y + 4);
+        }
+        placed.push({ x: cx - w * 0.5, y: cy - 42, w, h: 84, tag: `compare:${p.id || '0'}` });
         ctx.restore();
       } else if (p.op === 'eq') {
-        const cx = sx(p.x ?? 0.5);
-        const cy = Math.max(box.top + 22, Math.min(box.bot - 24, sy(p.y ?? 0.10)));
         const c = col(p.color || 'cyan');
+        const txt = String(p.text || '');
+        if (!txt) continue;
         ctx.save(); ctx.globalAlpha = p._prog;
-        ctx.font = '600 18px -apple-system, BlinkMacSystemFont, sans-serif';
-        ctx.textAlign = 'center'; ctx.fillStyle = c;
-        ctx.shadowColor = c + '66'; ctx.shadowBlur = 12;
-        ctx.fillText(String(p.text || ''), cx, cy);
+        ctx.font = '500 19px "STIX Two Math", "Cambria Math", Georgia, -apple-system, serif';
+        const tw = Math.min(box.w - 24, ctx.measureText(txt).width + 24);
+        const prefX = sx(p.x ?? 0.5) - tw * 0.5;
+        const prefY = (safeNum(p.y, 0.10) <= 0.24)
+          ? box.top + 8
+          : clamp(sy(p.y ?? 0.10) - 18, box.top + 8, box.bot - 36);
+        const rect = placeRect(prefX, prefY, tw, 32, box, placed, `eq:${p.id || txt.slice(0, 12)}`);
+        const rcx = rect.x + rect.w * 0.5;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = c;
+        ctx.shadowColor = c + '66'; ctx.shadowBlur = 14;
+        ctx.fillText(txt, rcx, rect.y + 21, rect.w - 8);
+        ctx.shadowBlur = 0;
+        // Classic 3B1B outward-drawing whisper underline
+        const ruleHalf = Math.min(rect.w * 0.44, 180) * p._prog;
+        ctx.strokeStyle = c + '66';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(rcx - ruleHalf, rect.y + 29);
+        ctx.lineTo(rcx + ruleHalf, rect.y + 29);
+        ctx.stroke();
         ctx.restore();
       } else if (p.op === 'callout') {
-        const cx = sx(p.x ?? 0.5);
-        const cy = Math.max(box.top + 24, Math.min(box.bot - 14, sy(p.y ?? 0.90)));
         const c = col(p.color || 'coral');
         const txt = String(p.text || '');
+        if (!txt) continue;
         ctx.save(); ctx.globalAlpha = p._prog;
-        ctx.font = '600 11px -apple-system, sans-serif';
-        const tw = ctx.measureText(txt).width + 26;
-        ctx.fillStyle = 'rgba(10,15,24,0.85)';
-        ctx.strokeStyle = c + '88'; ctx.lineWidth = 1.2;
-        ctx.beginPath(); ctx.roundRect(cx - tw * 0.5, cy - 13, tw, 26, 13); ctx.fill(); ctx.stroke();
-        ctx.fillStyle = c; ctx.textAlign = 'center';
-        ctx.fillText(txt, cx, cy + 4);
+        ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+        const tw = Math.min(box.w - 24, ctx.measureText(txt).width + 32);
+        const prefX = sx(p.x ?? 0.5) - tw * 0.5;
+        const prefY = clamp(sy(p.y ?? 0.90) - 13, box.top + 8, box.bot - 30);
+        const rect = placeRect(prefX, prefY, tw, 26, box, placed, `callout:${p.id || txt.slice(0, 12)}`);
+        ctx.fillStyle = 'rgba(8, 13, 22, 0.88)';
+        ctx.strokeStyle = c + '88'; ctx.lineWidth = 1.1;
+        ctx.beginPath(); ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 13); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = c;
+        ctx.beginPath(); ctx.arc(rect.x + 12, rect.y + 13, 2.8, 0, Math.PI * 2); ctx.fill();
+        ctx.textAlign = 'left';
+        ctx.fillText(txt, rect.x + 21, rect.y + 17, rect.w - 28);
         ctx.restore();
       }
     }
+    lastPlacedRects = placed;
 
     // Pass 3: Interactive cursor crosshair & live curve coordinate readout
     if (INTERACT.lastPlot && INTERACT.hoverX !== null && INTERACT.hoverY !== null) {
@@ -1454,22 +2072,18 @@ html, body {
 
   // --- 60fps Loop ---
   let lastFrame = performance.now();
-  function springsSettling() {
-    for (const st of morphCache.values()) {
-      if (Math.abs(1 - st.prog.v) > 0.002 || Math.abs(st.prog.vel) > 0.005) return true;
-    }
-    return false;
-  }
   function frame(now) {
+    // Keep DPR crisp if window moves across Retina / external displays
+    if (Math.min(2, window.devicePixelRatio || 1) !== DPR) resize();
     const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
     lastFrame = now;
 
     if (SM.state === 'SPEAKING') {
       SM.simTime += dt;
-      // Smooth 60fps local delta capped at +140ms + calibrated SYNC_LEAD_MS lookahead
-      const localDelta = Math.min(140, Math.max(0, now - SM.anchorPerfMs));
-      const estPlayed = Math.min(SM.anchorDurationMs, Math.max(0, SM.anchorPlayedMs + localDelta + syncLeadMs));
-      SM.speechProgress = Math.max(0, Math.min(1, estPlayed / Math.max(1, SM.anchorDurationMs)));
+      // Continuous real-time 1.0x clock extrapolation bounded by chunk duration (never freezes at 140ms!)
+      const localDelta = Math.max(0, now - SM.anchorPerfMs);
+      const estPlayed = clamp(SM.anchorPlayedMs + localDelta + syncLeadMs, 0, SM.anchorDurationMs);
+      SM.speechProgress = clamp(estPlayed / Math.max(1, SM.anchorDurationMs), 0, 1);
       const nextIdx = Math.max(SM.wordIdx, computeWordIdx(estPlayed, SM.anchorDurationMs));
       if (nextIdx !== SM.wordIdx) {
         SM.wordIdx = nextIdx;
@@ -1486,12 +2100,39 @@ html, body {
   }
   requestAnimationFrame(frame);
 
-  // --- SSE Connection ---
-  function connect() {
-    const es = new EventSource('/events');
-    es.onmessage = ev => { try { applySnapshot(JSON.parse(ev.data)); } catch (_) {} };
-    es.onerror = () => { es.close(); setTimeout(connect, 1200); };
+  // --- Single-Connection SSE Client (zero reconnect timer leaks) ---
+  let activeES = null;
+  let reconnectTimer = null;
+  let sseRetries = 0;
+  function scheduleReconnect() {
+    if (reconnectTimer !== null) return;
+    const delay = Math.min(4000, 600 + sseRetries * 400);
+    sseRetries = Math.min(10, sseRetries + 1);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
   }
+  function connect() {
+    if (activeES) {
+      try { activeES.close(); } catch (_) {}
+      activeES = null;
+    }
+    const es = new EventSource('/events');
+    activeES = es;
+    es.onopen = () => { sseRetries = 0; };
+    es.onmessage = ev => { try { applySnapshot(JSON.parse(ev.data)); } catch (_) {} };
+    es.onerror = () => {
+      if (activeES !== es) return;
+      try { es.close(); } catch (_) {}
+      activeES = null;
+      scheduleReconnect();
+    };
+  }
+  window.addEventListener('beforeunload', () => {
+    if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (activeES) { try { activeES.close(); } catch (_) {} activeES = null; }
+  });
   fetch('/api/state').then(r => r.json()).then(applySnapshot).catch(() => {});
   connect();
 
@@ -1504,7 +2145,38 @@ html, body {
     phaseOffset: INTERACT.phaseOffset,
     beatIdx: SM.beatIdx, captionText: SM.chunkText, userText: SM.userText,
     sceneTitle: SM.scene ? SM.scene.title : null, domWrites: SM.domWrites,
+    morphCount: morphCache.size,
   });
+
+  window.__ENTITY_EVAL__ = {
+    inject(snapshot) {
+      if (snapshot && snapshot.audio_sync && !snapshot.sync) {
+        snapshot = Object.assign({}, snapshot, { sync: snapshot.audio_sync });
+      }
+      applySnapshot(snapshot);
+      return window.__ENTITY_DEBUG__();
+    },
+    bounds() {
+      const box = stageBox();
+      const hudRect = elHud ? elHud.getBoundingClientRect() : { top: H - 120 };
+      const topRect = document.getElementById('topbar')?.getBoundingClientRect() || { bottom: 48 };
+      const overlaps = [];
+      for (let i = 0; i < lastPlacedRects.length; i++) {
+        const a = lastPlacedRects[i];
+        if (a.y < topRect.bottom + 2 || a.y + a.h > hudRect.top - 2) {
+          overlaps.push({ kind: 'hud_clip', a });
+        }
+        for (let j = i + 1; j < lastPlacedRects.length; j++) {
+          const b = lastPlacedRects[j];
+          const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+          const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+          if (ox > 2 && oy > 2) overlaps.push({ kind: 'rect_overlap', a, b, ox, oy });
+        }
+      }
+      return { stage: box, rects: lastPlacedRects.slice(), overlaps };
+    },
+    debug: window.__ENTITY_DEBUG__,
+  };
 })();
 </script>
 </body>

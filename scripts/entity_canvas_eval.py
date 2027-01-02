@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """
-Autonomous 3Blue1Brown Multi-Beat Visual Eval Harness (v0.8).
+Autonomous 3Blue1Brown Multi-Beat Visual & Sync Eval Harness (v1.1).
 
-Tests a real 3-beat physics explanation (Phase Cancellation / Acoustic Echo)
-synced directly to 24kHz PCM audio_sync.chunk_idx, plus barge-in freeze,
-and captures PNGs for direct visual inspection.
+Verifies against the live Entity Visual Companion (default http://127.0.0.1:8793):
+1. 3-beat physics explanation (Phase Cancellation) with zero bounding-box overlaps.
+2. Barge-in freeze (FROZEN badge + frozen word highlight).
+3. Normalized-radius node + flow + box + callout layout with zero overlaps.
+4. Continuous 60fps bouncing-word progression with ZERO mid-utterance stall
+   (proving removal of the 140ms localDelta freeze cap).
+5. Zero browser console/page errors.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -17,7 +22,6 @@ from pathlib import Path
 
 OUT_DIR = Path("/tmp/entity_canvas_eval")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-URL = "http://127.0.0.1:8793"
 
 SCENE_3B1B = {
     "title": "ACOUSTIC PHASE CANCELLATION",
@@ -51,6 +55,24 @@ SCENE_3B1B = {
     ],
 }
 
+SCENE_NODES = {
+    "title": "SIGNAL PIPELINE TOPOLOGY",
+    "_emitted_at_ms": int(time.time() * 1000),
+    "beats": [
+        {
+            "title": "LIVE FLOW",
+            "ops": [
+                {"op": "node", "id": "mic", "x": 0.22, "y": 0.50, "r": 0.08, "shape": "ring", "label": "MIC ARRAY", "metric": "48 kHz", "color": "coral"},
+                {"op": "node", "id": "aec", "x": 0.50, "y": 0.50, "r": 0.08, "shape": "box", "label": "AEC3 FILTER", "metric": "-35 dB", "color": "gold"},
+                {"op": "node", "id": "vad", "x": 0.78, "y": 0.50, "r": 0.09, "shape": "ring", "label": "BARGE-IN VAD", "metric": "18 ms", "color": "cyan"},
+                {"op": "flow", "from": "mic", "to": "aec", "color": "coral", "packets": 3, "label": "PCM"},
+                {"op": "flow", "from": "aec", "to": "vad", "color": "cyan", "packets": 3, "label": "CLEAN"},
+                {"op": "callout", "x": 0.50, "y": 0.86, "text": "ZERO-OVERLAP NORMALIZED RADIUS & BEZIER FLOWS", "color": "sage"},
+            ],
+        }
+    ],
+}
+
 CHUNKS = [
     "Every word from your speaker bounces straight back into the MacBook microphone as a pressure wave.",
     "WebRTC echo cancellation adds an exact phase-inverted copy shifted by pi radians so the two waves cancel to zero.",
@@ -72,50 +94,50 @@ def eval_js(expr: str) -> dict:
 
 
 def main() -> int:
-    failures: list[str] = []
-    ab("open", URL)
-    ab("set", "viewport", "1440", "900")
-    time.sleep(0.7)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--url", default="http://127.0.0.1:8793")
+    args = parser.parse_args()
 
-    for beat_idx, fname in [(0, "v08_beat0.png"), (1, "v08_beat1.png"), (2, "v08_beat2.png")]:
+    failures: list[str] = []
+    ab("open", args.url)
+    ab("set", "viewport", "1440", "900")
+    time.sleep(0.6)
+
+    # 1. Multi-beat 3B1B phase cancellation + zero-overlap bounds check
+    for beat_idx, fname in [(0, "v11_beat0.png"), (1, "v11_beat1.png"), (2, "v11_beat2.png")]:
         now_ms = int(time.time() * 1000)
         state = {
-            "voice_state": "speaking",
-            "tts_sync": {"stt_ms": 58, "tts_ms": 18, "tts_seq": 100 + beat_idx},
-            "audio_sync": {
+            "sync": {
                 "turn_id": 44,
                 "chunk_idx": beat_idx,
                 "total_chunks": 3,
                 "chunk_text": CHUNKS[beat_idx],
                 "all_chunks": CHUNKS,
-                "started_at_ms": now_ms - 1800,
+                "started_at_ms": now_ms - 1400,
                 "audio_duration_ms": 3600,
-                "played_ms": 1800,
+                "played_ms": 1400,
                 "finalized": True,
                 "sample_rate": 24000,
                 "state": "speaking",
                 "updated_at_ms": now_ms,
             },
-            "live_transcript": [{"ts": "16:59:00", "who": "you", "text": "Explain how acoustic phase cancellation works visually."}],
-            "turns": [],
-            "threads": [{"id": "t1", "project": "Entity", "title": "3Blue1Brown Live Visual Engine", "status": "running", "pending_reqs": 0, "updated_at": "2027-01-01T21:59:00Z"}],
-            "traces": [{"id": "1", "src": "COS", "tool": "scene_dsl", "detail": "3-beat phase cancellation", "status": "completed", "dur_ms": 4, "ts": time.time()}],
+            "user_heard": {"text": "Explain how acoustic phase cancellation works visually.", "ts_ms": now_ms - 4000},
             "scene": SCENE_3B1B,
         }
-        r = eval_js(f"window.__ENTITY_EVAL__.inject({json.dumps(state)}, 0)")
-        time.sleep(0.85)  # let Manim Create() stroke draw-in complete cleanly
+        eval_js(f"window.__ENTITY_EVAL__.inject({json.dumps(state)})")
+        time.sleep(0.75)
         ab("screenshot", str(OUT_DIR / fname))
-        tag = eval_js("({phase: document.getElementById('phase-tag').textContent, badge: document.getElementById('sync-badge').textContent})")
-        print(f"Beat {beat_idx}:", tag)
-        if f"BEAT {beat_idx + 1}/3" not in tag["phase"]:
-            failures.append(f"Beat {beat_idx} missing BEAT {beat_idx + 1}/3 in phase tag: {tag}")
+        tag = eval_js("({title: document.getElementById('phase-title').textContent, pill: document.getElementById('state-pill').textContent, dbg: window.__ENTITY_DEBUG__(), bounds: window.__ENTITY_EVAL__.bounds()})")
+        print(f"Beat {beat_idx}: title={tag['title']!r} pill={tag['pill']!r} overlaps={len(tag['bounds']['overlaps'])}")
+        if tag["dbg"]["beatIdx"] != beat_idx:
+            failures.append(f"Beat {beat_idx}: expected beatIdx={beat_idx}, got {tag['dbg']['beatIdx']}")
+        if tag["bounds"]["overlaps"]:
+            failures.append(f"Beat {beat_idx}: overlapping bounds detected: {tag['bounds']['overlaps']}")
 
-    # Barge-in freeze check on Beat 1
+    # 2. Barge-in freeze check on Beat 1
     now_ms = int(time.time() * 1000)
     int_state = {
-        "voice_state": "listening",
-        "tts_sync": {"stt_ms": 58, "tts_ms": 18, "tts_seq": 103},
-        "audio_sync": {
+        "sync": {
             "turn_id": 44,
             "chunk_idx": 1,
             "total_chunks": 3,
@@ -129,19 +151,50 @@ def main() -> int:
             "state": "interrupted",
             "updated_at_ms": now_ms,
         },
-        "live_transcript": [{"ts": "16:59:00", "who": "you", "text": "Explain how acoustic phase cancellation works visually."}],
-        "turns": [],
-        "threads": [{"id": "t1", "project": "Entity", "title": "3Blue1Brown Live Visual Engine", "status": "running", "pending_reqs": 0, "updated_at": "2027-01-01T21:59:00Z"}],
-        "traces": [],
         "scene": SCENE_3B1B,
     }
-    eval_js(f"window.__ENTITY_EVAL__.inject({json.dumps(int_state)}, 0)")
-    time.sleep(0.3)
-    ab("screenshot", str(OUT_DIR / "v08_interrupted.png"))
-    tag_int = eval_js("({badge: document.getElementById('sync-badge').textContent, active: document.querySelector('.word-active')?.textContent || ''})")
+    eval_js(f"window.__ENTITY_EVAL__.inject({json.dumps(int_state)})")
+    time.sleep(0.25)
+    ab("screenshot", str(OUT_DIR / "v11_interrupted.png"))
+    tag_int = eval_js("({pill: document.getElementById('state-pill').textContent, frozen: document.querySelector('.w.frozen')?.textContent || ''})")
     print("Interrupted:", tag_int)
-    if "INTERRUPTED" not in tag_int["badge"]:
-        failures.append(f"Expected INTERRUPTED badge: {tag_int}")
+    if tag_int["pill"] != "FROZEN" or not tag_int["frozen"]:
+        failures.append(f"Expected FROZEN badge and .w.frozen word: {tag_int}")
+
+    # 3. Normalized-radius node + flow + box + callout layout & zero-overlap check
+    now_ms = int(time.time() * 1000)
+    node_words = ["Smooth", "signal", "flow", "through", "every", "stage", "without", "any", "freeze", "or", "overlap."]
+    word_timings = [[w, i * 250, (i + 1) * 250] for i, w in enumerate(node_words)]
+    node_state = {
+        "sync": {
+            "turn_id": 45,
+            "chunk_idx": 0,
+            "total_chunks": 1,
+            "chunk_text": " ".join(node_words),
+            "all_chunks": [" ".join(node_words)],
+            "word_timings": word_timings,
+            "started_at_ms": now_ms - 100,
+            "audio_duration_ms": 2800,
+            "played_ms": 100,
+            "finalized": True,
+            "sample_rate": 24000,
+            "state": "speaking",
+            "updated_at_ms": now_ms,
+        },
+        "scene": SCENE_NODES,
+    }
+    eval_js(f"window.__ENTITY_EVAL__.inject({json.dumps(node_state)})")
+    time.sleep(0.15)
+    w_start = eval_js("window.__ENTITY_DEBUG__()")["wordIdx"]
+    time.sleep(1.1)  # NO new SSE updates — must keep advancing smoothly past old 140ms stall!
+    ab("screenshot", str(OUT_DIR / "v11_nodes.png"))
+    after = eval_js("({dbg: window.__ENTITY_DEBUG__(), bounds: window.__ENTITY_EVAL__.bounds()})")
+    w_end = after["dbg"]["wordIdx"]
+    print(f"Nodes & Continuous Word Sync: wordIdx {w_start} -> {w_end}, overlaps={len(after['bounds']['overlaps'])}")
+    if w_end <= w_start + 2:
+        failures.append(f"Bouncing word stalled mid-utterance! wordIdx only moved {w_start} -> {w_end} over 1.1s")
+    if after["bounds"]["overlaps"]:
+        failures.append(f"Node scene overlapping bounds detected: {after['bounds']['overlaps']}")
 
     errs = ab("errors")
     ab("close")
@@ -150,7 +203,7 @@ def main() -> int:
     if failures:
         print("FAILURES:", failures)
         return 1
-    print("ALL v0.8 3B1B MULTI-BEAT ASSERTIONS PASSED.")
+    print("ALL v1.1 3B1B CANVAS & SYNC ASSERTIONS PASSED.")
     return 0
 
 

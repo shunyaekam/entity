@@ -1469,7 +1469,7 @@ html, body {
         return st.v;
       },
 
-      // 1. Paths & Splines: dual-pass glow, draw-in p, dash, taper, arrows, tracer beads
+      // 1. Paths & Splines: crisp dual-pass glow, draw-in p, dash, taper, arrows, tracer beads
       path(rawPts, opts = {}) {
         if (!Array.isArray(rawPts) || rawPts.length < 2) return;
         const isPx = Boolean(opts.px);
@@ -1532,7 +1532,7 @@ html, body {
         if (drawPts.length < 2) return;
 
         const c = col(opts.color || 'cyan');
-        const lw = clamp(safeNum(opts.width, 2.4), 0.6, 16);
+        const lw = clamp(safeNum(opts.width, 2.2), 0.5, 18);
         const alpha = clamp(safeNum(opts.alpha, 0.95), 0, 1) * lA;
         const smooth = opts.smooth !== false && drawPts.length >= 3;
         const closed = Boolean(opts.closed) && prog >= 0.999;
@@ -1570,7 +1570,7 @@ html, body {
           }
           const fc = typeof opts.fill === 'string' ? col(opts.fill) : c;
           const grad = ctx.createLinearGradient(0, minY, 0, baseY);
-          grad.addColorStop(0, colAlpha(fc, 0.26 * alpha));
+          grad.addColorStop(0, colAlpha(fc, clamp(safeNum(opts.fillAlpha, 0.22), 0, 1) * alpha));
           grad.addColorStop(1, colAlpha(fc, 0.01));
           ctx.fillStyle = grad;
           ctx.fill();
@@ -1595,8 +1595,8 @@ html, body {
           if (opts.glow !== false) {
             tracePath();
             ctx.strokeStyle = c;
-            ctx.globalAlpha = 0.26 * alpha;
-            ctx.lineWidth = lw * 2.7;
+            ctx.globalAlpha = (opts.glow === 'heavy' ? 0.26 : 0.14) * alpha;
+            ctx.lineWidth = lw * (opts.glow === 'heavy' ? 2.6 : 2.1);
             ctx.stroke();
           }
           tracePath();
@@ -1605,7 +1605,7 @@ html, body {
           ctx.lineWidth = lw;
           if (opts.glow !== false) {
             ctx.shadowColor = c;
-            ctx.shadowBlur = 10;
+            ctx.shadowBlur = opts.glow === 'heavy' ? 12 : 6;
           }
           ctx.stroke();
           ctx.shadowBlur = 0;
@@ -1772,13 +1772,14 @@ html, body {
         ctx.restore();
       },
 
-      // 3. Fields & Grids: vector streamlines, scalar glow contours, subtle Cartesian/polar grids
+      // 3. Fields & Grids: whisper-quiet by default so they never overpower the hero
       field(kindOrFn = 'grid', opts = {}) {
         const b = opts.bounds || { x: 0, y: 0, w: 1, h: 1 };
         const bx = safeNum(b.x, 0) * bw, by = safeNum(b.y, 0) * bh;
         const fw = safeNum(b.w, 1) * bw, fh = safeNum(b.h, 1) * bh;
         const c = col(opts.color || 'cyan');
-        const alpha = clamp(safeNum(opts.alpha, 0.45), 0, 1) * lA;
+        const defaultAlpha = (kindOrFn === 'grid' || kindOrFn === 'polar') ? 0.16 : 0.36;
+        const alpha = clamp(safeNum(opts.alpha, defaultAlpha), 0, 1) * lA;
 
         ctx.save();
         if (kindOrFn === 'grid') {
@@ -1908,12 +1909,12 @@ html, body {
         ctx.restore();
       },
 
-      // 4. Shapes & Transforms: ring, box, arc, pill
+      // 4. Shapes & Physical Forms: clean ring, box, sphere, circle, rect, poly, glow, line, curve, arrow, arc, pill
       ring(nx, ny, nr = 0.075, opts = {}) {
         const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
         if (prog <= 0.01) return;
         const cx = toX(nx, opts.px), cy = toY(ny, opts.px);
-        const breathe = (opts.breathe === false || frozen) ? 1 : (1 + Math.sin(t * 2.1 + cx * 0.01) * 0.016);
+        const breathe = (opts.breathe === false || frozen) ? 1 : (1 + Math.sin(t * 2.1 + cx * 0.01) * 0.012);
         const r = toR(nr, 0.075) * (0.72 + 0.28 * prog) * breathe;
         const c = col(opts.color || 'cyan');
         const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * prog * lA;
@@ -1921,54 +1922,57 @@ html, body {
         ctx.save();
         ctx.globalAlpha = alpha;
         if (opts.aura !== false) {
-          const aura = ctx.createRadialGradient(cx, cy, r * 0.35, cx, cy, r * 1.85);
-          aura.addColorStop(0, colAlpha(c, 0.16));
+          const aura = ctx.createRadialGradient(cx, cy, r * 0.35, cx, cy, r * 1.75);
+          aura.addColorStop(0, colAlpha(c, 0.14));
           aura.addColorStop(1, 'rgba(5,7,11,0)');
           ctx.fillStyle = aura;
-          ctx.beginPath(); ctx.arc(cx, cy, r * 1.85, 0, Math.PI * 2); ctx.fill();
+          ctx.beginPath(); ctx.arc(cx, cy, r * 1.75, 0, Math.PI * 2); ctx.fill();
         }
-        const ticks = opts.vernier === false ? 0 : clamp(Math.floor(safeNum(opts.ticks, 24)), 0, 60);
+        // Vernier ticks & orbital arcs are opt-in (prevents sci-fi radar clutter!)
+        const ticks = opts.vernier === true ? clamp(Math.floor(safeNum(opts.ticks, 24)), 0, 60) : 0;
         if (ticks > 0) {
           const tickR = r + 5;
           ctx.strokeStyle = c;
           for (let i = 0; i < ticks; i++) {
             const a = (i / ticks) * Math.PI * 2 + t * 0.1;
             const maj = i % Math.max(1, Math.round(ticks / 4)) === 0;
-            ctx.globalAlpha = (maj ? 0.45 : 0.16) * alpha;
-            ctx.lineWidth = maj ? 1.3 : 0.8;
+            ctx.globalAlpha = (maj ? 0.38 : 0.14) * alpha;
+            ctx.lineWidth = maj ? 1.2 : 0.8;
             ctx.beginPath();
             ctx.moveTo(cx + Math.cos(a) * tickR, cy + Math.sin(a) * tickR);
-            ctx.lineTo(cx + Math.cos(a) * (tickR + (maj ? 5 : 2.5)), cy + Math.sin(a) * (tickR + (maj ? 5 : 2.5)));
+            ctx.lineTo(cx + Math.cos(a) * (tickR + (maj ? 4.5 : 2.2)), cy + Math.sin(a) * (tickR + (maj ? 4.5 : 2.2)));
             ctx.stroke();
           }
         }
-        if (opts.orbit !== false) {
+        if (opts.orbit === true) {
           const rot = t * 0.38;
           ctx.strokeStyle = c;
-          ctx.globalAlpha = 0.46 * alpha;
-          ctx.lineWidth = 1.3;
+          ctx.globalAlpha = 0.42 * alpha;
+          ctx.lineWidth = 1.2;
           ctx.beginPath(); ctx.arc(cx, cy, r + 3.5, rot, rot + Math.PI * 0.45); ctx.stroke();
           ctx.beginPath(); ctx.arc(cx, cy, r + 3.5, rot + Math.PI, rot + Math.PI * 1.45); ctx.stroke();
         }
         ctx.globalAlpha = alpha;
         if (opts.fill !== false) {
           const core = ctx.createRadialGradient(cx - r * 0.25, cy - r * 0.25, r * 0.1, cx, cy, r);
-          core.addColorStop(0, 'rgba(18, 28, 44, 0.92)');
+          core.addColorStop(0, 'rgba(18, 28, 44, 0.90)');
           core.addColorStop(1, 'rgba(7, 11, 19, 0.92)');
           ctx.fillStyle = core;
           ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
         }
         ctx.strokeStyle = c;
-        ctx.lineWidth = clamp(safeNum(opts.width, 2.1), 0.8, 8);
-        ctx.shadowColor = c; ctx.shadowBlur = 12;
+        ctx.lineWidth = clamp(safeNum(opts.width, 1.9), 0.7, 8);
+        if (opts.glow !== false) { ctx.shadowColor = c; ctx.shadowBlur = 9; }
         ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
         ctx.shadowBlur = 0;
 
         if (opts.metric) {
+          const metStr = String(opts.metric);
+          const mSize = metStr.length > 10 ? 9.5 : 11;
           ctx.textAlign = 'center';
           ctx.fillStyle = c;
-          ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
-          ctx.fillText(String(opts.metric), cx, cy + 4, Math.max(24, r * 1.65));
+          ctx.font = `600 ${mSize}px ui-monospace, SFMono-Regular, monospace`;
+          ctx.fillText(metStr, cx, cy + 4, Math.max(24, r * 1.72));
         }
         ctx.restore();
 
@@ -1983,8 +1987,8 @@ html, body {
         const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
         if (prog <= 0.01) return;
         const cx = toX(nx, opts.px), cy = toY(ny, opts.px);
-        const w = (nw > 1 ? nw : nw * bw) * (0.85 + 0.15 * prog);
-        const h = (nh > 1 ? nh : nh * bh) * (0.85 + 0.15 * prog);
+        const w = (nw > 1 ? nw : nw * bw) * (0.88 + 0.12 * prog);
+        const h = (nh > 1 ? nh : nh * bh) * (0.88 + 0.12 * prog);
         const x0 = cx - w * 0.5, y0 = cy - h * 0.5;
         const c = col(opts.color || 'cyan');
         const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * prog * lA;
@@ -1992,33 +1996,37 @@ html, body {
 
         ctx.save();
         ctx.globalAlpha = alpha;
-        ctx.shadowColor = colAlpha(c, 0.32);
-        ctx.shadowBlur = 14;
-        ctx.fillStyle = 'rgba(9, 15, 25, 0.90)';
+        if (opts.glow !== false) {
+          ctx.shadowColor = colAlpha(c, 0.22);
+          ctx.shadowBlur = 10;
+        }
+        ctx.fillStyle = opts.fill ? colAlpha(opts.fill, safeNum(opts.fillAlpha, 0.88)) : 'rgba(11, 17, 28, 0.88)';
         ctx.beginPath(); ctx.roundRect(x0, y0, w, h, rad); ctx.fill();
         ctx.shadowBlur = 0;
 
-        ctx.strokeStyle = colAlpha(c, 0.36);
-        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = colAlpha(c, 0.42);
+        ctx.lineWidth = clamp(safeNum(opts.width, 1.25), 0.6, 4);
         ctx.beginPath(); ctx.roundRect(x0, y0, w, h, rad); ctx.stroke();
 
-        // Precision L-shaped corner brackets
-        const bk = Math.min(10, w * 0.2, h * 0.25);
-        ctx.strokeStyle = c;
-        ctx.lineWidth = 2.0;
-        ctx.beginPath();
-        ctx.moveTo(x0, y0 + bk); ctx.lineTo(x0, y0); ctx.lineTo(x0 + bk, y0);
-        ctx.moveTo(x0 + w - bk, y0); ctx.lineTo(x0 + w, y0); ctx.lineTo(x0 + w, y0 + bk);
-        ctx.moveTo(x0, y0 + h - bk); ctx.lineTo(x0, y0 + h); ctx.lineTo(x0 + bk, y0 + h);
-        ctx.moveTo(x0 + w - bk, y0 + h); ctx.lineTo(x0 + w, y0 + h); ctx.lineTo(x0 + w, y0 + h - bk);
-        ctx.stroke();
-
-        // Breathing live status pip
-        const pip = frozen ? 0.9 : (0.55 + 0.45 * Math.sin(t * 3.1 + cx * 0.02));
-        ctx.fillStyle = c;
-        ctx.globalAlpha = pip * alpha;
-        ctx.beginPath(); ctx.arc(x0 + w - 9, y0 + 9, 2.2, 0, Math.PI * 2); ctx.fill();
-        ctx.globalAlpha = alpha;
+        // Corner brackets & status pip are opt-in (clean architectural glass by default)
+        if (opts.brackets === true) {
+          const bk = Math.min(10, w * 0.2, h * 0.25);
+          ctx.strokeStyle = c;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(x0, y0 + bk); ctx.lineTo(x0, y0); ctx.lineTo(x0 + bk, y0);
+          ctx.moveTo(x0 + w - bk, y0); ctx.lineTo(x0 + w, y0); ctx.lineTo(x0 + w, y0 + bk);
+          ctx.moveTo(x0, y0 + h - bk); ctx.lineTo(x0, y0 + h); ctx.lineTo(x0 + bk, y0 + h);
+          ctx.moveTo(x0 + w - bk, y0 + h); ctx.lineTo(x0 + w, y0 + h); ctx.lineTo(x0 + w, y0 + h - bk);
+          ctx.stroke();
+        }
+        if (opts.pip === true) {
+          const pip = frozen ? 0.9 : (0.55 + 0.45 * Math.sin(t * 3.1 + cx * 0.02));
+          ctx.fillStyle = c;
+          ctx.globalAlpha = pip * alpha;
+          ctx.beginPath(); ctx.arc(x0 + w - 9, y0 + 9, 2.2, 0, Math.PI * 2); ctx.fill();
+          ctx.globalAlpha = alpha;
+        }
 
         ctx.textAlign = 'center';
         if (opts.label) {
@@ -2030,6 +2038,376 @@ html, body {
           ctx.fillStyle = c;
           ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
           ctx.fillText(String(opts.metric), cx, opts.label ? cy + 15 : cy + 4, w - 18);
+        }
+        ctx.restore();
+      },
+
+      // Soft radial atmospheric light / bloom (sunrise glow, horizon warmth, photon aura)
+      glow(nx, ny, nr = 0.16, color = 'cyan', alpha = 0.24) {
+        const cx = toX(nx, false), cy = toY(ny, false);
+        const r = toR(nr, 0.16);
+        const c = col(color);
+        const a = clamp(safeNum(alpha, 0.24), 0, 1) * lA;
+        if (r <= 0.5 || a <= 0.002) return;
+        ctx.save();
+        const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+        g.addColorStop(0, colAlpha(c, a));
+        g.addColorStop(0.45, colAlpha(c, a * 0.38));
+        g.addColorStop(1, 'rgba(5,7,11,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      },
+
+      // 3D specular-shaded physical sphere (sun, moon, atom, carbon bead, cell, planet)
+      sphere(nx, ny, nr = 0.032, opts = {}) {
+        const cx = toX(nx, opts.px), cy = toY(ny, opts.px);
+        const r = toR(nr, 0.032);
+        if (r <= 0.5) return;
+        const c = col(opts.color || 'cyan');
+        const hi = opts.highlight ? col(opts.highlight) : '#ffffff';
+        const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * lA;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        if (opts.halo) {
+          const hr = r * safeNum(opts.haloScale, 2.4);
+          const hg = ctx.createRadialGradient(cx, cy, r * 0.3, cx, cy, hr);
+          hg.addColorStop(0, colAlpha(c, clamp(safeNum(opts.haloAlpha, 0.36), 0, 1)));
+          hg.addColorStop(1, 'rgba(5,7,11,0)');
+          ctx.fillStyle = hg;
+          ctx.beginPath(); ctx.arc(cx, cy, hr, 0, Math.PI * 2); ctx.fill();
+        }
+        const g = ctx.createRadialGradient(cx - r * 0.32, cy - r * 0.32, r * 0.06, cx, cy, r);
+        g.addColorStop(0, hi);
+        g.addColorStop(0.38, c);
+        g.addColorStop(1, opts.coreDark ? col(opts.coreDark) : 'rgba(6, 12, 22, 0.94)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+        if (opts.stroke) {
+          ctx.strokeStyle = colAlpha(opts.stroke === true ? c : opts.stroke, 0.55);
+          ctx.lineWidth = clamp(safeNum(opts.width, 1.2), 0.5, 6);
+          ctx.stroke();
+        }
+        ctx.restore();
+      },
+
+      // Clean geometric circle (flat fill and/or crisp stroke, zero sci-fi clutter)
+      circle(nx, ny, nr = 0.04, opts = {}) {
+        const cx = toX(nx, opts.px), cy = toY(ny, opts.px);
+        const r = toR(nr, 0.04);
+        if (r <= 0.4) return;
+        const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * lA;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        if (opts.fill) {
+          ctx.fillStyle = typeof opts.fill === 'string'
+            ? colAlpha(opts.fill, opts.fillAlpha !== undefined ? opts.fillAlpha : 1)
+            : col(opts.color || 'cyan');
+          ctx.fill();
+        }
+        if (opts.stroke !== false && (opts.stroke || !opts.fill)) {
+          const sc = col(typeof opts.stroke === 'string' ? opts.stroke : (opts.color || 'cyan'));
+          if (opts.dash) ctx.setLineDash(Array.isArray(opts.dash) ? opts.dash : [5, 5]);
+          ctx.strokeStyle = sc;
+          ctx.lineWidth = clamp(safeNum(opts.width, 1.6), 0.5, 12);
+          if (opts.glow) { ctx.shadowColor = sc; ctx.shadowBlur = 8; }
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+          ctx.setLineDash([]);
+        }
+        ctx.restore();
+      },
+
+      // Clean architectural rectangle / stratum with optional linear gradient fill
+      rect(nx, ny, nw = 0.2, nh = 0.12, opts = {}) {
+        const isPx = Boolean(opts.px);
+        const w = isPx ? safeNum(nw, 40) : safeNum(nw, 0.2) * bw;
+        const h = isPx ? safeNum(nh, 24) : safeNum(nh, 0.12) * bh;
+        const cx = toX(nx, isPx), cy = toY(ny, isPx);
+        const x0 = opts.anchor === 'tl' ? cx : cx - w * 0.5;
+        const y0 = opts.anchor === 'tl' ? cy : cy - h * 0.5;
+        const rad = clamp(safeNum(opts.radius, 0), 0, Math.min(w, h) * 0.5);
+        const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * lA;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        if (rad > 0) ctx.roundRect(x0, y0, w, h, rad); else ctx.rect(x0, y0, w, h);
+        if (opts.fill) {
+          if (typeof opts.fill === 'object' && opts.fill !== null && opts.fill.from && opts.fill.to) {
+            const horiz = opts.fill.dir === 'h';
+            const g = horiz
+              ? ctx.createLinearGradient(x0, y0, x0 + w, y0)
+              : ctx.createLinearGradient(x0, y0, x0, y0 + h);
+            g.addColorStop(0, colAlpha(opts.fill.from, opts.fill.a0 !== undefined ? opts.fill.a0 : 1));
+            g.addColorStop(1, colAlpha(opts.fill.to, opts.fill.a1 !== undefined ? opts.fill.a1 : 1));
+            ctx.fillStyle = g;
+          } else {
+            ctx.fillStyle = colAlpha(opts.fill === true ? (opts.color || 'cyan') : opts.fill, opts.fillAlpha !== undefined ? opts.fillAlpha : 1);
+          }
+          ctx.fill();
+        }
+        if (opts.stroke) {
+          const sc = col(opts.stroke === true ? (opts.color || 'cyan') : opts.stroke);
+          if (opts.dash) ctx.setLineDash(Array.isArray(opts.dash) ? opts.dash : [5, 5]);
+          ctx.strokeStyle = colAlpha(sc, opts.strokeAlpha !== undefined ? opts.strokeAlpha : 0.7);
+          ctx.lineWidth = clamp(safeNum(opts.width, 1.3), 0.5, 10);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.restore();
+      },
+
+      // Filled / stroked arbitrary polygon (light beams, horizon terrain, shaded zones, prisms)
+      poly(rawPts, opts = {}) {
+        if (!Array.isArray(rawPts) || rawPts.length < 3) return;
+        const isPx = Boolean(opts.px);
+        const pts = [];
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const item of rawPts) {
+          const px = Array.isArray(item) ? toX(item[0], isPx) : toX(item && item.x, isPx);
+          const py = Array.isArray(item) ? toY(item[1], isPx) : toY(item && item.y, isPx);
+          pts.push([px, py]);
+          if (px < minX) minX = px; if (px > maxX) maxX = px;
+          if (py < minY) minY = py; if (py > maxY) maxY = py;
+        }
+        const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * lA;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+        if (opts.closed !== false) ctx.closePath();
+        if (opts.fill) {
+          if (typeof opts.fill === 'object' && opts.fill !== null && opts.fill.from && opts.fill.to) {
+            const horiz = opts.fill.dir === 'h';
+            const g = horiz
+              ? ctx.createLinearGradient(minX, minY, maxX, minY)
+              : ctx.createLinearGradient(minX, minY, minX, maxY);
+            g.addColorStop(0, colAlpha(opts.fill.from, opts.fill.a0 !== undefined ? opts.fill.a0 : 1));
+            g.addColorStop(1, colAlpha(opts.fill.to, opts.fill.a1 !== undefined ? opts.fill.a1 : 1));
+            ctx.fillStyle = g;
+          } else {
+            ctx.fillStyle = colAlpha(opts.fill === true ? (opts.color || 'cyan') : opts.fill, opts.fillAlpha !== undefined ? opts.fillAlpha : 0.25);
+          }
+          ctx.fill();
+        }
+        if (opts.stroke) {
+          const sc = col(opts.stroke === true ? (opts.color || 'cyan') : opts.stroke);
+          if (opts.dash) ctx.setLineDash(Array.isArray(opts.dash) ? opts.dash : [5, 5]);
+          ctx.strokeStyle = sc;
+          ctx.lineWidth = clamp(safeNum(opts.width, 1.5), 0.5, 10);
+          ctx.lineJoin = 'round';
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.restore();
+      },
+
+      // Crisp geometric line / directional arrow (hairline by default, no forced neon blur)
+      line(x1, y1, x2, y2, opts = {}) {
+        const isPx = Boolean(opts.px);
+        const ax = toX(x1, isPx), ay = toY(y1, isPx);
+        const bx = toX(x2, isPx), by = toY(y2, isPx);
+        const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
+        if (prog <= 0.002) return;
+        const ex = ax + (bx - ax) * prog, ey = ay + (by - ay) * prog;
+        const c = col(opts.color || 'dim');
+        const alpha = clamp(safeNum(opts.alpha, 0.85), 0, 1) * lA;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        if (opts.dash) ctx.setLineDash(Array.isArray(opts.dash) ? opts.dash : [5, 5]);
+        ctx.strokeStyle = c;
+        ctx.lineWidth = clamp(safeNum(opts.width, 1.3), 0.5, 10);
+        ctx.lineCap = 'round';
+        if (opts.glow) { ctx.shadowColor = c; ctx.shadowBlur = 8; }
+        ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(ex, ey); ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.setLineDash([]);
+        if (opts.arrow) {
+          drawArrowHead(ex, ey, Math.atan2(ey - ay, ex - ax), clamp(safeNum(opts.arrowSize, 8), 5, 16), c);
+        }
+        ctx.restore();
+      },
+
+      curve(pts, opts = {}) {
+        return V.path(pts, Object.assign({ smooth: true }, opts));
+      },
+
+      arrow(x1, y1, x2, y2, opts = {}) {
+        return V.line(x1, y1, x2, y2, Object.assign({ arrow: true, width: 1.8, color: 'cyan' }, opts));
+      },
+
+      // Normalized-coord gradient builders for custom Canvas2D work
+      grad(x1, y1, x2, y2, stops = []) {
+        const g = ctx.createLinearGradient(toX(x1, false), toY(y1, false), toX(x2, false), toY(y2, false));
+        for (const st of stops) {
+          if (Array.isArray(st) && st.length >= 2) {
+            g.addColorStop(clamp(safeNum(st[0], 0), 0, 1), colAlpha(st[1], st[2]));
+          }
+        }
+        return g;
+      },
+
+      rgrad(nx, ny, r0, r1, stops = []) {
+        const cx = toX(nx, false), cy = toY(ny, false);
+        const g = ctx.createRadialGradient(cx, cy, toR(r0, 0), cx, cy, Math.max(1, toR(r1, 0.2)));
+        for (const st of stops) {
+          if (Array.isArray(st) && st.length >= 2) {
+            g.addColorStop(clamp(safeNum(st[0], 0), 0, 1), colAlpha(st[1], st[2]));
+          }
+        }
+        return g;
+      },
+
+      // Clean architectural scale / timeline axis (horizontal or vertical)
+      axis(x1, y1, x2, y2, ticks = [], opts = {}) {
+        const ax = toX(x1, opts.px), ay = toY(y1, opts.px);
+        const bx = toX(x2, opts.px), by = toY(y2, opts.px);
+        const horiz = Math.abs(bx - ax) >= Math.abs(by - ay);
+        const alpha = clamp(safeNum(opts.alpha, 0.85), 0, 1) * lA;
+        const lineCol = colAlpha(opts.color || 'dim', 0.35);
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = lineCol;
+        ctx.lineWidth = clamp(safeNum(opts.width, 1.1), 0.6, 3);
+        ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+
+        const side = opts.side || (horiz ? 'bottom' : 'left');
+        for (const tk of (Array.isArray(ticks) ? ticks : [])) {
+          const u = clamp(safeNum(tk.u, 0), 0, 1);
+          const tx = ax + (bx - ax) * u;
+          const ty = ay + (by - ay) * u;
+          const tc = tk.color ? col(tk.color) : (tk.active ? PALETTE.gold : 'rgba(205, 224, 244, 0.72)');
+          const active = Boolean(tk.active);
+          ctx.strokeStyle = active ? tc : 'rgba(195, 214, 234, 0.34)';
+          ctx.lineWidth = active ? 1.8 : 1;
+          ctx.beginPath();
+          if (horiz) {
+            ctx.moveTo(tx, ty - (active ? 6 : 4)); ctx.lineTo(tx, ty + (active ? 6 : 4));
+          } else {
+            ctx.moveTo(tx - (active ? 6 : 4), ty); ctx.lineTo(tx + (active ? 6 : 4), ty);
+          }
+          ctx.stroke();
+
+          if (active) {
+            ctx.fillStyle = tc;
+            ctx.beginPath(); ctx.arc(tx, ty, 3.2, 0, Math.PI * 2); ctx.fill();
+          }
+
+          if (tk.label) {
+            ctx.font = `${active ? 700 : 600} 11px ui-monospace, SFMono-Regular, monospace`;
+            ctx.fillStyle = active ? tc : 'rgba(210, 228, 246, 0.76)';
+            if (horiz) {
+              ctx.textAlign = 'center';
+              const ly = side === 'top' ? ty - 12 : ty + 18;
+              ctx.fillText(String(tk.label), tx, ly);
+              if (tk.sub) {
+                ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, sans-serif';
+                ctx.fillStyle = 'rgba(185, 206, 228, 0.52)';
+                ctx.fillText(String(tk.sub), tx, side === 'top' ? ly - 14 : ly + 14);
+              }
+            } else {
+              ctx.textAlign = side === 'right' ? 'left' : 'right';
+              const lx = side === 'right' ? tx + 12 : tx - 12;
+              ctx.fillText(String(tk.label), lx, ty + 4);
+              if (tk.sub) {
+                ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, sans-serif';
+                ctx.fillStyle = 'rgba(185, 206, 228, 0.52)';
+                ctx.fillText(String(tk.sub), lx, ty + 18);
+              }
+            }
+          }
+        }
+        ctx.restore();
+      },
+
+      // Editorial leader-line callout (modeled on step-zero film: crisp anchor dot + hairline + 2-line tag)
+      leader(tx, ty, lx, ly, title, subtitle = '', opts = {}) {
+        const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
+        if (prog <= 0.02) return null;
+        const px1 = toX(tx, opts.px), py1 = toY(ty, opts.px);
+        const px2 = toX(lx, opts.px), py2 = toY(ly, opts.px);
+        const c = col(opts.color || 'cyan');
+        const alpha = clamp(safeNum(opts.alpha, 0.96), 0, 1) * prog * lA;
+        const autoAlign = px2 < px1 ? 'right' : 'left';
+        const align = opts.align || autoAlign;
+        const titleStr = String(title || '');
+        const subStr = String(subtitle || '');
+
+        ctx.save();
+        ctx.font = '600 11.5px ui-monospace, SFMono-Regular, monospace';
+        const tw1 = ctx.measureText(titleStr).width;
+        let tw2 = 0;
+        if (subStr) {
+          ctx.font = '400 12px -apple-system, BlinkMacSystemFont, sans-serif';
+          tw2 = ctx.measureText(subStr).width;
+        }
+        const tw = Math.min(bw - 24, Math.max(tw1, tw2) + 8);
+        const th = subStr ? 30 : 18;
+        const padX = align === 'right' ? -10 : 10;
+        const prefTextX = px2 + padX;
+        const prefRx = box.left + (align === 'right' ? prefTextX - tw : prefTextX);
+        const prefRy = box.top + py2 - 12;
+        const rect = placeRect(prefRx, prefRy, tw, th, box, placed, `vldr:${titleStr.slice(0, 14)}`);
+        const adjPy2 = (rect.y - box.top) + 12;
+        const adjPx2 = align === 'right' ? (rect.x - box.left) + rect.w + 10 : (rect.x - box.left) - 10;
+
+        ctx.globalAlpha = alpha;
+        // Hairline leader line + target anchor dot
+        const curX = px1 + (adjPx2 - px1) * prog;
+        const curY = py1 + (adjPy2 - py1) * prog;
+        ctx.strokeStyle = colAlpha(c, 0.48);
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(px1, py1);
+        ctx.lineTo(curX, curY);
+        ctx.stroke();
+
+        ctx.fillStyle = c;
+        ctx.beginPath(); ctx.arc(px1, py1, 2.8, 0, Math.PI * 2); ctx.fill();
+
+        const textX = adjPx2 + padX;
+        ctx.textAlign = align;
+        ctx.font = '600 11.5px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillStyle = c;
+        ctx.fillText(titleStr, textX, adjPy2 + (subStr ? -1 : 4));
+
+        if (subStr) {
+          ctx.font = '400 12px -apple-system, BlinkMacSystemFont, sans-serif';
+          ctx.fillStyle = 'rgba(205, 224, 244, 0.68)';
+          ctx.fillText(subStr, textX, adjPy2 + 15);
+        }
+        ctx.restore();
+        return rect;
+      },
+
+      // Clean frameless editorial display text (hero numbers, titles, captions)
+      text(nx, ny, text, opts = {}) {
+        const txt = String(text ?? '');
+        if (!txt) return null;
+        const cx = toX(nx, opts.px), cy = toY(ny, opts.px);
+        const size = clamp(safeNum(opts.size, 15), 9, 48);
+        const weight = opts.weight || (size >= 20 ? 700 : 600);
+        const mono = Boolean(opts.mono);
+        const c = col(opts.color || 'white');
+        const alpha = clamp(safeNum(opts.alpha, 0.95), 0, 1) * lA;
+        const align = opts.align || 'center';
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.textAlign = align;
+        ctx.font = mono
+          ? `${weight} ${size}px ui-monospace, SFMono-Regular, monospace`
+          : `${weight} ${size}px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif`;
+        ctx.fillStyle = c;
+        if (opts.glow) { ctx.shadowColor = c; ctx.shadowBlur = 12; }
+        ctx.fillText(txt, cx, cy);
+        ctx.shadowBlur = 0;
+        if (opts.sub) {
+          const subSize = clamp(safeNum(opts.subSize, Math.max(11, Math.round(size * 0.56))), 10, 18);
+          ctx.font = `400 ${subSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+          ctx.fillStyle = 'rgba(195, 214, 234, 0.60)';
+          ctx.fillText(String(opts.sub), cx, cy + subSize + 6);
         }
         ctx.restore();
       },
@@ -2099,22 +2477,26 @@ html, body {
         return rect;
       },
 
-      // 5. Meters & Comparisons: animated gauge/bar/timeline with ticks and live counter
+      // 5. Meters & Comparisons: animated gauge/bar/timeline with min/max range, ticks & live counter
       meter(nx, ny, nw, val, max = 100, opts = {}) {
         const prog = clamp(safeNum(opts.p ?? opts.progress, 1), 0, 1);
         const rawVal = safeNum(val, 0);
         const dispVal = opts.id ? V.spring(`meter:${opts.id}`, rawVal, 8.5) : rawVal;
-        const maxV = Math.max(1e-6, safeNum(max, 100));
-        const frac = clamp((dispVal / maxV) * prog, 0, 1);
+        const minV = safeNum(opts.min, 0);
+        const maxV = Math.max(minV + 1e-6, safeNum(max, 100));
+        const spanV = maxV - minV;
+        const frac = clamp(((dispVal - minV) / spanV) * prog, 0, 1);
         const barW = clamp(nw > 1 ? nw : safeNum(nw, 0.34) * bw, 80, bw - 40);
-        const barH = clamp(safeNum(opts.height, 14), 6, 32);
+        const barH = clamp(safeNum(opts.height, 12), 6, 32);
         const align = opts.align || 'center';
         const anchorX = toX(nx, opts.px);
         const x0 = clamp(align === 'left' ? anchorX : (align === 'right' ? anchorX - barW : anchorX - barW * 0.5), 12, bw - barW - 12);
         const y0 = clamp(toY(ny, opts.px) - barH * 0.5, 26, bh - barH - 18);
         const c = col(opts.color || 'cyan');
         const alpha = clamp(safeNum(opts.alpha, 1), 0, 1) * prog * lA;
-        const dec = clamp(Math.floor(safeNum(opts.decimals, maxV <= 2 ? 2 : 0)), 0, 4);
+        const hasFrac = Math.abs(rawVal % 1) > 1e-3 || (opts.target !== undefined && Math.abs(safeNum(opts.target, 0) % 1) > 1e-3);
+        const autoDec = spanV <= 2 ? 2 : (hasFrac || spanV <= 10 ? 1 : 0);
+        const dec = clamp(Math.floor(safeNum(opts.decimals, autoDec)), 0, 4);
         const unit = opts.unit ? ` ${opts.unit}` : '';
         const valText = opts.format ? String(opts.format(dispVal)) : `${dispVal.toFixed(dec)}${unit}`;
 
@@ -2140,7 +2522,7 @@ html, body {
           grad.addColorStop(0, colAlpha(c, 0.55));
           grad.addColorStop(1, c);
           ctx.fillStyle = grad;
-          ctx.shadowColor = colAlpha(c, 0.45); ctx.shadowBlur = 10;
+          ctx.shadowColor = colAlpha(c, 0.35); ctx.shadowBlur = 8;
           ctx.beginPath(); ctx.roundRect(x0, y0, fillW, barH, barH * 0.45); ctx.fill();
           ctx.shadowBlur = 0;
           // Crisp leading edge highlight
@@ -2153,7 +2535,7 @@ html, body {
         }
         // Optional target threshold tick
         if (opts.target !== undefined) {
-          const tf = clamp(safeNum(opts.target, 0) / maxV, 0, 1);
+          const tf = clamp((safeNum(opts.target, minV) - minV) / spanV, 0, 1);
           const tx = x0 + tf * barW;
           ctx.strokeStyle = PALETTE.gold;
           ctx.lineWidth = 1.6;
